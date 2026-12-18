@@ -1,0 +1,12 @@
+{
+  "name": "@pi-desktop/recorder",
+  "private": true,
+  "type": "module",
+  "description": "Records real Pi RPC sessions against a local mock model",
+  "scripts": {
+    "record": "node record.mjs"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  }
+}

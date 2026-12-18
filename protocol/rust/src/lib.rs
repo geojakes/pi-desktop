@@ -1,0 +1,255 @@
+//! Types for the Pi session protocol.
+//!
+//! The types in this crate are generated at build time from
+//! `protocol/schema/session-protocol.schema.json`, so a schema change breaks
+//! every consumer's build at once. This file adds only the protocol version,
+//! the JSONL framing and a few constructors.
+//!
+//! A client and a host exchange one JSON object per line, split on LF only:
+//!
+//! ```text
+//! client -> host  {"hello":{"protocol":[1,1],"client":"mac-7f3a"}}
+//! host -> client  {"welcome":{"protocol":1,"host":"reference-host 0.1.0",...}}
+//! client -> host  {"resumeFrom":{"epoch":0,"seq":0}}
+//! host -> client  {"epoch":1,"seq":1,"status":"starting"} ... {"caughtUp":{...}}
+//! client -> host  {"command":{"type":"prompt","message":"hi"},"key":"k-1"}
+//! host -> client  {"ack":{"key":"k-1","id":"h-1"}}
+//! ```
+
+#![allow(clippy::all)]
+
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+}
+
+pub mod pi;
+
+pub use generated::*;
+pub use pi::{PiCommand, PiRecord};
+
+/// The protocol versions this crate speaks.
+pub const PROTOCOL_MIN: u64 = 1;
+pub const PROTOCOL_MAX: u64 = 1;
+
+/// The JSON Schema this crate was generated from.
+pub const SCHEMA: &str = include_str!("../../schema/session-protocol.schema.json");
+
+/// How long a host remembers a command key, so a retried command is not run
+/// twice.
+pub const COMMAND_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Pi commands a host refuses, because they would replace the session under
+/// the host.
+pub const BLOCKED_COMMANDS: &[&str] = &["new_session", "switch_session", "fork", "clone"];
+
+/// Serializes one message as a JSONL line, with the trailing LF.
+pub fn encode<T: serde::Serialize>(message: &T) -> String {
+    let mut line = serde_json::to_string(message).expect("protocol messages always serialize");
+    line.push('\n');
+    line
+}
+
+/// Parses one line (without its LF; a trailing CR is ignored).
+pub fn decode<T: serde::de::DeserializeOwned>(line: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(line.strip_suffix('\r').unwrap_or(line))
+}
+
+impl ClientMessage {
+    pub fn hello(client: &str) -> Self {
+        ClientMessage::HelloMessage(HelloMessage {
+            hello: Hello {
+                protocol: VersionRange([PROTOCOL_MIN, PROTOCOL_MAX]),
+                client: client
+                    .try_into()
+                    .expect("client id must be 1 to 128 characters"),
+            },
+        })
+    }
+
+    /// A Pi command. `command` must be a JSON object with a `type`.
+    pub fn command(key: &str, command: serde_json::Value) -> Self {
+        ClientMessage::CommandMessage(CommandMessage {
+            command: PiCommand::try_from(command)
+                .expect("a Pi command is an object with a type and no id"),
+            key: key
+                .try_into()
+                .expect("command key must be 1 to 128 characters"),
+        })
+    }
+
+    pub fn resume_from(epoch: u64, seq: u64) -> Self {
+        ClientMessage::ResumeFromMessage(ResumeFromMessage {
+            resume_from: Position { epoch, seq },
+        })
+    }
+
+    pub fn answer(answer: Answer) -> Self {
+        ClientMessage::AnswerMessage(AnswerMessage { answer })
+    }
+}
+
+impl HostMessage {
+    /// The `(epoch, seq)` of a numbered message, or `None` for the others.
+    pub fn position(&self) -> Option<(u64, u64)> {
+        match self {
+            HostMessage::RecordMessage(m) => Some((m.epoch, m.seq)),
+            HostMessage::StatusMessage(m) => Some((m.epoch, m.seq)),
+            HostMessage::DialogMessage(m) => Some((m.epoch, m.seq)),
+            HostMessage::DialogClosedMessage(m) => Some((m.epoch, m.seq)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn validator() -> jsonschema::Validator {
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        jsonschema::validator_for(&schema).unwrap()
+    }
+
+    fn check(kind: &str, message: Value) {
+        let wrapped = json!({ kind: message });
+        let v = validator();
+        let errors: Vec<String> = v.iter_errors(&wrapped).map(|e| e.to_string()).collect();
+        assert!(
+            errors.is_empty(),
+            "{message} is not a valid {kind} message: {errors:?}"
+        );
+    }
+
+    fn reject(kind: &str, message: Value) {
+        assert!(
+            !validator().is_valid(&json!({ kind: message })),
+            "{message} should not be a valid {kind} message"
+        );
+    }
+
+    #[test]
+    fn examples_in_the_design_are_valid() {
+        check(
+            "client",
+            json!({"hello":{"protocol":[1,2],"client":"mac-7f3a"}}),
+        );
+        check(
+            "client",
+            json!({"command":{"type":"prompt","message":"hi"},"key":"k-91"}),
+        );
+        check("client", json!({"resumeFrom":{"epoch":3,"seq":1180}}));
+        check(
+            "client",
+            json!({"answer":{"dialog":"d-4","confirmed":true}}),
+        );
+        check(
+            "host",
+            json!({"welcome":{"protocol":1,"host":"reference-host 0.1.0","pi":"1.10.0","epoch":3,"seq":1187,"status":"idle","openDialogs":[]}}),
+        );
+        check("host", json!({"ack":{"key":"k-91","id":"h-512"}}));
+        check(
+            "host",
+            json!({"ack":{"key":"k-92","error":"new_session is not allowed"}}),
+        );
+        check(
+            "host",
+            json!({"epoch":3,"seq":1188,"record":{"type":"agent_start"}}),
+        );
+        check("host", json!({"epoch":3,"seq":1189,"status":"working"}));
+        check(
+            "host",
+            json!({"epoch":3,"seq":1190,"dialog":{"id":"d-4","method":"confirm","title":"Run?"}}),
+        );
+        check(
+            "host",
+            json!({"epoch":3,"seq":1191,"dialogClosed":{"id":"d-4","reason":"answered"}}),
+        );
+        check("host", json!({"caughtUp":{"epoch":3,"seq":1191}}));
+        check(
+            "host",
+            json!({"refused":{"reason":"no common version","supported":[1,1]}}),
+        );
+    }
+
+    #[test]
+    fn schema_rejects_bad_messages() {
+        reject(
+            "client",
+            json!({"command":{"type":"prompt","id":"x"},"key":"k"}),
+        );
+        reject("client", json!({"command":{"type":"prompt"}}));
+        reject("client", json!({"hello":{"protocol":[1],"client":"a"}}));
+        reject(
+            "host",
+            json!({"epoch":1,"seq":2,"record":{"type":"x"},"status":"idle"}),
+        );
+        reject("host", json!({"epoch":1,"seq":2,"status":"sleeping"}));
+    }
+
+    #[test]
+    fn client_messages_round_trip() {
+        let msgs = [
+            ClientMessage::hello("mac-1"),
+            ClientMessage::command("k-1", json!({"type":"prompt","message":"hi"})),
+            ClientMessage::resume_from(2, 40),
+            ClientMessage::answer(Answer {
+                dialog: "d-1".into(),
+                value: Some("Allow".into()),
+                confirmed: None,
+                cancelled: None,
+            }),
+        ];
+        for m in msgs {
+            let line = encode(&m);
+            assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'));
+            let back: ClientMessage = decode(line.trim_end_matches('\n')).unwrap();
+            assert_eq!(
+                serde_json::to_value(&back).unwrap(),
+                serde_json::to_value(&m).unwrap()
+            );
+            check("client", serde_json::from_str(&line).unwrap());
+        }
+    }
+
+    #[test]
+    fn host_messages_decode_to_the_right_variant() {
+        let m: HostMessage =
+            decode(r#"{"epoch":1,"seq":5,"record":{"type":"agent_start","x":[1]}}"#).unwrap();
+        let HostMessage::RecordMessage(r) = &m else {
+            panic!("{m:?}")
+        };
+        assert_eq!(r.record.kind(), "agent_start");
+        assert_eq!(
+            r.record.get("x"),
+            Some(&json!([1])),
+            "Pi records pass unchanged"
+        );
+        assert_eq!(m.position(), Some((1, 5)));
+
+        let m: HostMessage = decode(r#"{"epoch":1,"seq":6,"status":"idle"}"#).unwrap();
+        assert!(matches!(
+            m,
+            HostMessage::StatusMessage(StatusMessage {
+                status: Status::Idle,
+                ..
+            })
+        ));
+
+        let m: HostMessage = decode("{\"ack\":{\"key\":\"k\",\"id\":\"h-1\"}}\r").unwrap();
+        assert!(matches!(m, HostMessage::AckMessage(_)));
+        assert_eq!(m.position(), None);
+    }
+
+    #[test]
+    fn unicode_separators_stay_inside_one_line() {
+        let m = ClientMessage::command("k", json!({"type":"prompt","message":"a\u{2028}b\nc"}));
+        let line = encode(&m);
+        assert_eq!(line.matches('\n').count(), 1);
+        let back = decode::<ClientMessage>(line.trim_end()).unwrap();
+        assert_eq!(
+            serde_json::to_value(back).unwrap(),
+            serde_json::to_value(m).unwrap()
+        );
+    }
+}

@@ -26,6 +26,16 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// The answer to an extension dialog (`extension_ui_request`).
+    ExtensionUiResponse {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirmed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancelled: Option<bool>,
+    },
 }
 
 impl Command {
@@ -52,25 +62,65 @@ pub struct Response {
 
 /// One update inside a streaming assistant message (`message_update`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum AssistantEvent {
     Start,
-    TextStart { content_index: usize },
-    TextDelta { content_index: usize, delta: String },
-    TextEnd { content_index: usize, content: String },
-    ThinkingStart { content_index: usize },
-    ThinkingDelta { content_index: usize, delta: String },
-    ThinkingEnd { content_index: usize, content: String },
-    ToolcallStart { content_index: usize, id: String, tool_name: String },
-    ToolcallDelta { content_index: usize, delta: String },
-    ToolcallEnd { content_index: usize, tool_call: Value },
-    Done { reason: Value, message: Value },
-    Error { reason: Value, error: Value },
+    TextStart {
+        content_index: usize,
+    },
+    TextDelta {
+        content_index: usize,
+        delta: String,
+    },
+    TextEnd {
+        content_index: usize,
+        content: String,
+    },
+    ThinkingStart {
+        content_index: usize,
+    },
+    ThinkingDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ThinkingEnd {
+        content_index: usize,
+        content: String,
+    },
+    ToolcallStart {
+        content_index: usize,
+        id: String,
+        tool_name: String,
+    },
+    ToolcallDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ToolcallEnd {
+        content_index: usize,
+        tool_call: Value,
+    },
+    Done {
+        reason: Value,
+        message: Value,
+    },
+    Error {
+        reason: Value,
+        error: Value,
+    },
 }
 
 /// A session event. See Pi's `docs/json.md`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Event {
     AgentStart,
     AgentEnd {
@@ -83,10 +133,20 @@ pub enum Event {
     },
     TurnStart,
     TurnEnd,
-    MessageStart { message: Value },
-    MessageUpdate { assistant_message_event: AssistantEvent },
-    MessageEnd { message: Value },
-    ToolExecutionStart { tool_call_id: String, tool_name: String, args: Value },
+    MessageStart {
+        message: Value,
+    },
+    MessageUpdate {
+        assistant_message_event: AssistantEvent,
+    },
+    MessageEnd {
+        message: Value,
+    },
+    ToolExecutionStart {
+        tool_call_id: String,
+        tool_name: String,
+        args: Value,
+    },
     ToolExecutionUpdate {
         tool_call_id: String,
         tool_name: String,
@@ -121,11 +181,16 @@ pub enum Incoming {
     Unhandled(Value),
     /// A stdout line that was not valid JSON. Pi reserves stdout for records,
     /// so this points at a bug or a wrong executable.
-    Malformed { line: String, error: String },
+    Malformed {
+        line: String,
+        error: String,
+    },
     /// One line of Pi's stderr (diagnostics, never protocol data).
     Stderr(String),
     /// Pi's stdout closed: the process exited or is exiting.
-    Exited { code: Option<i32> },
+    Exited {
+        code: Option<i32>,
+    },
 }
 
 /// Parses one stdout record (without its trailing LF).
@@ -134,7 +199,10 @@ pub fn parse_record(line: &str) -> Incoming {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(err) => {
-            return Incoming::Malformed { line: line.to_owned(), error: err.to_string() };
+            return Incoming::Malformed {
+                line: line.to_owned(),
+                error: err.to_string(),
+            };
         }
     };
     match value.get("type").and_then(Value::as_str) {
@@ -163,7 +231,10 @@ mod tests {
             message: "Hello".into(),
             streaming_behavior: None,
         };
-        assert_eq!(cmd.to_record(), "{\"type\":\"prompt\",\"id\":\"req-1\",\"message\":\"Hello\"}\n");
+        assert_eq!(
+            cmd.to_record(),
+            "{\"type\":\"prompt\",\"id\":\"req-1\",\"message\":\"Hello\"}\n"
+        );
     }
 
     #[test]
@@ -180,7 +251,9 @@ mod tests {
     #[test]
     fn parses_response() {
         let rec = r#"{"id":"req-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}"#;
-        let Incoming::Response(r) = parse_record(rec) else { panic!() };
+        let Incoming::Response(r) = parse_record(rec) else {
+            panic!()
+        };
         assert_eq!(r.id.as_deref(), Some("req-2"));
         assert!(r.success);
         assert_eq!(r.data.unwrap()["disposition"], "started");
@@ -192,7 +265,10 @@ mod tests {
         assert_eq!(
             parse_record(rec),
             Incoming::Event(Event::MessageUpdate {
-                assistant_message_event: AssistantEvent::TextDelta { content_index: 0, delta: "Hi".into() }
+                assistant_message_event: AssistantEvent::TextDelta {
+                    content_index: 0,
+                    delta: "Hi".into()
+                }
             })
         );
     }
@@ -200,7 +276,12 @@ mod tests {
     #[test]
     fn parses_tool_end_and_strips_cr() {
         let rec = "{\"type\":\"tool_execution_end\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"result\":{},\"isError\":true}\r";
-        let Incoming::Event(Event::ToolExecutionEnd { tool_call_id, is_error, .. }) = parse_record(rec) else {
+        let Incoming::Event(Event::ToolExecutionEnd {
+            tool_call_id,
+            is_error,
+            ..
+        }) = parse_record(rec)
+        else {
             panic!()
         };
         assert_eq!(tool_call_id, "c1");
@@ -212,14 +293,19 @@ mod tests {
         let rec = r#"{"type":"compaction_start","reason":"threshold"}"#;
         assert_eq!(
             parse_record(rec),
-            Incoming::Event(Event::Other(json!({"type":"compaction_start","reason":"threshold"})))
+            Incoming::Event(Event::Other(
+                json!({"type":"compaction_start","reason":"threshold"})
+            ))
         );
     }
 
     #[test]
     fn known_event_with_unexpected_shape_is_kept() {
         let rec = r#"{"type":"message_update","assistantMessageEvent":{"type":"brand_new"}}"#;
-        assert!(matches!(parse_record(rec), Incoming::Event(Event::Other(_))));
+        assert!(matches!(
+            parse_record(rec),
+            Incoming::Event(Event::Other(_))
+        ));
     }
 
     #[test]
@@ -230,6 +316,9 @@ mod tests {
 
     #[test]
     fn malformed_line() {
-        assert!(matches!(parse_record("not json"), Incoming::Malformed { .. }));
+        assert!(matches!(
+            parse_record("not json"),
+            Incoming::Malformed { .. }
+        ));
     }
 }

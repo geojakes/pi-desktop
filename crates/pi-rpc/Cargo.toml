@@ -10,3 +10,7 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+fake-pi = { path = "../../protocol/fake-pi" }
+serde_json.workspace = true

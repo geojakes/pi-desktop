@@ -25,14 +25,22 @@ pub struct PiConfig {
 
 impl PiConfig {
     pub fn new(program: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Self {
-        Self { program: program.into(), leading_args: Vec::new(), extra_args: Vec::new(), cwd: cwd.into() }
+        Self {
+            program: program.into(),
+            leading_args: Vec::new(),
+            extra_args: Vec::new(),
+            cwd: cwd.into(),
+        }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpawnError {
     #[error("could not start {program}: {source}")]
-    Start { program: String, source: std::io::Error },
+    Start {
+        program: String,
+        source: std::io::Error,
+    },
 }
 
 /// A running `pi --mode rpc` child process.
@@ -62,7 +70,10 @@ impl PiProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|source| SpawnError::Start { program: config.program.display().to_string(), source })?;
+            .map_err(|source| SpawnError::Start {
+                program: config.program.display().to_string(),
+                source,
+            })?;
 
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -110,12 +121,18 @@ impl PiProcess {
                             }
                         }
                     }
-                    on_record(Incoming::Exited { code: wait_for_exit(&child) });
+                    on_record(Incoming::Exited {
+                        code: wait_for_exit(&child),
+                    });
                 })
                 .expect("spawn stdout thread");
         }
 
-        Ok(Self { child, stdin: Mutex::new(stdin), next_id: AtomicU64::new(1) })
+        Ok(Self {
+            child,
+            stdin: Mutex::new(stdin),
+            next_id: AtomicU64::new(1),
+        })
     }
 
     /// Returns a fresh request id (`req-1`, `req-2`, ...).
@@ -126,9 +143,9 @@ impl PiProcess {
     /// Writes one command to Pi's stdin.
     pub fn send(&self, command: &Command) -> std::io::Result<()> {
         let mut guard = self.stdin.lock().expect("stdin lock poisoned");
-        let stdin = guard
-            .as_mut()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Pi's stdin is closed"))?;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Pi's stdin is closed")
+        })?;
         stdin.write_all(command.to_record().as_bytes())?;
         stdin.flush()
     }
@@ -136,13 +153,19 @@ impl PiProcess {
     /// Sends a prompt with a fresh id and returns that id.
     pub fn prompt(&self, message: impl Into<String>) -> std::io::Result<String> {
         let id = self.next_id();
-        self.send(&Command::Prompt { id: Some(id.clone()), message: message.into(), streaming_behavior: None })?;
+        self.send(&Command::Prompt {
+            id: Some(id.clone()),
+            message: message.into(),
+            streaming_behavior: None,
+        })?;
         Ok(id)
     }
 
     /// Asks Pi to stop the current run.
     pub fn abort(&self) -> std::io::Result<()> {
-        self.send(&Command::Abort { id: Some(self.next_id()) })
+        self.send(&Command::Abort {
+            id: Some(self.next_id()),
+        })
     }
 
     /// Closes stdin, which starts Pi's orderly shutdown.

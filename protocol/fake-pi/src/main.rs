@@ -1,0 +1,288 @@
+//! `fake-pi`: plays a recorded Pi session back as `pi --mode rpc`.
+//!
+//! It accepts and ignores Pi's own options, so a host can start it in place
+//! of `pi`. Each command it reads is answered with the output real Pi gave
+//! to the matching command in the recording, with the recorded delays.
+//! Commands are answered one at a time, in order.
+//!
+//! Options (each also settable through the environment variable in brackets,
+//! which is easier when a host builds Pi's command line itself):
+//!
+//!   --recording NAME|PATH   built-in recording or a .jsonl file  [FAKE_PI_RECORDING] (default: chat)
+//!   --speed X               multiply delays by X; 0 plays instantly [FAKE_PI_SPEED] (default: 1)
+//!   --loop                  start the recording again when it runs out [FAKE_PI_LOOP=1]
+//!   --crash-after N         exit abruptly after writing N records   [FAKE_PI_CRASH_AFTER]
+//!   --crash-once FILE       crash only if FILE does not exist yet, then create it [FAKE_PI_CRASH_ONCE]
+//!   --exit-code N           exit code for a crash (default 1)       [FAKE_PI_EXIT_CODE]
+//!   --bad-line-after N      write one line that is not JSON after N records [FAKE_PI_BAD_LINE_AFTER]
+//!   --version               print the recording's Pi version and exit
+//!
+//! Answering a dialog: the recording continues with whatever answer was
+//! recorded, whatever the client sent. A command the recording has no
+//! answer for gets `success: false`, except `get_state`, which gets a
+//! minimal idle state.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use fake_pi::{Output, Recording, Segment, rewrite_id};
+use serde_json::{Map, Value, json};
+
+struct Options {
+    recording: String,
+    speed: f64,
+    looping: bool,
+    crash_after: Option<u64>,
+    crash_once: Option<PathBuf>,
+    exit_code: i32,
+    bad_line_after: Option<u64>,
+    print_version: bool,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn parse_options() -> Result<Options, String> {
+    let mut o = Options {
+        recording: env("FAKE_PI_RECORDING").unwrap_or_else(|| "chat".into()),
+        speed: env("FAKE_PI_SPEED")
+            .map(|s| s.parse().map_err(|_| "FAKE_PI_SPEED"))
+            .transpose()?
+            .unwrap_or(1.0),
+        looping: env("FAKE_PI_LOOP").is_some_and(|v| v != "0"),
+        crash_after: env("FAKE_PI_CRASH_AFTER")
+            .map(|s| s.parse().map_err(|_| "FAKE_PI_CRASH_AFTER"))
+            .transpose()?,
+        crash_once: env("FAKE_PI_CRASH_ONCE").map(PathBuf::from),
+        exit_code: env("FAKE_PI_EXIT_CODE")
+            .map(|s| s.parse().map_err(|_| "FAKE_PI_EXIT_CODE"))
+            .transpose()?
+            .unwrap_or(1),
+        bad_line_after: env("FAKE_PI_BAD_LINE_AFTER")
+            .map(|s| s.parse().map_err(|_| "FAKE_PI_BAD_LINE_AFTER"))
+            .transpose()?,
+        print_version: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--recording" => o.recording = value("--recording")?,
+            "--speed" => o.speed = value("--speed")?.parse().map_err(|_| "--speed")?,
+            "--loop" => o.looping = true,
+            "--crash-after" => {
+                o.crash_after = Some(
+                    value("--crash-after")?
+                        .parse()
+                        .map_err(|_| "--crash-after")?,
+                )
+            }
+            "--crash-once" => o.crash_once = Some(value("--crash-once")?.into()),
+            "--exit-code" => {
+                o.exit_code = value("--exit-code")?.parse().map_err(|_| "--exit-code")?
+            }
+            "--bad-line-after" => {
+                o.bad_line_after = Some(
+                    value("--bad-line-after")?
+                        .parse()
+                        .map_err(|_| "--bad-line-after")?,
+                )
+            }
+            "--version" | "-v" => o.print_version = true,
+            // Anything else is one of Pi's own options (--mode rpc,
+            // --session-dir DIR, -e EXT, ...): accepted and ignored.
+            _ => {}
+        }
+    }
+    Ok(o)
+}
+
+enum Input {
+    Command(Map<String, Value>),
+    Malformed(String),
+    Eof,
+}
+
+struct Player {
+    segments: Vec<Segment>,
+    cursor: usize,
+    options: Options,
+    written: u64,
+    bad_line_done: bool,
+    stdout: std::io::Stdout,
+}
+
+impl Player {
+    fn write_record(&mut self, record: &Value) {
+        let mut out = self.stdout.lock();
+        let _ = writeln!(out, "{}", serde_json::to_string(record).unwrap());
+        let _ = out.flush();
+        drop(out);
+        self.written += 1;
+        if let Some(n) = self.options.bad_line_after
+            && !self.bad_line_done
+            && self.written >= n
+        {
+            self.bad_line_done = true;
+            let mut out = self.stdout.lock();
+            let _ = writeln!(out, "this line is not JSON {{");
+            let _ = out.flush();
+        }
+        self.maybe_crash();
+    }
+
+    fn maybe_crash(&self) {
+        let Some(n) = self.options.crash_after else {
+            return;
+        };
+        if self.written < n {
+            return;
+        }
+        if let Some(marker) = &self.options.crash_once {
+            if marker.exists() {
+                return;
+            }
+            let _ = std::fs::write(marker, b"crashed\n");
+        }
+        eprintln!("fake-pi: crashing after {} records, as asked", self.written);
+        std::process::exit(self.options.exit_code);
+    }
+
+    /// Finds the next segment answering a command of this type.
+    fn find(&mut self, kind: &str) -> Option<Segment> {
+        let matches = |s: &Segment| s.command.get("type").and_then(Value::as_str) == Some(kind);
+        if let Some(i) = self.segments[self.cursor..].iter().position(matches) {
+            let i = self.cursor + i;
+            self.cursor = i + 1;
+            return Some(self.segments[i].clone());
+        }
+        if self.options.looping
+            && kind != "extension_ui_response"
+            && let Some(i) = self.segments.iter().position(matches)
+        {
+            self.cursor = i + 1;
+            return Some(self.segments[i].clone());
+        }
+        None
+    }
+
+    fn handle(&mut self, command: Map<String, Value>) {
+        let kind = command
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let live_id = command.get("id").and_then(Value::as_str).map(str::to_owned);
+        if let Some(segment) = self.find(&kind) {
+            let recorded_id = segment
+                .command
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            for (delay, output) in segment.output {
+                if self.options.speed > 0.0 && delay > 0 {
+                    thread::sleep(Duration::from_secs_f64(
+                        delay as f64 * self.options.speed / 1000.0,
+                    ));
+                }
+                match output {
+                    Output::Record(record) => {
+                        let record = rewrite_id(record, recorded_id.as_deref(), live_id.as_deref());
+                        self.write_record(&record);
+                    }
+                    Output::Stderr(line) => eprintln!("{line}"),
+                }
+            }
+            return;
+        }
+        if kind == "extension_ui_response" {
+            return; // Pi sends no response to dialog answers.
+        }
+        let mut response = json!({"type": "response", "command": kind});
+        if let Some(id) = &live_id {
+            response["id"] = json!(id);
+        }
+        if kind == "get_state" {
+            response["success"] = json!(true);
+            response["data"] = json!({"isStreaming": false, "isCompacting": false, "messageCount": 0, "pendingMessageCount": 0});
+        } else {
+            response["success"] = json!(false);
+            response["error"] = json!(format!("fake-pi: the recording has no answer for {kind}"));
+        }
+        self.write_record(&response);
+    }
+}
+
+fn main() {
+    let options = match parse_options() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("fake-pi: {e}");
+            std::process::exit(2);
+        }
+    };
+    let recording = match Recording::load(&options.recording) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fake-pi: {e}");
+            std::process::exit(2);
+        }
+    };
+    if options.print_version {
+        println!("{}", recording.pi_version);
+        return;
+    }
+
+    let mut player = Player {
+        segments: recording.segments(),
+        cursor: 0,
+        options,
+        written: 0,
+        bad_line_done: false,
+        stdout: std::io::stdout(),
+    };
+    player.maybe_crash(); // --crash-after 0 crashes at start.
+
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        // Split on LF only, like Pi; strip a trailing CR.
+        let mut reader = BufReader::new(std::io::stdin().lock());
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let input = match serde_json::from_slice::<Value>(&buf) {
+                Ok(Value::Object(map)) => Input::Command(map),
+                Ok(_) => Input::Malformed("expected a JSON object".into()),
+                Err(e) => Input::Malformed(e.to_string()),
+            };
+            if tx.send(input).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Input::Eof);
+    });
+
+    while let Ok(input) = rx.recv() {
+        match input {
+            Input::Command(cmd) => player.handle(cmd),
+            Input::Malformed(err) => player.write_record(
+                &json!({"type":"response","command":"parse","success":false,"error":format!("Failed to parse command: {err}")}),
+            ),
+            Input::Eof => break,
+        }
+    }
+}
