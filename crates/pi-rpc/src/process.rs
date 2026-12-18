@@ -173,6 +173,35 @@ impl PiProcess {
         self.stdin.lock().expect("stdin lock poisoned").take();
     }
 
+    /// Closes stdin, and kills Pi if it has not exited after `grace`. Pi
+    /// does not always exit on a closed stdin while a tool runs, and an old
+    /// Pi must not keep working in a folder the user left.
+    pub fn shutdown_then_kill(self: &Arc<Self>, grace: std::time::Duration) {
+        self.shutdown();
+        let pi = self.clone();
+        thread::Builder::new()
+            .name("pi-reaper".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + grace;
+                while std::time::Instant::now() < deadline {
+                    if pi.has_exited() {
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(25));
+                }
+                pi.kill();
+            })
+            .expect("spawn reaper thread");
+    }
+
+    /// True once the process has exited.
+    pub fn has_exited(&self) -> bool {
+        self.child
+            .lock()
+            .map(|mut c| !matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(true)
+    }
+
     /// Kills the process without waiting for Pi to finish its work.
     pub fn kill(&self) {
         self.shutdown();

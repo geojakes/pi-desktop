@@ -13,12 +13,16 @@
 //!   --loop                  start the recording again when it runs out [FAKE_PI_LOOP=1]
 //!   --crash-after N         exit abruptly after writing N records   [FAKE_PI_CRASH_AFTER]
 //!   --crash-once FILE       crash only if FILE does not exist yet, then create it [FAKE_PI_CRASH_ONCE]
+//!   --crash-while FILE      crash (as --crash-after says) only while FILE exists [FAKE_PI_CRASH_WHILE]
 //!   --exit-code N           exit code for a crash (default 1)       [FAKE_PI_EXIT_CODE]
 //!   --bad-line-after N      write one line that is not JSON after N records [FAKE_PI_BAD_LINE_AFTER]
+//!   --exit-delay-ms N       wait N ms after stdin closes before exiting, like a slow Pi [FAKE_PI_EXIT_DELAY_MS]
 //!   --version               print the recording's Pi version and exit
 //!
-//! Answering a dialog: the recording continues with whatever answer was
-//! recorded, whatever the client sent. A command the recording has no
+//! Answering a dialog: the answer must have the id of an open dialog request
+//! and the same `confirmed`, `value` and `cancelled` as the recorded answer.
+//! Otherwise Fake Pi writes why to stderr and exits with code 3
+//! (`EXIT_WRONG_ANSWER`), which a host sees as a crash. A command the recording has no
 //! answer for gets `success: false`, except `get_state`, which gets a
 //! minimal idle state.
 
@@ -28,7 +32,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use fake_pi::{Output, Recording, Segment, rewrite_id};
+use fake_pi::{EXIT_WRONG_ANSWER, Output, Recording, Segment, answer_mismatch, rewrite_id};
 use serde_json::{Map, Value, json};
 
 struct Options {
@@ -37,8 +41,10 @@ struct Options {
     looping: bool,
     crash_after: Option<u64>,
     crash_once: Option<PathBuf>,
+    crash_while: Option<PathBuf>,
     exit_code: i32,
     bad_line_after: Option<u64>,
+    exit_delay_ms: u64,
     print_version: bool,
 }
 
@@ -58,6 +64,7 @@ fn parse_options() -> Result<Options, String> {
             .map(|s| s.parse().map_err(|_| "FAKE_PI_CRASH_AFTER"))
             .transpose()?,
         crash_once: env("FAKE_PI_CRASH_ONCE").map(PathBuf::from),
+        crash_while: env("FAKE_PI_CRASH_WHILE").map(PathBuf::from),
         exit_code: env("FAKE_PI_EXIT_CODE")
             .map(|s| s.parse().map_err(|_| "FAKE_PI_EXIT_CODE"))
             .transpose()?
@@ -65,6 +72,10 @@ fn parse_options() -> Result<Options, String> {
         bad_line_after: env("FAKE_PI_BAD_LINE_AFTER")
             .map(|s| s.parse().map_err(|_| "FAKE_PI_BAD_LINE_AFTER"))
             .transpose()?,
+        exit_delay_ms: env("FAKE_PI_EXIT_DELAY_MS")
+            .map(|s| s.parse().map_err(|_| "FAKE_PI_EXIT_DELAY_MS"))
+            .transpose()?
+            .unwrap_or(0),
         print_version: false,
     };
     let mut args = std::env::args().skip(1);
@@ -82,6 +93,7 @@ fn parse_options() -> Result<Options, String> {
                 )
             }
             "--crash-once" => o.crash_once = Some(value("--crash-once")?.into()),
+            "--crash-while" => o.crash_while = Some(value("--crash-while")?.into()),
             "--exit-code" => {
                 o.exit_code = value("--exit-code")?.parse().map_err(|_| "--exit-code")?
             }
@@ -91,6 +103,11 @@ fn parse_options() -> Result<Options, String> {
                         .parse()
                         .map_err(|_| "--bad-line-after")?,
                 )
+            }
+            "--exit-delay-ms" => {
+                o.exit_delay_ms = value("--exit-delay-ms")?
+                    .parse()
+                    .map_err(|_| "--exit-delay-ms")?
             }
             "--version" | "-v" => o.print_version = true,
             // Anything else is one of Pi's own options (--mode rpc,
@@ -113,11 +130,22 @@ struct Player {
     options: Options,
     written: u64,
     bad_line_done: bool,
+    /// Ids of dialog requests written and not answered yet.
+    open_dialogs: Vec<String>,
     stdout: std::io::Stdout,
 }
 
 impl Player {
     fn write_record(&mut self, record: &Value) {
+        if record["type"] == "extension_ui_request"
+            && matches!(
+                record["method"].as_str(),
+                Some("select" | "confirm" | "input" | "editor")
+            )
+            && let Some(id) = record["id"].as_str()
+        {
+            self.open_dialogs.push(id.to_owned());
+        }
         let mut out = self.stdout.lock();
         let _ = writeln!(out, "{}", serde_json::to_string(record).unwrap());
         let _ = out.flush();
@@ -140,6 +168,11 @@ impl Player {
             return;
         };
         if self.written < n {
+            return;
+        }
+        if let Some(file) = &self.options.crash_while
+            && !file.exists()
+        {
             return;
         }
         if let Some(marker) = &self.options.crash_once {
@@ -170,6 +203,34 @@ impl Player {
         None
     }
 
+    /// Writes a segment's output with the recorded delays, giving Pi's
+    /// response the live command id.
+    fn play(&mut self, segment: Segment, live_id: Option<&str>) {
+        let recorded_id = segment
+            .command
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        for (delay, output) in segment.output {
+            if self.options.speed > 0.0 && delay > 0 {
+                thread::sleep(Duration::from_secs_f64(
+                    delay as f64 * self.options.speed / 1000.0,
+                ));
+            }
+            match output {
+                Output::Record(record) => {
+                    let record = if segment.command["type"] == "extension_ui_response" {
+                        record
+                    } else {
+                        rewrite_id(record, recorded_id.as_deref(), live_id)
+                    };
+                    self.write_record(&record);
+                }
+                Output::Stderr(line) => eprintln!("{line}"),
+            }
+        }
+    }
+
     fn handle(&mut self, command: Map<String, Value>) {
         let kind = command
             .get("type")
@@ -177,30 +238,23 @@ impl Player {
             .unwrap_or_default()
             .to_owned();
         let live_id = command.get("id").and_then(Value::as_str).map(str::to_owned);
-        if let Some(segment) = self.find(&kind) {
-            let recorded_id = segment
-                .command
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            for (delay, output) in segment.output {
-                if self.options.speed > 0.0 && delay > 0 {
-                    thread::sleep(Duration::from_secs_f64(
-                        delay as f64 * self.options.speed / 1000.0,
-                    ));
-                }
-                match output {
-                    Output::Record(record) => {
-                        let record = rewrite_id(record, recorded_id.as_deref(), live_id.as_deref());
-                        self.write_record(&record);
-                    }
-                    Output::Stderr(line) => eprintln!("{line}"),
-                }
+        if kind == "extension_ui_response" {
+            let segment = self.find(&kind);
+            if let Some(why) = answer_mismatch(
+                &command,
+                segment.as_ref().map(|s| &s.command),
+                &self.open_dialogs,
+            ) {
+                eprintln!("fake-pi: wrong dialog answer: {why}");
+                std::process::exit(EXIT_WRONG_ANSWER);
             }
+            self.open_dialogs.retain(|d| Some(d) != live_id.as_ref());
+            self.play(segment.expect("checked above"), None);
             return;
         }
-        if kind == "extension_ui_response" {
-            return; // Pi sends no response to dialog answers.
+        if let Some(segment) = self.find(&kind) {
+            self.play(segment, live_id.as_deref());
+            return;
         }
         let mut response = json!({"type": "response", "command": kind});
         if let Some(id) = &live_id {
@@ -243,6 +297,7 @@ fn main() {
         options,
         written: 0,
         bad_line_done: false,
+        open_dialogs: Vec::new(),
         stdout: std::io::stdout(),
     };
     player.maybe_crash(); // --crash-after 0 crashes at start.
@@ -284,5 +339,9 @@ fn main() {
             ),
             Input::Eof => break,
         }
+    }
+    // Real Pi takes a while to shut down after its stdin closes.
+    if player.options.exit_delay_ms > 0 {
+        thread::sleep(Duration::from_millis(player.options.exit_delay_ms));
     }
 }

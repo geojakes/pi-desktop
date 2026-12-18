@@ -43,6 +43,9 @@
           "$ref": "#/$defs/AckMessage"
         },
         {
+          "$ref": "#/$defs/ReplayMessage"
+        },
+        {
           "$ref": "#/$defs/CaughtUpMessage"
         },
         {
@@ -106,7 +109,7 @@
       "description": "Lowest and highest protocol versions, inclusive. Versions start at 1."
     },
     "CommandMessage": {
-      "description": "A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice.",
+      "description": "A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice. When Pi is stopping, starting or restarting, the host holds the command and passes it on once Pi is up.",
       "type": "object",
       "required": [
         "command",
@@ -145,7 +148,7 @@
       }
     },
     "ResumeFromMessage": {
-      "description": "Asks the host to send every numbered message after `seq`, then live ones. Until a client sends this, the host sends it no numbered messages. `seq` 0 means from the start of the journal.",
+      "description": "Asks the host to replay the journal and then send live messages. Until a client sends this, the host sends it no numbered messages. The host always answers with `replay`, then the replayed numbered messages, then any open dialogs again, then `caughtUp`. A client with no cache sends the journal id from `welcome`, epoch 0 and seq 0.",
       "type": "object",
       "required": [
         "resumeFrom"
@@ -153,7 +156,33 @@
       "additionalProperties": false,
       "properties": {
         "resumeFrom": {
-          "$ref": "#/$defs/Position"
+          "$ref": "#/$defs/ResumeFrom"
+        }
+      }
+    },
+    "ResumeFrom": {
+      "description": "The last numbered message the client has, and the journal it came from.",
+      "type": "object",
+      "required": [
+        "journal",
+        "epoch",
+        "seq"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "journal": {
+          "description": "The journal id the client's cache came from (`welcome.journal`).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -211,7 +240,8 @@
           "description": "Dismisses the dialog.",
           "type": "boolean"
         }
-      }
+      },
+      "description": "The answer to an open dialog. A confirm dialog needs `confirmed` or `cancelled`; select, input and editor need `value` or `cancelled`; a select `value` must be one of the dialog's options. The host answers an invalid or late answer with `error` and leaves the dialog as it was."
     },
     "WelcomeMessage": {
       "type": "object",
@@ -230,6 +260,7 @@
       "required": [
         "protocol",
         "host",
+        "journal",
         "epoch",
         "seq",
         "status",
@@ -245,6 +276,12 @@
         "host": {
           "description": "The host program and version, such as `reference-host 0.1.0`.",
           "type": "string"
+        },
+        "journal": {
+          "description": "The id of this session's journal: random, made when the journal is created, kept across host restarts and new epochs. A new journal always gets a new id. Clients compare it for equality only; when it differs from the id their cache came from, they drop the cache and resume from seq 0.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
         },
         "pi": {
           "description": "Pi's version, when known.",
@@ -267,7 +304,7 @@
           "$ref": "#/$defs/Status"
         },
         "openDialogs": {
-          "description": "Dialogs waiting for an answer. They are also sent again, numbered, after `resumeFrom`.",
+          "description": "Dialogs waiting for an answer. They are also sent again after the replay that `resumeFrom` asks for, with their original `epoch` and `seq`, which can be lower than the resume position.",
           "type": "array",
           "items": {
             "type": "string"
@@ -317,7 +354,7 @@
       }
     },
     "Ack": {
-      "description": "The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error`, the host refused the command and Pi never saw it.",
+      "description": "The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed.",
       "type": "object",
       "required": [
         "key"
@@ -331,12 +368,33 @@
           "type": "string"
         },
         "error": {
+          "description": "Why the host refused the command, for people.",
           "type": "string"
+        },
+        "code": {
+          "$ref": "#/$defs/RefusalCode"
         }
+      },
+      "dependentRequired": {
+        "error": [
+          "code"
+        ],
+        "code": [
+          "error"
+        ]
       }
     },
+    "RefusalCode": {
+      "description": "Why a command was refused, for programs. `blocked`: the host never runs this command (it would replace the session). `invalid`: the command is malformed. `unavailable`: Pi could not take the command now (it did not start in time, or the write failed); a retry can succeed.",
+      "type": "string",
+      "enum": [
+        "blocked",
+        "invalid",
+        "unavailable"
+      ]
+    },
     "CaughtUpMessage": {
-      "description": "Sent once after the replay that `resumeFrom` asked for. Messages after it are live.",
+      "description": "Sent after the replay (and the open dialogs) that `resumeFrom` asked for, also when there was nothing to replay. Messages after it are live. It carries the position of the latest numbered message.",
       "type": "object",
       "required": [
         "caughtUp"
@@ -345,6 +403,33 @@
       "properties": {
         "caughtUp": {
           "$ref": "#/$defs/Position"
+        }
+      }
+    },
+    "ReplayMessage": {
+      "description": "The first answer to `resumeFrom`. The numbered messages that follow start at `from`, or at the next seq the journal still has. With `reset`, the client's cache came from another journal or a position this host cannot place: the client drops everything it cached before applying the replay. In every case the client drops cached messages with seq >= `from`.",
+      "type": "object",
+      "required": [
+        "replay"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "replay": {
+          "type": "object",
+          "required": [
+            "from",
+            "reset"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "reset": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },
@@ -384,7 +469,7 @@
       "additionalProperties": true
     },
     "Status": {
-      "description": "The session's state. `starting`: Pi is starting. `idle`: Pi waits for a prompt. `working`: Pi is running a prompt. `restarting`: Pi exited and the host starts it again. `stopped`: Pi was stopped on purpose. `failed`: Pi kept crashing and the host gave up.",
+      "description": "The session's state. `starting`: Pi is starting. `idle`: Pi waits for a prompt. `working`: Pi is running a prompt or compacting. `restarting`: Pi exited and the host starts it again. `stopped`: Pi was stopped on purpose (idle timeout); the next command starts it again. `failed`: Pi kept crashing and the host gave up; the next command resets the crash count and starts it again.",
       "type": "string",
       "enum": [
         "starting",

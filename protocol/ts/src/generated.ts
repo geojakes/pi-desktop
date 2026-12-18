@@ -24,6 +24,7 @@ export type HostMessage =
   | WelcomeMessage
   | RefusedMessage
   | AckMessage
+  | ReplayMessage
   | CaughtUpMessage
   | ErrorMessage
   | RecordMessage
@@ -31,7 +32,7 @@ export type HostMessage =
   | DialogMessage
   | DialogClosedMessage;
 /**
- * The session's state. `starting`: Pi is starting. `idle`: Pi waits for a prompt. `working`: Pi is running a prompt. `restarting`: Pi exited and the host starts it again. `stopped`: Pi was stopped on purpose. `failed`: Pi kept crashing and the host gave up.
+ * The session's state. `starting`: Pi is starting. `idle`: Pi waits for a prompt. `working`: Pi is running a prompt or compacting. `restarting`: Pi exited and the host starts it again. `stopped`: Pi was stopped on purpose (idle timeout); the next command starts it again. `failed`: Pi kept crashing and the host gave up; the next command resets the crash count and starts it again.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "Status".
@@ -47,6 +48,13 @@ export type Status = "starting" | "idle" | "working" | "restarting" | "stopped" 
  * via the `definition` "VersionRange".
  */
 export type VersionRange1 = [number, number];
+/**
+ * Why a command was refused, for programs. `blocked`: the host never runs this command (it would replace the session). `invalid`: the command is malformed. `unavailable`: Pi could not take the command now (it did not start in time, or the write failed); a retry can succeed.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "RefusalCode".
+ */
+export type RefusalCode = "blocked" | "invalid" | "unavailable";
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -76,7 +84,7 @@ export interface Hello {
   client: string;
 }
 /**
- * A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice.
+ * A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice. When Pi is stopping, starting or restarting, the host holds the command and passes it on once Pi is up.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "CommandMessage".
@@ -99,19 +107,25 @@ export interface PiCommand {
   [k: string]: unknown;
 }
 /**
- * Asks the host to send every numbered message after `seq`, then live ones. Until a client sends this, the host sends it no numbered messages. `seq` 0 means from the start of the journal.
+ * Asks the host to replay the journal and then send live messages. Until a client sends this, the host sends it no numbered messages. The host always answers with `replay`, then the replayed numbered messages, then any open dialogs again, then `caughtUp`. A client with no cache sends the journal id from `welcome`, epoch 0 and seq 0.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "ResumeFromMessage".
  */
 export interface ResumeFromMessage {
-  resumeFrom: Position;
+  resumeFrom: ResumeFrom;
 }
 /**
+ * The last numbered message the client has, and the journal it came from.
+ *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
- * via the `definition` "Position".
+ * via the `definition` "ResumeFrom".
  */
-export interface Position {
+export interface ResumeFrom {
+  /**
+   * The journal id the client's cache came from (`welcome.journal`).
+   */
+  journal: string;
   epoch: number;
   seq: number;
 }
@@ -125,6 +139,8 @@ export interface AnswerMessage {
   answer: Answer;
 }
 /**
+ * The answer to an open dialog. A confirm dialog needs `confirmed` or `cancelled`; select, input and editor need `value` or `cancelled`; a select `value` must be one of the dialog's options. The host answers an invalid or late answer with `error` and leaves the dialog as it was.
+ *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "Answer".
  */
@@ -167,6 +183,10 @@ export interface Welcome {
    */
   host: string;
   /**
+   * The id of this session's journal: random, made when the journal is created, kept across host restarts and new epochs. A new journal always gets a new id. Clients compare it for equality only; when it differs from the id their cache came from, they drop the cache and resume from seq 0.
+   */
+  journal: string;
+  /**
    * Pi's version, when known.
    */
   pi?: string | null;
@@ -180,7 +200,7 @@ export interface Welcome {
   seq: number;
   status: Status;
   /**
-   * Dialogs waiting for an answer. They are also sent again, numbered, after `resumeFrom`.
+   * Dialogs waiting for an answer. They are also sent again after the replay that `resumeFrom` asks for, with their original `epoch` and `seq`, which can be lower than the resume position.
    */
   openDialogs: string[];
 }
@@ -209,7 +229,7 @@ export interface AckMessage {
   ack: Ack;
 }
 /**
- * The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error`, the host refused the command and Pi never saw it.
+ * The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "Ack".
@@ -217,16 +237,40 @@ export interface AckMessage {
 export interface Ack {
   key: string;
   id?: string;
+  /**
+   * Why the host refused the command, for people.
+   */
   error?: string;
+  code?: RefusalCode;
 }
 /**
- * Sent once after the replay that `resumeFrom` asked for. Messages after it are live.
+ * The first answer to `resumeFrom`. The numbered messages that follow start at `from`, or at the next seq the journal still has. With `reset`, the client's cache came from another journal or a position this host cannot place: the client drops everything it cached before applying the replay. In every case the client drops cached messages with seq >= `from`.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ReplayMessage".
+ */
+export interface ReplayMessage {
+  replay: {
+    from: number;
+    reset: boolean;
+  };
+}
+/**
+ * Sent after the replay (and the open dialogs) that `resumeFrom` asked for, also when there was nothing to replay. Messages after it are live. It carries the position of the latest numbered message.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "CaughtUpMessage".
  */
 export interface CaughtUpMessage {
   caughtUp: Position;
+}
+/**
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "Position".
+ */
+export interface Position {
+  epoch: number;
+  seq: number;
 }
 /**
  * The client sent something the host cannot use, such as invalid JSON or a message before `hello`.

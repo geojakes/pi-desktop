@@ -59,7 +59,8 @@ impl ChatView {
 
     fn start_pi(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.pi.take() {
-            old.shutdown();
+            // Pi in the middle of a tool may ignore a closed stdin.
+            old.shutdown_then_kill(std::time::Duration::from_secs(3));
         }
         self.chat = Chat::new();
         self.problem = None;
@@ -70,7 +71,15 @@ impl ChatView {
                 return;
             }
         };
-        let config = PiConfig::new(program, self.folder.clone());
+        let mut config = PiConfig::new(program, self.folder.clone());
+        // Desktop sessions are kept apart from terminal Pi's, so test chats
+        // never show up in `pi -r`.
+        match pi_rpc::desktop_session_dir() {
+            Some(dir) if std::fs::create_dir_all(&dir).is_ok() => {
+                config.extra_args = vec!["--session-dir".into(), dir.display().to_string()];
+            }
+            _ => config.extra_args = vec!["--no-session".into()],
+        }
         let (tx, mut rx) = unbounded::<Incoming>();
         let sender: UnboundedSender<Incoming> = tx;
         match PiProcess::spawn(&config, move |rec| {
@@ -128,6 +137,8 @@ impl ChatView {
             self.chat
                 .transcript
                 .push_notice("Could not send the prompt: Pi is not running.");
+        } else {
+            self.chat.prompt_sent();
         }
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -169,6 +180,7 @@ impl ChatView {
             ChatStatus::Starting => "Starting Pi…",
             ChatStatus::Idle => "Ready",
             ChatStatus::Working => "Pi is working…",
+            ChatStatus::Compacting => "Pi is compacting the conversation…",
             ChatStatus::Exited(_) => "Pi stopped",
         }
     }

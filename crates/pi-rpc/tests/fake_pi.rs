@@ -248,3 +248,28 @@ fn abort_shows_one_stopped_notice() {
         .collect();
     assert_eq!(notices, vec!["Stopped."]);
 }
+
+#[test]
+fn a_pi_that_ignores_a_closed_stdin_is_killed() {
+    // Fake Pi waits ten seconds after its stdin closes, like a Pi busy in a
+    // long tool call.
+    let mut config = fake_pi("chat");
+    config
+        .extra_args
+        .extend(["--exit-delay-ms".into(), "10000".into()]);
+    let (pi, rx) = start(&config);
+    let pi = std::sync::Arc::new(pi);
+    let started = std::time::Instant::now();
+    pi.shutdown_then_kill(Duration::from_millis(300));
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)).expect("Pi exits") {
+            Incoming::Exited { code } => {
+                assert_eq!(code, None, "killed by a signal");
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(pi.has_exited());
+}

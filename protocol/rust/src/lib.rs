@@ -10,7 +10,8 @@
 //! ```text
 //! client -> host  {"hello":{"protocol":[1,1],"client":"mac-7f3a"}}
 //! host -> client  {"welcome":{"protocol":1,"host":"reference-host 0.1.0",...}}
-//! client -> host  {"resumeFrom":{"epoch":0,"seq":0}}
+//! client -> host  {"resumeFrom":{"journal":"j-5c1e...","epoch":0,"seq":0}}
+//! host -> client  {"replay":{"from":1,"reset":false}}
 //! host -> client  {"epoch":1,"seq":1,"status":"starting"} ... {"caughtUp":{...}}
 //! client -> host  {"command":{"type":"prompt","message":"hi"},"key":"k-1"}
 //! host -> client  {"ack":{"key":"k-1","id":"h-1"}}
@@ -77,9 +78,17 @@ impl ClientMessage {
         })
     }
 
-    pub fn resume_from(epoch: u64, seq: u64) -> Self {
+    /// Resumes from `(epoch, seq)` of the journal `journal` (the id from
+    /// `welcome`). A client with no cache passes epoch 0 and seq 0.
+    pub fn resume_from(journal: &str, epoch: u64, seq: u64) -> Self {
         ClientMessage::ResumeFromMessage(ResumeFromMessage {
-            resume_from: Position { epoch, seq },
+            resume_from: ResumeFrom {
+                journal: journal
+                    .try_into()
+                    .expect("journal id must be 1 to 128 characters"),
+                epoch,
+                seq,
+            },
         })
     }
 
@@ -138,20 +147,24 @@ mod tests {
             "client",
             json!({"command":{"type":"prompt","message":"hi"},"key":"k-91"}),
         );
-        check("client", json!({"resumeFrom":{"epoch":3,"seq":1180}}));
+        check(
+            "client",
+            json!({"resumeFrom":{"journal":"j-5c1e","epoch":3,"seq":1180}}),
+        );
         check(
             "client",
             json!({"answer":{"dialog":"d-4","confirmed":true}}),
         );
         check(
             "host",
-            json!({"welcome":{"protocol":1,"host":"reference-host 0.1.0","pi":"1.10.0","epoch":3,"seq":1187,"status":"idle","openDialogs":[]}}),
+            json!({"welcome":{"protocol":1,"host":"reference-host 0.1.0","journal":"j-5c1e","pi":"1.10.0","epoch":3,"seq":1187,"status":"idle","openDialogs":[]}}),
         );
         check("host", json!({"ack":{"key":"k-91","id":"h-512"}}));
         check(
             "host",
-            json!({"ack":{"key":"k-92","error":"new_session is not allowed"}}),
+            json!({"ack":{"key":"k-92","error":"new_session is not allowed","code":"blocked"}}),
         );
+        check("host", json!({"replay":{"from":1181,"reset":false}}));
         check(
             "host",
             json!({"epoch":3,"seq":1188,"record":{"type":"agent_start"}}),
@@ -185,6 +198,13 @@ mod tests {
             json!({"epoch":1,"seq":2,"record":{"type":"x"},"status":"idle"}),
         );
         reject("host", json!({"epoch":1,"seq":2,"status":"sleeping"}));
+        reject("client", json!({"resumeFrom":{"epoch":3,"seq":1180}}));
+        reject("host", json!({"ack":{"key":"k","error":"no code"}}));
+        reject(
+            "host",
+            json!({"ack":{"key":"k","error":"x","code":"later"}}),
+        );
+        reject("host", json!({"replay":{"from":0,"reset":false}}));
     }
 
     #[test]
@@ -192,7 +212,7 @@ mod tests {
         let msgs = [
             ClientMessage::hello("mac-1"),
             ClientMessage::command("k-1", json!({"type":"prompt","message":"hi"})),
-            ClientMessage::resume_from(2, 40),
+            ClientMessage::resume_from("j-1", 2, 40),
             ClientMessage::answer(Answer {
                 dialog: "d-1".into(),
                 value: Some("Allow".into()),

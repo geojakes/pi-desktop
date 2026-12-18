@@ -27,8 +27,59 @@ pub const RECORDINGS: &[(&str, &str)] = &[
         "dialog-cancel",
         include_str!("../../recordings/dialog-cancel.jsonl"),
     ),
+    (
+        "dialog-deny",
+        include_str!("../../recordings/dialog-deny.jsonl"),
+    ),
+    (
+        "dialog-select",
+        include_str!("../../recordings/dialog-select.jsonl"),
+    ),
     ("steer", include_str!("../../recordings/steer.jsonl")),
 ];
+
+/// The exit code Fake Pi uses when a dialog answer does not match the
+/// recording: wrong id, an answer to no open dialog, or a different answer.
+pub const EXIT_WRONG_ANSWER: i32 = 3;
+
+/// The fields of an `extension_ui_response` that carry the answer.
+pub const ANSWER_FIELDS: &[&str] = &["confirmed", "value", "cancelled"];
+
+/// Checks a live dialog answer against the recorded one. `open` holds the
+/// ids of the dialog requests Fake Pi has written and not seen answered.
+/// Returns why they differ, or `None` when they match.
+pub fn answer_mismatch(
+    live: &Map<String, Value>,
+    recorded: Option<&Map<String, Value>>,
+    open: &[String],
+) -> Option<String> {
+    let id = live.get("id").and_then(Value::as_str).unwrap_or_default();
+    if !open.iter().any(|o| o == id) {
+        return Some(format!(
+            "answer for dialog id {id:?}, but the open dialogs are {open:?}"
+        ));
+    }
+    let Some(recorded) = recorded else {
+        return Some("the recording has no answer at this point".into());
+    };
+    let recorded_id = recorded
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if recorded_id != id {
+        return Some(format!(
+            "answer for dialog id {id:?}, but the recording answers {recorded_id:?}"
+        ));
+    }
+    let pick = |m: &Map<String, Value>| -> Vec<(String, Value)> {
+        ANSWER_FIELDS
+            .iter()
+            .filter_map(|k| m.get(*k).map(|v| (k.to_string(), v.clone())))
+            .collect()
+    };
+    let (want, got) = (pick(recorded), pick(live));
+    (want != got).then(|| format!("the recording answers {want:?}, the client sent {got:?}"))
+}
 
 /// Finds the `fake-pi` executable for tests in other crates: `FAKE_PI_BIN`,
 /// or Cargo's target folder above the running test binary (`cargo test`
@@ -43,7 +94,40 @@ pub fn binary_path() -> Option<std::path::PathBuf> {
     } else {
         "fake-pi"
     };
-    exe.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
+    if let Some(found) = exe.ancestors().map(|d| d.join(name)).find(|p| p.is_file()) {
+        return Some(found);
+    }
+    build_for_tests(&exe, name)
+}
+
+/// `cargo test -p some-crate` builds only that crate's binaries, so Fake Pi
+/// may be missing. Builds it once with the Cargo that compiled this crate,
+/// into its own target folder (the main one is locked while tests run).
+fn build_for_tests(exe: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    static BUILT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let cargo = option_env!("CARGO").unwrap_or("cargo");
+            let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+            let target = exe.parent()?.join("fake-pi-for-tests");
+            let status = std::process::Command::new(cargo)
+                .args([
+                    "build",
+                    "--quiet",
+                    "--bin",
+                    "fake-pi",
+                    "--manifest-path",
+                    manifest,
+                ])
+                .arg("--target-dir")
+                .arg(&target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .ok()?;
+            let path = target.join("debug").join(name);
+            (status.success() && path.is_file()).then_some(path)
+        })
+        .clone()
 }
 
 /// One line of a recording after the header.
@@ -267,6 +351,25 @@ mod tests {
         };
         assert_eq!(last["type"], "extension_ui_request");
         assert_eq!(last["method"], "confirm");
+    }
+
+    #[test]
+    fn answers_must_match_the_recording() {
+        let obj = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let rec =
+            obj(serde_json::json!({"type":"extension_ui_response","id":"d1","confirmed":true}));
+        let open = vec!["d1".to_string()];
+        assert_eq!(answer_mismatch(&rec.clone(), Some(&rec), &open), None);
+        let flipped =
+            obj(serde_json::json!({"type":"extension_ui_response","id":"d1","confirmed":false}));
+        assert!(answer_mismatch(&flipped, Some(&rec), &open).is_some());
+        let bogus =
+            obj(serde_json::json!({"type":"extension_ui_response","id":"bogus","confirmed":true}));
+        assert!(answer_mismatch(&bogus, Some(&rec), &open).is_some());
+        assert!(answer_mismatch(&rec, Some(&rec), &[]).is_some());
+        assert!(answer_mismatch(&rec, None, &open).is_some());
+        let empty = obj(serde_json::json!({"type":"extension_ui_response","id":"d1"}));
+        assert!(answer_mismatch(&empty, Some(&rec), &open).is_some());
     }
 
     #[test]

@@ -11,23 +11,30 @@
 //!
 //! - Every connection starts with `hello`; the host picks the highest common
 //!   protocol version or answers `refused` and closes.
-//! - A client gets numbered messages only after `resumeFrom`: first the
-//!   journal after the given position, then open dialogs it may have missed,
-//!   then `caughtUp`, then live messages. A position the host never reached
-//!   (a lost journal) replays everything.
-//! - Commands get a host id (`h-N`) and go to Pi in arrival order. A repeated
-//!   key from the same client within ten minutes gets the first ack again
-//!   and is not sent twice. Commands that would replace the session are
-//!   refused.
+//! - The journal has a random id, sent in `welcome`. A client gets numbered
+//!   messages only after `resumeFrom`: first `replay` with the seq the
+//!   replay starts at, then the journal from there, then open dialogs it may
+//!   have missed, then `caughtUp`, then live messages. A position from
+//!   another journal, or one the host cannot place, replays everything with
+//!   `reset: true`.
+//! - Commands get a host id (`h-N`) and go to Pi in arrival order. The ack
+//!   reaches the client before anything the command causes. A repeated key
+//!   from the same client within ten minutes gets the first ack again and is
+//!   not sent twice, unless the first attempt was refused as `unavailable`.
+//!   Commands that would replace the session are refused. A command that
+//!   arrives while Pi is stopping, starting or restarting waits until Pi is
+//!   up.
 //! - Pi's dialog requests become numbered `dialog` messages with host ids.
-//!   The first answer wins; every client then gets `dialogClosed`. When Pi
-//!   exits, open dialogs close with reason `piExited`.
+//!   The first valid answer wins; every client then gets `dialogClosed`.
+//!   When Pi exits, open dialogs close with reason `piExited`.
 //! - When Pi exits unexpectedly, the host starts it again in a new epoch,
 //!   with back-off, and gives up (`failed`) after too many crashes in a
-//!   minute. Sequence numbers keep counting across epochs.
+//!   minute. Sequence numbers keep counting across epochs. After `failed`,
+//!   a command resets the crash count and starts Pi again.
 //! - With an idle timeout set, the host stops Pi (`stopped`) once it has
 //!   been idle that long with no open dialog; the next command starts it in
-//!   a new epoch.
+//!   a new epoch. The session counts as working, not idle, while Pi runs a
+//!   prompt or compacts.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -75,6 +82,9 @@ impl Config {
 
 struct OpenDialog {
     pi_id: String,
+    method: String,
+    /// A select dialog's options.
+    options: Vec<String>,
     epoch: u64,
     /// The journal line that announced it, re-sent to clients that resume
     /// after it.
@@ -88,8 +98,19 @@ struct Subscriber {
 }
 
 struct State {
+    /// The journal's random id.
+    journal_id: String,
     epoch: u64,
     seq: u64,
+    /// The first seq of each epoch, in order.
+    epoch_starts: Vec<(u64, u64)>,
+    /// Between agent_start and agent_settled.
+    agent_running: bool,
+    /// Between compaction_start and compaction_end.
+    compacting: bool,
+    /// A command arrived while the idle stop was in progress: start Pi again
+    /// once it has exited.
+    restart_after_stop: bool,
     status: Status,
     /// Every numbered message, encoded, in order. In memory only.
     journal: Vec<(u64, String)>,
@@ -122,8 +143,13 @@ impl Host {
         Arc::new(Self {
             config,
             state: Mutex::new(State {
+                journal_id: new_journal_id(),
                 epoch: 0,
                 seq: 0,
+                epoch_starts: Vec::new(),
+                agent_running: false,
+                compacting: false,
+                restart_after_stop: false,
                 status: Status::Stopped,
                 journal: Vec::new(),
                 subscribers: Vec::new(),
@@ -193,6 +219,10 @@ impl Host {
     /// every client sees the same order.
     fn emit(&self, st: &mut State, body: (&str, Value)) -> (u64, String) {
         st.seq += 1;
+        if st.epoch_starts.last().is_none_or(|(e, _)| *e != st.epoch) {
+            let start = (st.epoch, st.seq);
+            st.epoch_starts.push(start);
+        }
         let mut msg = serde_json::Map::new();
         msg.insert("epoch".into(), json!(st.epoch));
         msg.insert("seq".into(), json!(st.seq));
@@ -236,10 +266,13 @@ impl Host {
             st.dialogs.clear();
             st.pi_stdin = None;
             st.pi_child = None;
+            st.agent_running = false;
+            st.compacting = false;
             if st.stopping {
                 st.stopping = false;
-                st.want_running = false;
                 self.set_status(&mut st, Status::Stopped);
+                // A command that came in during the stop starts Pi again.
+                st.want_running = std::mem::take(&mut st.restart_after_stop);
                 continue;
             }
             // An unexpected exit (or Pi failed to start).
@@ -337,7 +370,8 @@ impl Host {
 
     fn on_pi_record(&self, record: Value) {
         let mut st = self.lock();
-        let kind = record["type"].as_str().unwrap_or_default();
+        let kind = record["type"].as_str().unwrap_or_default().to_owned();
+        let kind = kind.as_str();
         let method = record
             .get("method")
             .and_then(Value::as_str)
@@ -370,6 +404,16 @@ impl Host {
                 id,
                 OpenDialog {
                     pi_id,
+                    method: method.to_owned(),
+                    options: record
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|o| {
+                            o.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     epoch,
                     line,
                     seq,
@@ -378,15 +422,21 @@ impl Host {
             return;
         }
         match kind {
-            "agent_start" => self.set_status(&mut st, Status::Working),
-            "agent_settled" => {
-                st.last_activity = Instant::now();
-            }
+            "agent_start" => st.agent_running = true,
+            "compaction_start" => st.compacting = true,
             _ => {}
         }
-        let settled = kind == "agent_settled";
+        if st.agent_running || st.compacting {
+            self.set_status(&mut st, Status::Working);
+        }
         self.emit(&mut st, ("record", record));
-        if settled {
+        match kind {
+            "agent_settled" => st.agent_running = false,
+            "compaction_end" => st.compacting = false,
+            _ => return,
+        }
+        st.last_activity = Instant::now();
+        if !st.agent_running && !st.compacting {
             self.set_status(&mut st, Status::Idle);
         }
     }
@@ -483,6 +533,7 @@ impl Host {
                     let welcome = json!({"welcome": {
                         "protocol": chosen,
                         "host": HOST_NAME,
+                        "journal": st.journal_id,
                         "pi": st.pi_version,
                         "epoch": st.epoch,
                         "seq": st.seq,
@@ -505,11 +556,11 @@ impl Host {
                         continue;
                     }
                     resumed = true;
-                    self.resume(conn, &tx, r.resume_from.seq);
+                    let r = r.resume_from;
+                    self.resume(conn, &tx, &r.journal, r.epoch, r.seq);
                 }
                 (ClientMessage::CommandMessage(c), Some(client)) => {
-                    let line = self.command(client, c.key.to_string(), c.command);
-                    let _ = tx.send(line);
+                    self.command(client, c.key.to_string(), c.command, &tx);
                 }
                 (ClientMessage::AnswerMessage(a), Some(_)) => {
                     if let Some(err) = self.answer(a.answer) {
@@ -523,18 +574,49 @@ impl Host {
         let _ = writer_thread.join();
     }
 
-    fn resume(&self, conn: u64, tx: &Sender<String>, from: u64) {
+    /// Where a replay for a client at `(journal, epoch, seq)` starts, and
+    /// whether the client must drop its whole cache.
+    fn replay_start(st: &State, journal: &str, epoch: u64, seq: u64) -> (u64, bool) {
+        let from_scratch = (1, true);
+        if journal != st.journal_id {
+            return from_scratch;
+        }
+        if epoch == 0 && seq == 0 {
+            return (1, false); // A client with no cache.
+        }
+        if seq > st.seq {
+            return from_scratch;
+        }
+        if epoch == st.epoch {
+            return (seq + 1, false);
+        }
+        if !st.epoch_starts.iter().any(|(e, _)| *e == epoch) {
+            return from_scratch;
+        }
+        // An older epoch: the client may hold messages past the end of that
+        // epoch that this journal does not have (a host that lost its last
+        // writes), so replay from the next epoch's start at the latest.
+        let next_start = st
+            .epoch_starts
+            .iter()
+            .find(|(e, _)| *e > epoch)
+            .map_or(u64::MAX, |(_, s)| *s);
+        ((seq + 1).min(next_start), false)
+    }
+
+    fn resume(&self, conn: u64, tx: &Sender<String>, journal: &str, epoch: u64, seq: u64) {
         let mut st = self.lock();
-        // A position past the end means the host lost its journal (or the
-        // client talked to another host): replay everything.
-        let from = if from > st.seq { 0 } else { from };
+        let (from, reset) = Self::replay_start(&st, journal, epoch, seq);
+        let _ = tx.send(proto::encode(
+            &json!({"replay": {"from": from, "reset": reset}}),
+        ));
         for (seq, line) in &st.journal {
-            if *seq > from {
+            if *seq >= from {
                 let _ = tx.send(line.clone());
             }
         }
         for (_, d) in &st.dialogs {
-            if d.seq <= from {
+            if d.seq < from {
                 let _ = tx.send(d.line.clone());
             }
         }
@@ -547,54 +629,90 @@ impl Host {
         });
     }
 
-    /// Returns the ack line for a command.
-    fn command(&self, client: &str, key: String, command: PiCommand) -> String {
+    /// Runs a command and sends its ack to the client. The ack is sent
+    /// with the lock held, so it reaches the client before any numbered
+    /// message the command causes.
+    fn command(&self, client: &str, key: String, command: PiCommand, tx: &Sender<String>) {
         let mut st = self.lock();
         let now = Instant::now();
         st.keys
             .retain(|_, (_, at)| now.duration_since(*at) < proto::COMMAND_KEY_TTL);
         let slot = (client.to_owned(), key.clone());
         if let Some((line, _)) = st.keys.get(&slot) {
-            return line.clone();
+            let _ = tx.send(line.clone());
+            return;
         }
         let kind = command.kind().to_owned();
+        let refuse =
+            |code: &str, error: String| json!({"ack": {"key": key, "error": error, "code": code}});
         let ack = if proto::BLOCKED_COMMANDS.contains(&kind.as_str()) {
-            json!({"ack": {"key": key, "error": format!("{kind} is not allowed: it would replace the session under the host")}})
+            refuse(
+                "blocked",
+                format!("{kind} is not allowed: it would replace the session under the host"),
+            )
         } else {
-            if !st.want_running && st.status == Status::Stopped {
-                // The idle timeout stopped Pi: start it again for this
-                // command. It is written once Pi is up.
-                st.want_running = true;
-                self.wake.notify_all();
-                st = self.wait_for_pi(st);
-            }
+            st = self.wait_for_pi(st);
             if st.pi_stdin.is_none() {
-                json!({"ack": {"key": key, "error": format!("Pi is not running (status: {})", status_name(st.status))}})
+                refuse(
+                    "unavailable",
+                    format!("Pi is not running (status: {})", status_name(st.status)),
+                )
             } else {
                 let id = format!("h-{}", st.next_command);
                 st.next_command += 1;
-                st.last_activity = now;
+                st.last_activity = Instant::now();
                 let value = Value::Object(command.with_id(&id));
+                // Pi's answer can only be emitted once this function
+                // releases the lock, after the ack is on the client's
+                // channel.
+                let ack = json!({"ack": {"key": key, "id": id}});
                 if self.write_to_pi(&mut st, &value) {
-                    json!({"ack": {"key": key, "id": id}})
+                    ack
                 } else {
-                    json!({"ack": {"key": key, "error": "could not write to Pi"}})
+                    refuse("unavailable", "could not write to Pi".into())
                 }
             }
         };
         let line = proto::encode(&ack);
-        st.keys.insert(slot, (line.clone(), now));
-        line
+        let transient = ack["ack"]["code"] == "unavailable";
+        if !transient {
+            st.keys.insert(slot, (line.clone(), now));
+        }
+        let _ = tx.send(line);
     }
 
+    /// Makes sure Pi is up for a command: starts it again if it was stopped
+    /// or had failed, and waits while it stops, starts or restarts. Returns
+    /// with Pi's stdin set, or after ten seconds without it.
     fn wait_for_pi<'a>(&'a self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while st.pi_stdin.is_none() && st.want_running && Instant::now() < deadline {
+        let mut started = false;
+        loop {
+            if st.pi_stdin.is_some() && !st.stopping {
+                return st;
+            }
+            if st.stopping {
+                st.restart_after_stop = true;
+                started = true;
+            } else if !st.want_running {
+                if started {
+                    return st; // It was started for this command and gave up.
+                }
+                // Stopped by the idle timeout, or failed: start it again.
+                if st.status == Status::Failed {
+                    st.crashes.clear();
+                }
+                st.want_running = true;
+                started = true;
+                self.wake.notify_all();
+            }
+            if Instant::now() >= deadline {
+                return st;
+            }
             drop(st);
             thread::sleep(Duration::from_millis(10));
             st = self.lock();
         }
-        st
     }
 
     /// Answers a dialog. Returns an error text if it is not open.
@@ -603,10 +721,16 @@ impl Host {
         let Some(pos) = st.dialogs.iter().position(|(id, _)| *id == answer.dialog) else {
             return Some(format!("dialog {} is not open", answer.dialog));
         };
-        let (id, dialog) = st.dialogs.remove(pos);
-        if dialog.epoch != st.epoch {
-            return Some(format!("dialog {id} belongs to an earlier Pi process"));
+        if st.dialogs[pos].1.epoch != st.epoch {
+            return Some(format!(
+                "dialog {} belongs to an earlier Pi process",
+                answer.dialog
+            ));
         }
+        if let Some(problem) = invalid_answer(&st.dialogs[pos].1, &answer) {
+            return Some(format!("dialog {}: {problem}", answer.dialog));
+        }
+        let (id, dialog) = st.dialogs.remove(pos);
         let mut response = json!({"type": "extension_ui_response", "id": dialog.pi_id});
         if let Some(v) = answer.value {
             response["value"] = json!(v);
@@ -625,6 +749,40 @@ impl Host {
         );
         None
     }
+}
+
+/// Checks an answer against the dialog it answers. Returns the problem.
+fn invalid_answer(dialog: &OpenDialog, answer: &proto::Answer) -> Option<String> {
+    if answer.cancelled == Some(true) {
+        return None;
+    }
+    match dialog.method.as_str() {
+        "confirm" if answer.confirmed.is_none() => {
+            Some("a confirm dialog needs confirmed or cancelled".into())
+        }
+        "confirm" => None,
+        _ => match &answer.value {
+            None => Some(format!(
+                "a {} dialog needs value or cancelled",
+                dialog.method
+            )),
+            Some(v) if dialog.method == "select" && !dialog.options.iter().any(|o| o == v) => Some(
+                format!("{v:?} is not one of the options {:?}", dialog.options),
+            ),
+            Some(_) => None,
+        },
+    }
+}
+
+/// A random journal id: 128 bits from the system's random source.
+fn new_journal_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .expect("read /dev/urandom");
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("j-{hex}")
 }
 
 fn status_name(s: Status) -> String {

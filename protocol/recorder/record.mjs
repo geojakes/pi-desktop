@@ -131,6 +131,32 @@ const scenarios = {
       { waitFor: (r) => r.type === "agent_settled" },
     ],
   },
+  "dialog-deny": {
+    description: "An extension asks to confirm a bash command; the client answers no and the tool is blocked.",
+    extension: "confirm-bash.ts",
+    model: [
+      { text: "Removing the temp files.", toolCall: { id: "call_rm_2", name: "bash", args: { command: "rm -f *.tmp" } } },
+      { text: "Okay, I left the files alone.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Remove the temp files" } },
+      { answer: (req) => ({ type: "extension_ui_response", id: req.id, confirmed: false }) },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
+  "dialog-select": {
+    description: "An extension asks how to handle a bash command with a select dialog; the client picks \"Run it\".",
+    extension: "select-bash.ts",
+    model: [
+      { text: "Counting the files.", toolCall: { id: "call_ls_2", name: "bash", args: { command: "ls | wc -l" } } },
+      { text: "There are 2 entries in this folder.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "How many files are here?" } },
+      { answer: (req) => ({ type: "extension_ui_response", id: req.id, value: "Run it" }) },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
   "steer": {
     description: "A second prompt sent with streamingBehavior=steer while a tool runs.",
     model: [

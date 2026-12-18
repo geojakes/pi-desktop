@@ -178,6 +178,21 @@ pub struct Client {
     rx: Receiver<Value>,
     /// Set when the host closed the connection.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// The journal id from `welcome`.
+    pub journal: String,
+}
+
+/// What `resumeFrom` returned.
+#[derive(Debug, Clone)]
+pub struct Replay {
+    /// The seq the replay starts at.
+    pub from: u64,
+    /// The host told the client to drop its cache.
+    pub reset: bool,
+    /// The numbered messages between `replay` and `caughtUp`.
+    pub messages: Vec<Value>,
+    /// The `caughtUp` position.
+    pub caught_up: Value,
 }
 
 impl Client {
@@ -211,7 +226,12 @@ impl Client {
             }
             closed2.store(true, Ordering::SeqCst);
         });
-        Self { stream, rx, closed }
+        Self {
+            stream,
+            rx,
+            closed,
+            journal: String::new(),
+        }
     }
 
     /// Connects and completes `hello`; returns the welcome.
@@ -223,6 +243,10 @@ impl Client {
             welcome.get("welcome").is_some(),
             "expected welcome, got {welcome}"
         );
+        c.journal = welcome["welcome"]["journal"]
+            .as_str()
+            .expect("welcome has a journal id")
+            .to_owned();
         (c, welcome["welcome"].clone())
     }
 
@@ -268,20 +292,42 @@ impl Client {
         false
     }
 
-    /// Sends `resumeFrom` and returns the numbered messages up to `caughtUp`.
+    /// Resumes in this connection's journal and returns the numbered
+    /// messages up to `caughtUp`. Checks that the host did not ask for a
+    /// reset, except for a client with no cache.
     pub fn resume(&mut self, epoch: u64, seq: u64) -> Vec<Value> {
-        self.send(&json!({"resumeFrom": {"epoch": epoch, "seq": seq}}));
-        let mut out = Vec::new();
+        let journal = self.journal.clone();
+        let r = self.resume_in(&journal, epoch, seq);
+        assert!(!r.reset, "resuming in the same journal must not reset");
+        r.messages
+    }
+
+    /// Sends `resumeFrom` for any journal id and returns everything up to
+    /// `caughtUp`.
+    pub fn resume_in(&mut self, journal: &str, epoch: u64, seq: u64) -> Replay {
+        self.send(&json!({"resumeFrom": {"journal": journal, "epoch": epoch, "seq": seq}}));
+        let first = self.recv();
+        let replay = first.get("replay").unwrap_or_else(|| {
+            panic!("resumeFrom must be answered with replay first, got {first}")
+        });
+        let from = replay["from"].as_u64().unwrap();
+        let reset = replay["reset"].as_bool().unwrap();
+        let mut messages = Vec::new();
         loop {
             let m = self.recv();
             if m.get("caughtUp").is_some() {
-                return out;
+                return Replay {
+                    from,
+                    reset,
+                    messages,
+                    caught_up: m["caughtUp"].clone(),
+                };
             }
             assert!(
                 m.get("seq").is_some(),
-                "only numbered messages may come before caughtUp, got {m}"
+                "only numbered messages may come between replay and caughtUp, got {m}"
             );
-            out.push(m);
+            messages.push(m);
         }
     }
 

@@ -17,8 +17,11 @@ pub enum ChatStatus {
     Starting,
     /// Pi waits for a prompt.
     Idle,
-    /// Pi is running a prompt.
+    /// Pi is running a prompt, or a prompt was sent and Pi has not started
+    /// it yet.
     Working,
+    /// Pi is compacting the conversation.
+    Compacting,
     /// Pi exited.
     Exited(Option<i32>),
 }
@@ -54,26 +57,46 @@ impl Chat {
         }
     }
 
+    /// True while Pi is busy: a new prompt must wait.
     pub fn is_working(&self) -> bool {
-        self.status == ChatStatus::Working
+        matches!(self.status, ChatStatus::Working | ChatStatus::Compacting)
+    }
+
+    /// Call right after sending a prompt, so a second Enter cannot send
+    /// another one before Pi's `agent_start` arrives.
+    pub fn prompt_sent(&mut self) {
+        self.status = ChatStatus::Working;
     }
 
     pub fn apply(&mut self, incoming: Incoming) -> Applied {
         let mut out = Applied::default();
         match incoming {
             Incoming::Event(event) => {
+                let before = self.status.clone();
                 match &event {
                     Event::AgentStart => self.status = ChatStatus::Working,
                     Event::AgentSettled { .. } => self.status = ChatStatus::Idle,
+                    Event::Other(v) => match v.get("type").and_then(Value::as_str) {
+                        Some("compaction_start") if !self.is_working() => {
+                            self.status = ChatStatus::Compacting
+                        }
+                        Some("compaction_end") if self.status == ChatStatus::Compacting => {
+                            self.status = ChatStatus::Idle
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
-                out.changed = self.transcript.apply(&event)
-                    || matches!(event, Event::AgentStart | Event::AgentSettled { .. });
+                out.changed = self.transcript.apply(&event) || self.status != before;
             }
             Incoming::Response(r) => {
                 if self.status == ChatStatus::Starting {
                     self.status = ChatStatus::Idle;
                     out.changed = true;
+                }
+                if !r.success && r.command == "prompt" && self.status == ChatStatus::Working {
+                    // The prompt never started.
+                    self.status = ChatStatus::Idle;
                 }
                 if !r.success {
                     let error = r.error.unwrap_or_else(|| "no reason given".into());
@@ -197,6 +220,42 @@ mod tests {
         chat.apply(parse_record(r#"{"type":"agent_start"}"#));
         assert!(chat.is_working());
         chat.apply(parse_record(r#"{"type":"agent_settled","aborted":false}"#));
+        assert_eq!(chat.status, ChatStatus::Idle);
+    }
+
+    #[test]
+    fn a_sent_prompt_blocks_the_next_until_pi_settles() {
+        let mut chat = Chat::new();
+        chat.apply(parse_record(
+            r#"{"type":"response","command":"get_state","success":true}"#,
+        ));
+        chat.prompt_sent();
+        assert!(chat.is_working(), "busy before agent_start arrives");
+        chat.apply(parse_record(r#"{"type":"agent_start"}"#));
+        chat.apply(parse_record(r#"{"type":"agent_settled","aborted":false}"#));
+        assert!(!chat.is_working());
+        // A refused prompt frees the input again.
+        chat.prompt_sent();
+        chat.apply(parse_record(
+            r#"{"type":"response","command":"prompt","success":false,"error":"busy"}"#,
+        ));
+        assert!(!chat.is_working());
+    }
+
+    #[test]
+    fn compaction_counts_as_busy() {
+        let mut chat = Chat::new();
+        chat.apply(parse_record(
+            r#"{"type":"response","command":"get_state","success":true}"#,
+        ));
+        chat.apply(parse_record(
+            r#"{"type":"compaction_start","reason":"manual"}"#,
+        ));
+        assert_eq!(chat.status, ChatStatus::Compacting);
+        assert!(chat.is_working());
+        chat.apply(parse_record(
+            r#"{"type":"compaction_end","reason":"manual"}"#,
+        ));
         assert_eq!(chat.status, ChatStatus::Idle);
     }
 
