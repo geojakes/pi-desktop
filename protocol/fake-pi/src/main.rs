@@ -14,6 +14,7 @@
 //!   --crash-after N         exit abruptly after writing N records   [FAKE_PI_CRASH_AFTER]
 //!   --crash-once FILE       crash only if FILE does not exist yet, then create it [FAKE_PI_CRASH_ONCE]
 //!   --crash-while FILE      crash (as --crash-after says) only while FILE exists [FAKE_PI_CRASH_WHILE]
+//!   --deaf-while FILE       while FILE exists: close stdin at start, so writes to Pi fail, then exit with 1 after 2 s [FAKE_PI_DEAF_WHILE]
 //!   --exit-code N           exit code for a crash (default 1)       [FAKE_PI_EXIT_CODE]
 //!   --bad-line-after N      write one line that is not JSON after N records [FAKE_PI_BAD_LINE_AFTER]
 //!   --exit-delay-ms N       wait N ms after stdin closes before exiting, like a slow Pi [FAKE_PI_EXIT_DELAY_MS]
@@ -42,6 +43,7 @@ struct Options {
     crash_after: Option<u64>,
     crash_once: Option<PathBuf>,
     crash_while: Option<PathBuf>,
+    deaf_while: Option<PathBuf>,
     exit_code: i32,
     bad_line_after: Option<u64>,
     exit_delay_ms: u64,
@@ -65,6 +67,7 @@ fn parse_options() -> Result<Options, String> {
             .transpose()?,
         crash_once: env("FAKE_PI_CRASH_ONCE").map(PathBuf::from),
         crash_while: env("FAKE_PI_CRASH_WHILE").map(PathBuf::from),
+        deaf_while: env("FAKE_PI_DEAF_WHILE").map(PathBuf::from),
         exit_code: env("FAKE_PI_EXIT_CODE")
             .map(|s| s.parse().map_err(|_| "FAKE_PI_EXIT_CODE"))
             .transpose()?
@@ -94,6 +97,7 @@ fn parse_options() -> Result<Options, String> {
             }
             "--crash-once" => o.crash_once = Some(value("--crash-once")?.into()),
             "--crash-while" => o.crash_while = Some(value("--crash-while")?.into()),
+            "--deaf-while" => o.deaf_while = Some(value("--deaf-while")?.into()),
             "--exit-code" => {
                 o.exit_code = value("--exit-code")?.parse().map_err(|_| "--exit-code")?
             }
@@ -301,6 +305,11 @@ fn main() {
         stdout: std::io::stdout(),
     };
     player.maybe_crash(); // --crash-after 0 crashes at start.
+    if let Some(file) = &player.options.deaf_while
+        && file.exists()
+    {
+        play_deaf();
+    }
 
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -344,4 +353,23 @@ fn main() {
     if player.options.exit_delay_ms > 0 {
         thread::sleep(Duration::from_millis(player.options.exit_delay_ms));
     }
+}
+
+/// A Pi that stopped reading: its stdin is closed, so a host's write fails
+/// (EPIPE) and nothing at all reaches it. It exits after two seconds, so the
+/// host starts a new one.
+fn play_deaf() -> ! {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        // SAFETY: closes this process's own stdin, which nothing else uses.
+        unsafe {
+            close(0);
+        }
+    }
+    eprintln!("fake-pi: not reading stdin, as asked");
+    thread::sleep(Duration::from_secs(2));
+    std::process::exit(1);
 }

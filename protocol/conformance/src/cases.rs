@@ -81,8 +81,12 @@ pub const CASES: &[(&str, Case)] = &[
     ),
     ("crash_loop_gives_up", crash_loop_gives_up),
     (
-        "a_command_after_failed_starts_pi_and_refusals_are_not_remembered",
-        a_command_after_failed_starts_pi_and_refusals_are_not_remembered,
+        "a_command_after_failed_starts_pi",
+        a_command_after_failed_starts_pi,
+    ),
+    (
+        "an_unavailable_refusal_is_not_remembered",
+        an_unavailable_refusal_is_not_remembered,
     ),
     (
         "dialog_is_resent_and_first_answer_wins",
@@ -646,19 +650,25 @@ fn crash_loop_gives_up(h: &Harness) {
     if last_status(&seen) != Some("failed") {
         c.until_status("failed");
     }
-    let ack = c.command(
-        "k-1",
-        json!({"type": "prompt", "message": "hi"}),
-        &mut Vec::new(),
-    );
+    // A command starts Pi once more. Whether it reaches the crashing Pi
+    // first (an id) or not (unavailable) is a race; either way the host
+    // tries again, and gives up again.
+    let mut seen = Vec::new();
+    let ack = c.command("k-1", json!({"type": "prompt", "message": "hi"}), &mut seen);
     assert!(
-        ack["error"].is_string(),
-        "Pi keeps crashing, so the command fails: {ack}"
+        ack["id"].is_string() || ack["code"] == "unavailable",
+        "{ack}"
     );
-    assert_eq!(ack["code"], "unavailable");
+    if last_status(&seen) != Some("failed") {
+        seen.extend(c.until_status("failed"));
+    }
+    assert!(
+        seen.iter().any(|m| m["status"] == "starting"),
+        "the command started Pi again: {seen:?}"
+    );
 }
 
-fn a_command_after_failed_starts_pi_and_refusals_are_not_remembered(h: &Harness) {
+fn a_command_after_failed_starts_pi(h: &Harness) {
     let dir = scratch_dir();
     let broken = dir.join("broken");
     std::fs::write(&broken, b"").unwrap();
@@ -673,18 +683,39 @@ fn a_command_after_failed_starts_pi_and_refusals_are_not_remembered(h: &Harness)
     if last_status(&seen) != Some("failed") {
         c.until_status("failed");
     }
-    let prompt = json!({"type": "prompt", "message": "Say hello"});
-    let ack = c.command("k-1", prompt.clone(), &mut Vec::new());
-    assert_eq!(ack["code"], "unavailable", "{ack}");
-    // Pi is fixed; the same key is tried again and now runs.
+    // Pi is fixed; the next command starts it and runs.
     std::fs::remove_file(&broken).unwrap();
+    let (ack, after) = run_prompt(&mut c, "k-1", "Say hello");
+    assert!(ack["id"].is_string(), "{ack}");
+    assert!(after.iter().any(|m| record_type(m) == "agent_settled"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn an_unavailable_refusal_is_not_remembered(h: &Harness) {
+    let dir = scratch_dir();
+    let deaf = dir.join("deaf");
+    std::fs::write(&deaf, b"").unwrap();
+    // While the file exists, each Fake Pi closes its stdin, so the host
+    // cannot write to it, and exits after 2 s.
+    let host = h.start(&Launch::recording("chat").fake("DEAF_WHILE", deaf.to_str().unwrap()));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    std::thread::sleep(Duration::from_millis(700)); // Fake Pi closes stdin.
+    let prompt = json!({"type": "prompt", "message": "Say hello"});
     let mut seen = Vec::new();
+    let ack = c.command("k-1", prompt.clone(), &mut seen);
+    assert_eq!(ack["code"], "unavailable", "{ack}");
+    // Pi is fixed. Once the deaf Pi exits and a new one is up, the same key
+    // is tried again and now runs.
+    std::fs::remove_file(&deaf).unwrap();
+    seen.extend(c.until_status("restarting"));
+    seen.extend(c.until_status("idle"));
     let ack = c.command("k-1", prompt, &mut seen);
     assert!(
         ack["id"].is_string(),
         "an unavailable refusal must not be remembered under the key: {ack}"
     );
-    seen.extend(c.until(|m| record_type(m) == "agent_settled"));
+    c.until(|m| record_type(m) == "agent_settled");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1028,11 +1059,20 @@ fn session_outlives_its_clients(h: &Harness) {
         );
         assert!(ack["id"].is_string());
     } // a disconnects while Pi works
-    std::thread::sleep(Duration::from_millis(1500));
-    let (_b, replay) = Client::join(&host.socket, "b");
-    assert!(
-        replay.iter().any(|m| record_type(m) == "agent_settled"),
-        "Pi finished without a client"
-    );
-    assert_eq!(last_status(&replay), Some("idle"));
+    // Look in now and then, without staying connected, until the run is
+    // done (the recording plays at real speed; CI machines can be slow).
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let (b, replay) = Client::join(&host.socket, "b");
+        drop(b);
+        if replay.iter().any(|m| record_type(m) == "agent_settled") {
+            assert_eq!(last_status(&replay), Some("idle"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Pi did not finish without a client"
+        );
+    }
 }
