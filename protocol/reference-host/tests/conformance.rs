@@ -53,6 +53,7 @@ cases!(
     replay_and_caught_up_come_even_with_nothing_to_replay,
     two_clients_see_the_same_stream,
     duplicate_key_runs_the_command_once,
+    a_retry_while_the_first_try_waits_runs_once,
     ack_comes_before_the_commands_output,
     keys_are_scoped_to_the_client,
     session_replacement_is_refused,

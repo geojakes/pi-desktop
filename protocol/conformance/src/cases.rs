@@ -56,6 +56,10 @@ pub const CASES: &[(&str, Case)] = &[
         duplicate_key_runs_the_command_once,
     ),
     (
+        "a_retry_while_the_first_try_waits_runs_once",
+        a_retry_while_the_first_try_waits_runs_once,
+    ),
+    (
         "ack_comes_before_the_commands_output",
         ack_comes_before_the_commands_output,
     ),
@@ -488,6 +492,39 @@ fn duplicate_key_runs_the_command_once(h: &Harness) {
         .filter(|m| record_type(m) == "response" && m["record"]["command"] == "prompt")
         .count();
     assert_eq!(responses, 1, "Pi must see the command once");
+}
+
+fn a_retry_while_the_first_try_waits_runs_once(h: &Harness) {
+    // During an idle stop with a slow Pi, the first command waits for Pi.
+    // The same client retries the same key on a second connection.
+    let launch = Launch {
+        idle_timeout_ms: Some(200),
+        ..Launch::recording("chat").fake("EXIT_DELAY_MS", "1000")
+    };
+    let host = h.start(&launch);
+    let (mut watcher, seen) = Client::join(&host.socket, "watcher");
+    ready(&mut watcher, &seen);
+    std::thread::sleep(Duration::from_millis(450));
+    let (mut first, _) = Client::hello(&host.socket, "same");
+    let (mut second, _) = Client::hello(&host.socket, "same");
+    let command = json!({"command": {"type": "get_state"}, "key": "k-1"});
+    first.send(&command);
+    std::thread::sleep(Duration::from_millis(50));
+    second.send(&command);
+    let a = first.recv();
+    let b = second.recv();
+    assert!(a["ack"]["id"].is_string(), "{a}");
+    assert_eq!(a, b, "the retry gets the first ack");
+    let id = a["ack"]["id"].clone();
+    let mut msgs = watcher.until(|m| m["record"]["type"] == "response" && m["record"]["id"] == id);
+    while let Some(m) = watcher.recv_within(QUIET) {
+        msgs.push(m);
+    }
+    let responses = msgs
+        .iter()
+        .filter(|m| m["record"]["type"] == "response")
+        .count();
+    assert_eq!(responses, 1, "Pi ran get_state once: {msgs:?}");
 }
 
 fn ack_comes_before_the_commands_output(h: &Harness) {

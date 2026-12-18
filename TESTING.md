@@ -49,7 +49,7 @@ This runs, in about ten seconds after the first build:
 - the protocol schema checks and the generated Rust types;
 - Fake Pi playing the eleven recordings of real Pi sessions;
 - `pi-rpc` and the app's chat model against Fake Pi: "list the files here" with its tool call, an extension dialog, a model error, a Pi crash, a Pi that ignores a closed stdin, and a U+2028 character inside a record;
-- the host conformance suite (33 cases) against the reference host.
+- the host conformance suite (34 cases) against the reference host.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 

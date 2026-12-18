@@ -120,7 +120,9 @@ struct State {
     journal: Vec<(u64, String)>,
     subscribers: Vec<Subscriber>,
     /// (client id, key) -> (ack line, when).
-    keys: HashMap<(String, String), (String, Instant)>,
+    /// `None` while the first command with that key is still running: a
+    /// duplicate waits for its ack instead of running the command again.
+    keys: HashMap<(String, String), (Option<String>, Instant)>,
     next_command: u64,
     next_dialog: u64,
     dialogs: Vec<(String, OpenDialog)>,
@@ -657,10 +659,24 @@ impl Host {
         st.keys
             .retain(|_, (_, at)| now.duration_since(*at) < proto::COMMAND_KEY_TTL);
         let slot = (client.to_owned(), key.clone());
-        if let Some((line, _)) = st.keys.get(&slot) {
-            let _ = tx.send(line.clone());
-            return;
+        loop {
+            match st.keys.get(&slot) {
+                Some((Some(line), _)) => {
+                    let _ = tx.send(line.clone());
+                    return;
+                }
+                // The first command with this key is waiting for Pi (a
+                // client that retried after its connection dropped): wait
+                // for its outcome.
+                Some((None, _)) => {
+                    drop(st);
+                    thread::sleep(Duration::from_millis(2));
+                    st = self.lock();
+                }
+                None => break,
+            }
         }
+        st.keys.insert(slot.clone(), (None, now));
         let ticket = st.next_ticket;
         st.next_ticket += 1;
         while st.now_serving != ticket {
@@ -705,8 +721,11 @@ impl Host {
         st.now_serving += 1;
         let line = proto::encode(&ack);
         let transient = ack["ack"]["code"] == "unavailable";
-        if !transient {
-            st.keys.insert(slot, (line.clone(), now));
+        if transient {
+            // Not remembered: the next try with this key runs.
+            st.keys.remove(&slot);
+        } else {
+            st.keys.insert(slot, (Some(line.clone()), now));
         }
         let _ = tx.send(line);
     }
