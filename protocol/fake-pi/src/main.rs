@@ -14,7 +14,8 @@
 //!   --crash-after N         exit abruptly after writing N records   [FAKE_PI_CRASH_AFTER]
 //!   --crash-once FILE       crash only if FILE does not exist yet, then create it [FAKE_PI_CRASH_ONCE]
 //!   --crash-while FILE      crash (as --crash-after says) only while FILE exists [FAKE_PI_CRASH_WHILE]
-//!   --deaf-while FILE       while FILE exists: close stdin at start, so writes to Pi fail, then exit with 1 after 2 s [FAKE_PI_DEAF_WHILE]
+//!   --deaf-while FILE       while FILE exists: close stdin at start, so writes to Pi fail, write FILE.closed,
+//!                           then exit with 1 after 2 s [FAKE_PI_DEAF_WHILE]
 //!   --exit-code N           exit code for a crash (default 1)       [FAKE_PI_EXIT_CODE]
 //!   --bad-line-after N      write one line that is not JSON after N records [FAKE_PI_BAD_LINE_AFTER]
 //!   --exit-delay-ms N       wait N ms after stdin closes before exiting, like a slow Pi [FAKE_PI_EXIT_DELAY_MS]
@@ -308,7 +309,7 @@ fn main() {
     if let Some(file) = &player.options.deaf_while
         && file.exists()
     {
-        play_deaf();
+        play_deaf(file);
     }
 
     let (tx, rx) = mpsc::channel();
@@ -358,7 +359,7 @@ fn main() {
 /// A Pi that stopped reading: its stdin is closed, so a host's write fails
 /// (EPIPE) and nothing at all reaches it. It exits after two seconds, so the
 /// host starts a new one.
-fn play_deaf() -> ! {
+fn play_deaf(file: &std::path::Path) -> ! {
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -370,6 +371,10 @@ fn play_deaf() -> ! {
         }
     }
     eprintln!("fake-pi: not reading stdin, as asked");
+    // Tells a test that writes to this Pi now fail.
+    let mut closed = file.as_os_str().to_owned();
+    closed.push(".closed");
+    let _ = std::fs::write(closed, b"");
     thread::sleep(Duration::from_secs(2));
     std::process::exit(1);
 }

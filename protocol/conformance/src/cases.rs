@@ -700,7 +700,16 @@ fn an_unavailable_refusal_is_not_remembered(h: &Harness) {
     let host = h.start(&Launch::recording("chat").fake("DEAF_WHILE", deaf.to_str().unwrap()));
     let (mut c, seen) = Client::join(&host.socket, "conformance");
     ready(&mut c, &seen);
-    std::thread::sleep(Duration::from_millis(700)); // Fake Pi closes stdin.
+    // Wait until Fake Pi has closed its stdin (it writes deaf.closed).
+    let closed = dir.join("deaf.closed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !closed.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Fake Pi never went deaf"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let prompt = json!({"type": "prompt", "message": "Say hello"});
     let mut seen = Vec::new();
     let ack = c.command("k-1", prompt.clone(), &mut seen);
