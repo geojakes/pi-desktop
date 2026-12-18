@@ -23,7 +23,7 @@
 //!   not sent twice, unless the first attempt was refused as `unavailable`.
 //!   Commands that would replace the session are refused. A command that
 //!   arrives while Pi is stopping, starting or restarting waits until Pi is
-//!   up.
+//!   up; commands that wait keep their arrival order.
 //! - Pi's dialog requests become numbered `dialog` messages with host ids.
 //!   The first valid answer wins; every client then gets `dialogClosed`.
 //!   When Pi exits, open dialogs close with reason `piExited`.
@@ -111,6 +111,10 @@ struct State {
     /// A command arrived while the idle stop was in progress: start Pi again
     /// once it has exited.
     restart_after_stop: bool,
+    /// Commands go to Pi in the order they arrived, also when several wait
+    /// for Pi to start: each takes a ticket and waits for its turn.
+    next_ticket: u64,
+    now_serving: u64,
     status: Status,
     /// Every numbered message, encoded, in order. In memory only.
     journal: Vec<(u64, String)>,
@@ -150,6 +154,8 @@ impl Host {
                 agent_running: false,
                 compacting: false,
                 restart_after_stop: false,
+                next_ticket: 0,
+                now_serving: 0,
                 status: Status::Stopped,
                 journal: Vec::new(),
                 subscribers: Vec::new(),
@@ -441,15 +447,28 @@ impl Host {
         }
     }
 
+    /// Writes one line to Pi. Returns true if any of it reached Pi: a
+    /// partly written command may still run, so it must not be retried.
     fn write_to_pi(&self, st: &mut State, value: &Value) -> bool {
         let Some(stdin) = st.pi_stdin.as_mut() else {
             return false;
         };
         let line = proto::encode(value);
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.flush())
-            .is_ok()
+        let mut bytes = line.as_bytes();
+        let mut written = 0;
+        while !bytes.is_empty() {
+            match stdin.write(bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written += n;
+                    bytes = &bytes[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = stdin.flush();
+        written > 0
     }
 
     fn watch_idle(self: Arc<Self>) {
@@ -642,6 +661,13 @@ impl Host {
             let _ = tx.send(line.clone());
             return;
         }
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        while st.now_serving != ticket {
+            drop(st);
+            thread::sleep(Duration::from_millis(2));
+            st = self.lock();
+        }
         let kind = command.kind().to_owned();
         let refuse =
             |code: &str, error: String| json!({"ack": {"key": key, "error": error, "code": code}});
@@ -666,6 +692,9 @@ impl Host {
                 // releases the lock, after the ack is on the client's
                 // channel.
                 let ack = json!({"ack": {"key": key, "id": id}});
+                // If only part of the line got through, Pi may still run
+                // it (or exit, which the client sees): acknowledge it rather
+                // than invite a retry that could run it twice.
                 if self.write_to_pi(&mut st, &value) {
                     ack
                 } else {
@@ -673,6 +702,7 @@ impl Host {
                 }
             }
         };
+        st.now_serving += 1;
         let line = proto::encode(&ack);
         let transient = ack["ack"]["code"] == "unavailable";
         if !transient {

@@ -194,6 +194,20 @@ impl PiProcess {
             .expect("spawn reaper thread");
     }
 
+    /// Closes stdin and waits up to `grace` for Pi to exit, then kills it.
+    /// Blocks the caller; for quitting, when no thread may outlive the app.
+    pub fn stop_blocking(&self, grace: std::time::Duration) {
+        self.shutdown();
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            if self.has_exited() {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.kill();
+    }
+
     /// True once the process has exited.
     pub fn has_exited(&self) -> bool {
         self.child

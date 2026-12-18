@@ -27,6 +27,18 @@ pub struct ChatView {
     /// Records from the current Pi process. Replaced on restart, so a late
     /// record from an old process is dropped with its channel.
     _pump: Option<Task<()>>,
+    _quit: Option<Subscription>,
+}
+
+/// How long Pi gets to exit on its own when the app quits.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Drop for ChatView {
+    fn drop(&mut self) {
+        if let Some(pi) = self.pi.take() {
+            pi.stop_blocking(QUIT_GRACE);
+        }
+    }
 }
 
 impl ChatView {
@@ -52,7 +64,15 @@ impl ChatView {
             input,
             scroll: ScrollHandle::new(),
             _pump: None,
+            _quit: None,
         };
+        // Quitting must not leave Pi running a tool in the background.
+        view._quit = Some(cx.on_app_quit(|view, _| {
+            if let Some(pi) = view.pi.take() {
+                pi.stop_blocking(QUIT_GRACE);
+            }
+            async {}
+        }));
         view.start_pi(cx);
         view
     }

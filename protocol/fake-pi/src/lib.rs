@@ -94,10 +94,33 @@ pub fn binary_path() -> Option<std::path::PathBuf> {
     } else {
         "fake-pi"
     };
-    if let Some(found) = exe.ancestors().map(|d| d.join(name)).find(|p| p.is_file()) {
+    if let Some(found) = exe.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
+        && !older_than_sources(&found)
+    {
         return Some(found);
     }
     build_for_tests(&exe, name)
+}
+
+/// True when a Fake Pi source file or recording changed after `binary` was
+/// built, so a test would run stale code (`cargo test -p other-crate` does
+/// not rebuild it).
+fn older_than_sources(binary: &std::path::Path) -> bool {
+    let modified = |p: &std::path::Path| p.metadata().and_then(|m| m.modified()).ok();
+    let Some(built) = modified(binary) else {
+        return true;
+    };
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![crate_dir.join("Cargo.toml")];
+    for dir in [crate_dir.join("src"), crate_dir.join("../recordings")] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            files.extend(entries.flatten().map(|e| e.path()));
+        }
+    }
+    files
+        .iter()
+        .filter_map(|f| modified(f))
+        .any(|changed| changed > built)
 }
 
 /// `cargo test -p some-crate` builds only that crate's binaries, so Fake Pi
