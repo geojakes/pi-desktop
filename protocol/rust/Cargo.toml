@@ -1,0 +1,23 @@
+[package]
+name = "pi-session-protocol"
+version = "0.1.0"
+description = "Types for the Pi session protocol, generated from protocol/schema/session-protocol.schema.json"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+json-serde = "1.1"
+
+[build-dependencies]
+typify = "0.11"
+serde_json.workspace = true
+schemars = "0.8"
+prettyplease = "0.2"
+syn = "2"
+
+[dev-dependencies]
+jsonschema = { version = "0.66", default-features = false }

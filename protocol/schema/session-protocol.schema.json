@@ -1,0 +1,653 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/geojakes/pi-desktop/protocol/schema/session-protocol.schema.json",
+  "title": "Pi session protocol",
+  "description": "Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.",
+  "type": "object",
+  "properties": {
+    "client": {
+      "$ref": "#/$defs/ClientMessage"
+    },
+    "host": {
+      "$ref": "#/$defs/HostMessage"
+    }
+  },
+  "$defs": {
+    "ClientMessage": {
+      "description": "A message from a client to a host.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/HelloMessage"
+        },
+        {
+          "$ref": "#/$defs/CommandMessage"
+        },
+        {
+          "$ref": "#/$defs/ResumeFromMessage"
+        },
+        {
+          "$ref": "#/$defs/AnswerMessage"
+        }
+      ]
+    },
+    "HostMessage": {
+      "description": "A message from a host to a client. Record, status, dialog and dialogClosed messages are numbered: they carry `epoch` and `seq`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/WelcomeMessage"
+        },
+        {
+          "$ref": "#/$defs/RefusedMessage"
+        },
+        {
+          "$ref": "#/$defs/AckMessage"
+        },
+        {
+          "$ref": "#/$defs/ReplayMessage"
+        },
+        {
+          "$ref": "#/$defs/CaughtUpMessage"
+        },
+        {
+          "$ref": "#/$defs/ErrorMessage"
+        },
+        {
+          "$ref": "#/$defs/RecordMessage"
+        },
+        {
+          "$ref": "#/$defs/StatusMessage"
+        },
+        {
+          "$ref": "#/$defs/DialogMessage"
+        },
+        {
+          "$ref": "#/$defs/DialogClosedMessage"
+        }
+      ]
+    },
+    "HelloMessage": {
+      "description": "The first message on every connection. The host answers with `welcome` or `refused`.",
+      "type": "object",
+      "required": [
+        "hello"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "hello": {
+          "$ref": "#/$defs/Hello"
+        }
+      }
+    },
+    "Hello": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "client"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "description": "The lowest and highest protocol versions the client speaks, inclusive.",
+          "$ref": "#/$defs/VersionRange"
+        },
+        "client": {
+          "description": "A stable id for this client, such as the device id. Command keys are scoped to it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "VersionRange": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Lowest and highest protocol versions, inclusive. Versions start at 1."
+    },
+    "CommandMessage": {
+      "description": "A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice. When Pi is stopping, starting or restarting, the host holds the command and passes it on once Pi is up.",
+      "type": "object",
+      "required": [
+        "command",
+        "key"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/PiCommand"
+        },
+        "key": {
+          "description": "A client-chosen key that makes retries safe.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "PiCommand": {
+      "description": "A command as documented in Pi's rpc-commands.md, with a string `type` and without `id`: the host sets it. Hosts refuse commands that replace the session under them (`new_session`, `switch_session`, `fork`, `clone`), and commands with no `type` or with an `id`.",
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true,
+      "not": {
+        "required": [
+          "id"
+        ]
+      }
+    },
+    "ResumeFromMessage": {
+      "description": "Asks the host to replay the journal and then send live messages. Until a client sends this, the host sends it no numbered messages. The host always answers with `replay`, then the replayed numbered messages, then any open dialogs again, then `caughtUp`. A client with no cache sends the journal id from `welcome`, epoch 0 and seq 0.",
+      "type": "object",
+      "required": [
+        "resumeFrom"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "resumeFrom": {
+          "$ref": "#/$defs/ResumeFrom"
+        }
+      }
+    },
+    "ResumeFrom": {
+      "description": "The last numbered message the client has, and the journal it came from.",
+      "type": "object",
+      "required": [
+        "journal",
+        "epoch",
+        "seq"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "journal": {
+          "description": "The journal id the client's cache came from (`welcome.journal`).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Position": {
+      "type": "object",
+      "required": [
+        "epoch",
+        "seq"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "AnswerMessage": {
+      "description": "An answer to an open dialog. The first answer wins; the host then sends `dialogClosed` to every client.",
+      "type": "object",
+      "required": [
+        "answer"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/Answer"
+        }
+      }
+    },
+    "Answer": {
+      "type": "object",
+      "required": [
+        "dialog"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "dialog": {
+          "description": "The host's dialog id.",
+          "type": "string"
+        },
+        "value": {
+          "description": "The chosen option (select) or entered text (input, editor).",
+          "type": "string"
+        },
+        "confirmed": {
+          "description": "The answer to a confirm dialog.",
+          "type": "boolean"
+        },
+        "cancelled": {
+          "description": "Dismisses the dialog.",
+          "type": "boolean"
+        }
+      },
+      "description": "The answer to an open dialog. A confirm dialog needs `confirmed` or `cancelled`; select, input and editor need `value` or `cancelled`; a select `value` must be one of the dialog's options. The host answers an invalid or late answer with `error` and leaves the dialog as it was."
+    },
+    "WelcomeMessage": {
+      "type": "object",
+      "required": [
+        "welcome"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "welcome": {
+          "$ref": "#/$defs/Welcome"
+        }
+      }
+    },
+    "Welcome": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "host",
+        "journal",
+        "epoch",
+        "seq",
+        "status",
+        "openDialogs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "description": "The protocol version the host chose.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "host": {
+          "description": "The host program and version, such as `reference-host 0.1.0`.",
+          "type": "string"
+        },
+        "journal": {
+          "description": "The id of this session's journal: random, made when the journal is created, kept across host restarts and new epochs. A new journal always gets a new id. Clients compare it for equality only; when it differs from the id their cache came from, they drop the cache and resume from seq 0.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "pi": {
+          "description": "Pi's version, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epoch": {
+          "description": "The current epoch. It goes up every time Pi is started again.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "description": "The sequence number of the latest numbered message.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "openDialogs": {
+          "description": "Dialogs waiting for an answer. They are also sent again after the replay that `resumeFrom` asks for, with their original `epoch` and `seq`, which can be lower than the resume position.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RefusedMessage": {
+      "description": "The host speaks none of the client's protocol versions. It closes the connection after this.",
+      "type": "object",
+      "required": [
+        "refused"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "refused": {
+          "$ref": "#/$defs/Refused"
+        }
+      }
+    },
+    "Refused": {
+      "type": "object",
+      "required": [
+        "reason",
+        "supported"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "supported": {
+          "$ref": "#/$defs/VersionRange"
+        }
+      }
+    },
+    "AckMessage": {
+      "type": "object",
+      "required": [
+        "ack"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ack": {
+          "$ref": "#/$defs/Ack"
+        }
+      }
+    },
+    "Ack": {
+      "description": "The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed.",
+      "type": "object",
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "error": {
+          "description": "Why the host refused the command, for people.",
+          "type": "string"
+        },
+        "code": {
+          "$ref": "#/$defs/RefusalCode"
+        }
+      },
+      "dependentRequired": {
+        "error": [
+          "code"
+        ],
+        "code": [
+          "error"
+        ]
+      }
+    },
+    "RefusalCode": {
+      "description": "Why a command was refused, for programs. `blocked`: the host never runs this command (it would replace the session). `invalid`: the command is malformed. `unavailable`: Pi could not take the command now (it did not start in time, or the write failed); a retry can succeed.",
+      "type": "string",
+      "enum": [
+        "blocked",
+        "invalid",
+        "unavailable"
+      ]
+    },
+    "CaughtUpMessage": {
+      "description": "Sent after the replay (and the open dialogs) that `resumeFrom` asked for, also when there was nothing to replay. Messages after it are live. It carries the position of the latest numbered message.",
+      "type": "object",
+      "required": [
+        "caughtUp"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "caughtUp": {
+          "$ref": "#/$defs/Position"
+        }
+      }
+    },
+    "ReplayMessage": {
+      "description": "The first answer to `resumeFrom`. The numbered messages that follow start at `from`, or at the next seq the journal still has. With `reset`, the client's cache came from another journal or a position this host cannot place: the client drops everything it cached before applying the replay. In every case the client drops cached messages with seq >= `from`.",
+      "type": "object",
+      "required": [
+        "replay"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "replay": {
+          "type": "object",
+          "required": [
+            "from",
+            "reset"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "reset": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "ErrorMessage": {
+      "description": "The client sent something the host cannot use, such as invalid JSON or a message before `hello`.",
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": [
+            "message"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "PiRecord": {
+      "description": "One record from Pi's stdout, unchanged, with a string `type`: a `response`, a session event, or a fire-and-forget `extension_ui_request` (notify, setStatus, setWidget, setTitle, set_editor_text). Dialog requests become `dialog` messages instead.",
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "Status": {
+      "description": "The session's state. `starting`: Pi is starting. `idle`: Pi waits for a prompt. `working`: Pi is running a prompt or compacting. `restarting`: Pi exited and the host starts it again. `stopped`: Pi was stopped on purpose (idle timeout); the next command starts it again. `failed`: Pi kept crashing and the host gave up; the next command resets the crash count and starts it again.",
+      "type": "string",
+      "enum": [
+        "starting",
+        "idle",
+        "working",
+        "restarting",
+        "stopped",
+        "failed"
+      ]
+    },
+    "Dialog": {
+      "description": "A question from a Pi extension that waits for an answer (Pi's extension_ui_request with method select, confirm, input or editor). `id` is the host's id, not Pi's.",
+      "type": "object",
+      "required": [
+        "id",
+        "method",
+        "title"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "select",
+            "confirm",
+            "input",
+            "editor"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "placeholder": {
+          "type": "string"
+        },
+        "prefill": {
+          "type": "string"
+        },
+        "timeout": {
+          "description": "Milliseconds after which Pi answers by itself.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "DialogClosed": {
+      "type": "object",
+      "required": [
+        "id",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "`answered`: a client answered. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.",
+          "type": "string",
+          "enum": [
+            "answered",
+            "piExited",
+            "stopped"
+          ]
+        }
+      }
+    },
+    "RecordMessage": {
+      "description": "A record from Pi.",
+      "type": "object",
+      "required": [
+        "epoch",
+        "seq",
+        "record"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "description": "Goes up every time Pi is started again for this session.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "description": "The message's sequence number, starting at 1: one higher than the one before, across epochs. Numbered messages are written to the journal before they are sent.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "record": {
+          "$ref": "#/$defs/PiRecord"
+        }
+      }
+    },
+    "StatusMessage": {
+      "description": "The session state changed.",
+      "type": "object",
+      "required": [
+        "epoch",
+        "seq",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "description": "Goes up every time Pi is started again for this session.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "description": "The message's sequence number, starting at 1: one higher than the one before, across epochs. Numbered messages are written to the journal before they are sent.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        }
+      }
+    },
+    "DialogMessage": {
+      "description": "A dialog opened and waits for an answer.",
+      "type": "object",
+      "required": [
+        "epoch",
+        "seq",
+        "dialog"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "description": "Goes up every time Pi is started again for this session.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "description": "The message's sequence number, starting at 1: one higher than the one before, across epochs. Numbered messages are written to the journal before they are sent.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "dialog": {
+          "$ref": "#/$defs/Dialog"
+        }
+      }
+    },
+    "DialogClosedMessage": {
+      "description": "A dialog closed. Clients remove it.",
+      "type": "object",
+      "required": [
+        "epoch",
+        "seq",
+        "dialogClosed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "description": "Goes up every time Pi is started again for this session.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "description": "The message's sequence number, starting at 1: one higher than the one before, across epochs. Numbered messages are written to the journal before they are sent.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "dialogClosed": {
+          "$ref": "#/$defs/DialogClosed"
+        }
+      }
+    }
+  }
+}

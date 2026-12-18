@@ -1,0 +1,16 @@
+[package]
+name = "pi-desktop"
+version = "0.1.0"
+description = "Native desktop app for the Pi coding agent"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pi-desktop"
+path = "src/main.rs"
+
+[dependencies]
+pi-rpc = { path = "../pi-rpc" }
+gpui-kit = "1.0.0"
+futures = "0.3"

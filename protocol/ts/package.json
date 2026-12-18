@@ -1,0 +1,19 @@
+{
+  "name": "@pi-desktop/protocol",
+  "version": "0.1.0",
+  "description": "TypeScript types for the Pi session protocol, generated from protocol/schema/session-protocol.schema.json",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist", "schema"],
+  "scripts": {
+    "generate": "node scripts/generate.mjs",
+    "check": "node scripts/generate.mjs --check && tsc --noEmit",
+    "build": "node scripts/generate.mjs && tsc"
+  },
+  "devDependencies": {
+    "json-schema-to-typescript": "16.0.0",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI's Linux build libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests (unit, Fake Pi replays, host conformance against the reference host)
+        run: cargo test --workspace
+
+  rust-macos:
+    name: Rust (macOS) and test app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - name: Build Pi Desktop.app
+        run: ./scripts/macos-app.sh
+      - name: Zip the app
+        run: cd target/macos && ditto -c -k --keepParent "Pi Desktop.app" pi-desktop-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-desktop-macos
+          path: target/macos/pi-desktop-macos.zip
+
+  typescript:
+    name: TypeScript protocol types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Generated types match the schema, and compile
+        working-directory: protocol/ts
+        run: npm ci && npm run check

@@ -1,0 +1,19 @@
+[package]
+name = "reference-host"
+version = "0.1.0"
+description = "Reference in-memory session host: the smallest host that passes the host conformance suite"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "reference-host"
+path = "src/main.rs"
+
+[dependencies]
+pi-session-protocol = { path = "../rust" }
+serde_json.workspace = true
+
+[dev-dependencies]
+host-conformance = { path = "../conformance" }
+fake-pi = { path = "../fake-pi" }

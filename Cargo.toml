@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/pi-rpc", "crates/app", "protocol/rust", "protocol/fake-pi", "protocol/reference-host", "protocol/conformance"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/geojakes/pi-desktop"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
