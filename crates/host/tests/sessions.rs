@@ -454,6 +454,10 @@ fn a_folder_with_its_own_settings_needs_the_users_trust() {
     host.create(&desk.request("no", "n", Some(false))).unwrap();
     // Asked once per folder.
     host.create(&desk.request("yes", "y2", None)).unwrap();
+    wait_until("both have started", || desk.pis("yes").len() == 2);
+    wait_until("the others have started", || {
+        desk.pis("no").len() == 1 && desk.pis("plain").len() == 1
+    });
     // And remembered by a new host.
     desk.kill_host();
     let mut w = Window::open(&host, &yes);
@@ -474,9 +478,6 @@ fn a_folder_with_its_own_settings_needs_the_users_trust() {
         pis.iter().map(flag).collect()
     };
     assert_eq!(flags("yes"), ["approve"; 3]);
-    wait_until("the others have started", || {
-        desk.pis("no").len() == 1 && desk.pis("plain").len() == 1
-    });
     assert_eq!(flags("no"), ["no-approve"]);
     assert_eq!(flags("plain"), ["none"]);
 }
