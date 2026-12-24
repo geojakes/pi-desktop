@@ -571,6 +571,12 @@ fn an_update_replaces_an_idle_host_and_leaves_a_busy_one() {
         desk.host();
         desk.host_pid() != second
     });
+    // Both windows find the new host. If the test ended before, they could
+    // still start one for a desk that is gone.
+    for w in [&mut w, &mut b] {
+        w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
+        w.until("back", |c| c.connection == Connection::Live);
+    }
 }
 
 #[test]
