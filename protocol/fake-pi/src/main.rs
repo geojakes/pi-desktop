@@ -256,6 +256,8 @@ impl Player {
     }
 
     fn handle(&mut self, command: Map<String, Value>) {
+        // With --crash-while, Pi can die with a command that it just got.
+        self.maybe_crash();
         let kind = command
             .get("type")
             .and_then(Value::as_str)

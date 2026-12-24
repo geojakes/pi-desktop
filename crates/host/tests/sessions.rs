@@ -37,7 +37,7 @@ struct Desk {
 
 impl Desk {
     /// `play` is the recording that each project's Pi plays, by the
-    /// project's name.
+    /// project's name, with its speed and how slowly Pi exits.
     fn new(play: &[(&str, &str)]) -> Self {
         let dir = scratch_dir().canonicalize().unwrap();
         for (project, recording) in play {
@@ -49,9 +49,10 @@ impl Desk {
         let script = format!(
             "#!/bin/sh\n\
              [ \"$1\" = --version ] && {{ echo 1.10.0; exit; }}\n\
+             umask > \"$PWD.umask\"\n\
              echo \"$$ $*\" >> \"$PWD.log\"\n\
-             read -r FAKE_PI_RECORDING FAKE_PI_SPEED < recording\n\
-             export FAKE_PI_RECORDING FAKE_PI_SPEED\n\
+             read -r FAKE_PI_RECORDING FAKE_PI_SPEED FAKE_PI_EXIT_DELAY_MS < recording\n\
+             export FAKE_PI_RECORDING FAKE_PI_SPEED FAKE_PI_EXIT_DELAY_MS FAKE_PI_LOOP=1\n\
              exec '{}' \"$@\"\n",
             fake.display()
         );
@@ -89,6 +90,24 @@ impl Desk {
         let log = self.dir.join(format!("{project}.log"));
         let text = std::fs::read_to_string(log).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
+    }
+
+    /// The host has noted every Pi that it started, and each has begun.
+    fn wait_until_idle(&self, host: &Host) {
+        wait_until("every Pi is idle", || {
+            let sessions = host.sessions().unwrap();
+            let mut folders = sessions.iter().map(|s| s.workspace.folder.as_str());
+            sessions.iter().all(|s| s.status == Status::Idle)
+                && folders.all(|f| Path::new(&format!("{f}.log")).exists())
+        });
+    }
+
+    fn pi_pid(&self, project: &str, start: usize) -> String {
+        self.pis(project)[start]
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_owned()
     }
 
     fn request(&self, project: &str, key: &str, trust: Option<bool>) -> CreateSession {
@@ -145,10 +164,8 @@ struct Window {
 
 impl Window {
     fn open(host: &Host, session: &SessionInfo) -> Self {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let name = format!("w-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let (tx, updates) = channel();
-        let client = SessionClient::connect(host.clone(), &session.id, &name, move |u| {
+        let client = SessionClient::connect(host.clone(), &session.id, "window", move |u| {
             let _ = tx.send(u);
         });
         Self {
@@ -188,6 +205,14 @@ impl Window {
         self.until("Pi is done", |c| {
             !c.is_working() && c.status == Status::Idle
         });
+    }
+
+    /// How many prompts the conversation has.
+    fn prompts(&self) -> usize {
+        let is_prompt = |m: &&serde_json::Value| {
+            m["record"]["type"] == "message_start" && m["record"]["message"]["role"] == "user"
+        };
+        self.seen.iter().filter(is_prompt).count()
     }
 
     fn confirm(&mut self, yes: bool) {
@@ -300,14 +325,19 @@ fn a_prompt_sent_while_the_host_is_away_arrives_once() {
     desk.kill_host();
     w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
     w.ask("Say hello");
-    let prompts = w
-        .seen
-        .iter()
-        .filter(|m| {
-            m["record"]["type"] == "message_start" && m["record"]["message"]["role"] == "user"
-        })
-        .count();
-    assert_eq!(prompts, 2);
+    assert_eq!(w.prompts(), 2);
+}
+
+#[test]
+fn a_session_opened_again_still_hears_its_window() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    for turns in 1..=3 {
+        let mut w = Window::open(&host, &session);
+        w.ask("Say hello");
+        assert_eq!(w.prompts(), turns);
+    }
 }
 
 #[test]
@@ -518,6 +548,85 @@ fn a_session_says_why_pi_does_not_run() {
     assert!(host.pi(false).unwrap().ok);
 }
 
+/// The home folder is private, but what Pi makes in a project is not.
+#[test]
+fn pi_has_the_users_umask() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    desk.create(&host, "app");
+    wait_until("Pi has started", || !desk.pis("app").is_empty());
+    let own = Command::new("sh").args(["-c", "umask"]).output().unwrap();
+    let own = String::from_utf8(own.stdout).unwrap();
+    assert_ne!(own.trim(), "0077", "the test needs another umask");
+    let pi = std::fs::read_to_string(desk.dir.join("app.umask")).unwrap();
+    assert_eq!(pi, own);
+    let journals = desk.starter.home.join("sessions");
+    let mode = journals.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+/// A Pi that takes a minute to exit is still there when the next host starts.
+#[test]
+fn a_new_host_stops_the_pis_that_the_last_one_left() {
+    let desk = Desk::new(&[("app", "chat 0 60000"), ("gone", "chat 0 60000")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let gone = desk.create(&host, "gone");
+    desk.wait_until_idle(&host);
+    let (pi, gone_pi) = (desk.pi_pid("app", 0), desk.pi_pid("gone", 0));
+    let files = desk.starter.home.join("sessions").join(&*gone.id);
+    desk.kill_host();
+    // This one was being deleted.
+    let db = rusqlite::Connection::open(desk.starter.home.join("host.db")).unwrap();
+    db.execute(
+        "UPDATE sessions SET deleting = 1 WHERE id = ?1",
+        [&*gone.id],
+    )
+    .unwrap();
+    drop(db);
+    assert!(alive(&pi) && alive(&gone_pi) && files.exists());
+
+    let host = desk.host();
+    let left = host.sessions().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, app.id);
+    wait_until("its files are deleted", || !files.exists());
+    assert!(!alive(&gone_pi), "first Pi goes, and then its files");
+    let mut w = Window::open(&host, &app);
+    w.ask("Say hello");
+    assert!(!alive(&pi), "two Pis would write to one conversation");
+    let db = rusqlite::Connection::open(desk.starter.home.join("host.db")).unwrap();
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Whoever asks an old host to retire may give up or quit. The host then goes
+/// all the same: it takes no more work, so it would be of no use.
+#[test]
+fn a_host_retires_also_when_the_asker_has_gone() {
+    use std::io::Write;
+    let desk = Desk::new(&[("app", "chat 0 60000")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    desk.wait_until_idle(&host);
+    desk.kill_host();
+    // The new host needs two seconds to stop the old Pi, and answers after
+    // that.
+    let host = desk.host();
+    let pid = desk.host_pid();
+    let mut asker =
+        std::os::unix::net::UnixStream::connect(desk.starter.home.join("host.sock")).unwrap();
+    asker
+        .write_all(b"POST /host/retire HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    drop(asker);
+    wait_until("the host has gone", || !alive(&pid));
+    let mut w = Window::open(&host, &session);
+    w.ask("Say hello");
+}
+
 /// Another build of pi-host: the same program with other bytes.
 fn other_build(dir: &Path) -> PathBuf {
     let path = dir.join("other-pi-host");
@@ -577,6 +686,104 @@ fn an_update_replaces_an_idle_host_and_leaves_a_busy_one() {
         w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
         w.until("back", |c| c.connection == Connection::Live);
     }
+}
+
+/// Pi can be idle and still have something to do.
+#[test]
+fn an_update_waits_for_a_question_and_for_a_command() {
+    let desk = Desk::new(&[("ask", "later.jsonl 1"), ("bash", "user-bash 8")]);
+    // An extension asks something on its own, outside of any turn.
+    let question = json!({"type": "extension_ui_request", "id": "q", "method": "confirm",
+        "title": "Tidy up?", "message": ""});
+    let records = [
+        json!({"recording": 1, "scenario": "later", "pi": "1.10.0", "description": ""}),
+        json!({"t": 0, "in": {"id": "r-1", "type": "get_state"}}),
+        json!({"t": 1, "out": {"id": "r-1", "type": "response", "command": "get_state", "success": true}}),
+        json!({"t": 2, "out": question}),
+        json!({"t": 3, "in": {"type": "extension_ui_response", "id": "q", "confirmed": true}}),
+    ];
+    let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(desk.dir.join("ask/later.jsonl"), lines).unwrap();
+    let mut updated = desk.starter.clone();
+    updated.pi_host = other_build(&desk.dir);
+
+    let host = desk.host();
+    let first = desk.host_pid();
+    let mut w = Window::open(&host, &desk.create(&host, "ask"));
+    w.until("loaded", |c| c.loaded);
+    w.client.send(json!({"type": "get_state"}));
+    w.until("the question", |c| !c.questions.is_empty());
+    assert_eq!(w.chat.status, Status::Idle);
+    Host::start(updated.clone()).unwrap();
+    assert_eq!(desk.host_pid(), first, "a question is open");
+    w.confirm(true);
+    w.until("it is answered", |c| c.questions.is_empty());
+
+    let mut b = Window::open(&host, &desk.create(&host, "bash"));
+    b.until("loaded", |c| c.loaded && c.status == Status::Idle);
+    b.client
+        .send(json!({"type": "bash", "command": "sleep 1; echo finished"}));
+    let sent = Instant::now();
+    while !matches!(
+        b.updates.recv_timeout(PATIENCE),
+        Ok(Update::Accepted { .. })
+    ) {
+        assert!(sent.elapsed() < PATIENCE);
+    }
+    Host::start(updated.clone()).unwrap();
+    assert_eq!(desk.host_pid(), first, "a command runs");
+    wait_until("the update goes in", || {
+        Host::start(updated.clone()).unwrap();
+        desk.host_pid() != first
+    });
+    for w in [&mut w, &mut b] {
+        w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
+        w.until("back", |c| c.connection == Connection::Live);
+    }
+}
+
+/// A command that comes while the host retires is for the next one.
+#[test]
+fn a_retiring_session_sends_commands_away() {
+    use pi_host::journal::Journal;
+    use pi_host::session::{Config, PiLaunch, Session};
+    let dir = scratch_dir();
+    let launch = PiLaunch {
+        program: fake_pi::binary_path().unwrap(),
+        args: Vec::new(),
+        cwd: None,
+        env: None,
+        umask: None,
+        version: None,
+    };
+    let session = Session::start(
+        Journal::open(&dir.join("journal.db")).unwrap(),
+        Config {
+            launch: Box::new(move || Ok(launch.clone())),
+            pi_version: None,
+            start_now: false,
+            observer: None,
+            idle_timeout: None,
+            max_restarts: 0,
+        },
+    )
+    .unwrap();
+    let command = || serde_json::from_value(json!({"type": "get_state"})).unwrap();
+    // What a client gets for the same command, after its welcome.
+    let answer = || {
+        let conn = session.join(1);
+        assert_eq!(session.next(conn).unwrap().len(), 1);
+        session.command(conn, "app", "k-1", command());
+        let answer = session.next(conn);
+        session.leave(conn);
+        answer
+    };
+    assert!(session.retire());
+    assert_eq!(answer(), None);
+    session.carry_on();
+    assert!(answer().unwrap()[0].contains(r#""id":"h-1""#));
+    session.shut_down();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

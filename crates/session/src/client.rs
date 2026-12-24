@@ -3,6 +3,7 @@
 //! One thread connects, resumes and reads; for each connection, another one
 //! writes. So [`SessionClient::send`] never waits for the host.
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -31,8 +32,14 @@ pub enum Update {
     Message(HostMessage),
     /// The client has everything there is.
     CaughtUp,
-    /// A command arrived; `id` is in Pi's response to it.
-    Accepted { key: String, id: String },
+    /// A command went to Pi; `id` is in Pi's response to it. If the
+    /// connection was lost in between, this comes after all that the command
+    /// did: it went to Pi after the message numbered `after`.
+    Accepted {
+        key: String,
+        id: String,
+        after: Option<u64>,
+    },
     /// A command will not run.
     Refused { key: String, problem: String },
     /// The host could not use something this client sent.
@@ -58,6 +65,9 @@ struct State {
     /// Numbers the connections. A writer stops when it is not the latest.
     connection: u64,
     closer: Option<Closer>,
+    /// Begins every key. The host remembers the keys of a client's name, also
+    /// those of an earlier client with that name.
+    key_prefix: String,
     next_key: u64,
     closed: bool,
 }
@@ -90,8 +100,7 @@ impl Drop for SessionClient {
 
 impl SessionClient {
     /// Connects to a session. `client` names this client to the host and
-    /// must differ between running clients: it is the scope of the command
-    /// keys. `on_update` is called on the client's own thread.
+    /// is in its log. `on_update` is called on the client's own thread.
     pub fn connect(
         host: Host,
         session: &str,
@@ -99,6 +108,9 @@ impl SessionClient {
         on_update: impl FnMut(Update) + Send + 'static,
     ) -> Self {
         let shared = Arc::<Shared>::default();
+        // Each `RandomState` has its own random keys.
+        let random = RandomState::new().build_hasher().finish();
+        shared.lock().key_prefix = format!("k-{random:016x}");
         let connection = Connection {
             shared: shared.clone(),
             host,
@@ -119,7 +131,7 @@ impl SessionClient {
     pub fn send(&self, command: Value) -> String {
         let mut st = self.0.lock();
         st.next_key += 1;
-        let key = format!("k-{}", st.next_key);
+        let key = format!("{}-{}", st.key_prefix, st.next_key);
         let line = proto::encode(&ClientMessage::command(&key, command));
         self.push(&mut st, Some(key.clone()), line);
         key
@@ -298,7 +310,11 @@ impl<F: FnMut(Update)> Connection<F> {
         drop(st);
         if known {
             (self.on_update)(match ack.id {
-                Some(id) => Update::Accepted { key, id },
+                Some(id) => Update::Accepted {
+                    key,
+                    id,
+                    after: ack.seq,
+                },
                 None => Update::Refused {
                     key,
                     problem: ack.error.unwrap_or_default(),
@@ -362,3 +378,7 @@ impl<F: FnMut(Update)> Connection<F> {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;

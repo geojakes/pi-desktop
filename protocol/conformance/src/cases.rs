@@ -79,6 +79,14 @@ pub const CASES: &[(&str, Case)] = &[
         "pi_crash_restarts_in_a_new_epoch",
         pi_crash_restarts_in_a_new_epoch,
     ),
+    (
+        "an_ack_says_when_pi_got_the_command",
+        an_ack_says_when_pi_got_the_command,
+    ),
+    (
+        "a_command_that_died_with_pi_can_be_told",
+        a_command_that_died_with_pi_can_be_told,
+    ),
     ("crash_loop_gives_up", crash_loop_gives_up),
     (
         "a_command_after_failed_starts_pi",
@@ -679,6 +687,66 @@ fn pi_crash_restarts_in_a_new_epoch(h: &Harness) {
             .any(|m| record_type(m) == "agent_settled" && m["epoch"].as_u64() > Some(first_epoch))
     );
     let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+}
+
+fn an_ack_says_when_pi_got_the_command(h: &Harness) {
+    let launch = Launch {
+        idle_timeout_ms: Some(200),
+        ..Launch::recording("chat")
+    };
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    if last_status(&seen) != Some("stopped") {
+        c.until_status("stopped");
+    }
+    // The command waits for the next Pi, and the ack names that one.
+    let mut seen = Vec::new();
+    let ack = c.command("k-1", json!({"type": "get_state"}), &mut seen);
+    let id = ack["id"].as_str().expect("get_state is accepted");
+    // The ack can overtake the messages before it.
+    seen.extend(c.until(|m| m["record"]["id"] == id));
+    let latest = seen.iter().find(|m| m["seq"] == ack["seq"]);
+    let latest = latest.expect("the ack names a new message");
+    assert_eq!(latest["status"], "idle");
+    let answer = seen.last().unwrap();
+    assert!(ack["seq"].as_u64() < answer["seq"].as_u64());
+    for m in [latest, answer] {
+        assert_eq!(m["epoch"], ack["epoch"]);
+    }
+}
+
+fn a_command_that_died_with_pi_can_be_told(h: &Harness) {
+    let dir = scratch_dir();
+    let dying = dir.join("dying");
+    let launch = Launch::recording("chat")
+        .fake("CRASH_AFTER", "0")
+        .fake("CRASH_WHILE", dying.to_str().unwrap());
+    let host = h.start(&launch);
+    let (mut watcher, seen) = Client::join(&host.socket, "watcher");
+    ready(&mut watcher, &seen);
+    // Fake Pi looks for the file at its start too. A command that it
+    // answers shows that this is over.
+    watcher.command("k-1", json!({"type": "get_state"}), &mut Vec::new());
+    watcher.until(|m| record_type(m) == "response");
+
+    // Pi dies with the prompt. The client that sent it is gone by then.
+    std::fs::write(&dying, b"").unwrap();
+    let prompt = json!({"type": "prompt", "message": "Say hello"});
+    let (mut c, _) = Client::hello(&host.socket, "conformance");
+    c.send(&json!({"command": prompt, "key": "k-1"}));
+    drop(c);
+    let died = watcher.until_status("restarting").pop().unwrap();
+    std::fs::remove_file(&dying).unwrap();
+    watcher.until_status("idle");
+
+    let (mut c, replay) = Client::join(&host.socket, "conformance");
+    let ack = c.command("k-1", prompt, &mut Vec::new());
+    assert!(ack["id"].is_string(), "{ack}");
+    assert!(ack["epoch"].as_u64() <= died["epoch"].as_u64(), "{ack}");
+    assert!(ack["seq"].as_u64() < died["seq"].as_u64(), "{ack}");
+    assert!(!replay.iter().any(|m| m["record"]["id"] == ack["id"]));
+    assert_eq!(c.recv_within(QUIET), None, "the host does not repeat it");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn crash_loop_gives_up(h: &Harness) {

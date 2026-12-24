@@ -88,6 +88,8 @@ pub struct Manager {
     /// Held while a session is made, so that a repeated request waits for
     /// the first one's session.
     making: Mutex<()>,
+    /// Held while this host finds out whether it can retire.
+    retiring: Mutex<()>,
     closing: AtomicBool,
 }
 
@@ -104,6 +106,7 @@ impl Manager {
             guard,
             loaded: Mutex::default(),
             making: Mutex::new(()),
+            retiring: Mutex::new(()),
             closing: AtomicBool::new(false),
         }))
     }
@@ -116,9 +119,13 @@ impl Manager {
     /// still runs and closes what was open, so that the list is true.
     pub fn recover(self: &Arc<Self>) -> Result<(), IndexError> {
         for id in self.index.half_deleted()? {
-            if let Err(p) = self.remove_files(&id) {
-                eprintln!("pi-host: session {id}: {}", p.body.message);
-            }
+            let manager = self.clone();
+            thread::spawn(move || {
+                let done = manager.end_leftover_pi(&id);
+                if let Err(p) = done.and_then(|()| manager.remove_files(&id)) {
+                    eprintln!("pi-host: session {id}: {}", p.body.message);
+                }
+            });
         }
         for s in self.index.sessions()? {
             if s.needs_input || !matches!(s.status, Status::Stopped | Status::Failed) {
@@ -268,6 +275,7 @@ impl Manager {
                 args,
                 cwd: Some(folder.clone().into()),
                 env: Some(found.env.clone().into_iter().collect()),
+                umask: found.umask,
                 version: found.version.clone().ok(),
             })
         })
@@ -292,10 +300,29 @@ impl Manager {
         // It may have been deleted while this waited.
         self.info(id)?;
         self.index.start_deleting(id)?;
-        if let Some(session) = slot.take() {
-            session.shut_down();
+        match slot.take() {
+            Some(session) => session.shut_down(),
+            None => self.end_leftover_pi(id)?,
         }
         self.remove_files(id)
+    }
+
+    /// Before the files of a session go that this host has not loaded: a Pi
+    /// may still run from the last host.
+    fn end_leftover_pi(&self, id: &str) -> Result<(), Problem> {
+        let path = self.dir(id).join("journal.db");
+        if !path.exists() {
+            return Ok(());
+        }
+        match open_journal(&path).and_then(|mut journal| stop_leftover_pi(&mut journal)) {
+            Err(e @ JournalError::LeftoverPi(_)) => Err(e.into()),
+            // Whatever is wrong with the journal, the user wants it gone.
+            Err(e) => {
+                eprintln!("pi-host: session {id}: {e}");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 
     fn remove_files(&self, id: &str) -> Result<(), Problem> {
@@ -319,16 +346,20 @@ impl Manager {
 
     /// Stops taking work if there is none. False if a session is busy.
     pub fn retire(&self) -> bool {
-        self.closing.store(true, Ordering::SeqCst);
-        if self.all_loaded().iter().any(|s| s.is_busy()) {
-            self.closing.store(false, Ordering::SeqCst);
-            return false;
+        let _one_at_a_time = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closing.swap(true, Ordering::SeqCst) {
+            return true;
         }
-        true
-    }
-
-    pub fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::SeqCst)
+        // From here on, no session is loaded.
+        let sessions = self.all_loaded();
+        if sessions.iter().all(|s| s.retire()) {
+            return true;
+        }
+        for session in &sessions {
+            session.carry_on();
+        }
+        self.closing.store(false, Ordering::SeqCst);
+        false
     }
 
     /// Stops every session, and returns once their Pis have exited.

@@ -173,9 +173,9 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         std::fs::create_dir_all(&home)?;
         let home = home.canonicalize()?;
         let socket = o.socket.unwrap_or_else(|| start::socket_path(&home));
-        // Everything below is this user's alone, also files that SQLite or
-        // Pi make.
-        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        // Everything below is this user's alone, also files that SQLite
+        // makes. The files that Pi makes in a project are not.
+        process::make_private_files();
         allow_many_files();
         let mut signals = Signals::new([SIGTERM, SIGINT])?;
 
@@ -289,6 +289,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
             args,
             cwd: o.cwd,
             env: Some(found.env.clone().into_iter().collect()),
+            umask: found.umask,
             version: found.version.clone().ok(),
         };
 

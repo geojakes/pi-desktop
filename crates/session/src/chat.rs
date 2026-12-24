@@ -65,12 +65,44 @@ impl Reply {
     }
 }
 
-/// A prompt that Pi has not taken yet.
+/// A prompt that is not in the conversation yet.
 #[derive(Debug, Clone)]
 struct Sent {
     key: String,
-    id: Option<String>,
     text: String,
+    /// Once the host has told: Pi's id for it, and the message after which it
+    /// went to Pi.
+    taken: Option<(String, u64)>,
+    /// What happened before the host told, by message number. After a lost
+    /// connection, this can include all that became of the prompt.
+    seen: Vec<(u64, Fate)>,
+}
+
+/// What can decide what became of a prompt.
+#[derive(Debug, Clone)]
+enum Fate {
+    /// A user's message is in the conversation, or a turn is over.
+    Turn,
+    /// Pi said that a command is done or refused; this is the command's id.
+    Done(String),
+    Refused(String),
+    /// Pi stopped. It does not get what it had not begun again.
+    Stopped,
+}
+
+impl Sent {
+    /// Whether that settles it, and if so, whether the user gets the text
+    /// back.
+    fn settled_by(&self, seq: u64, fate: &Fate) -> Option<bool> {
+        let (mine, after) = self.taken.as_ref()?;
+        match fate {
+            _ if seq <= *after => None,
+            Fate::Turn => Some(false),
+            Fate::Done(id) => (id == mine).then_some(false),
+            Fate::Refused(id) => (id == mine).then_some(true),
+            Fate::Stopped => Some(true),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -86,6 +118,8 @@ pub struct Chat {
     pub needs_model: bool,
     compacting: bool,
     sent: Option<Sent>,
+    /// The number of the latest message.
+    seq: u64,
 }
 
 impl Default for Chat {
@@ -105,6 +139,7 @@ impl Chat {
             needs_model: false,
             compacting: false,
             sent: None,
+            seq: 0,
         }
     }
 
@@ -127,9 +162,32 @@ impl Chat {
         self.needs_model = false;
         self.sent = Some(Sent {
             key,
-            id: None,
             text,
+            taken: None,
+            seen: Vec::new(),
         });
+    }
+
+    /// Notes something that may decide what became of the prompt. Returns
+    /// its text if Pi did not take it.
+    fn settle(&mut self, fate: Fate) -> Option<String> {
+        let sent = self.sent.as_mut()?;
+        if sent.taken.is_none() {
+            sent.seen.push((self.seq, fate));
+            return None;
+        }
+        let back = sent.settled_by(self.seq, &fate)?;
+        self.sent.take().map(|s| s.text).filter(|_| back)
+    }
+
+    fn accepted(&mut self, id: String, after: Option<u64>) -> Option<String> {
+        let sent = self.sent.as_mut()?;
+        // A host that does not say when: what was seen is not about this
+        // prompt, as far as anybody can tell.
+        sent.taken = Some((id, after.unwrap_or(self.seq)));
+        let mut seen = sent.seen.iter();
+        let back = seen.find_map(|(seq, fate)| sent.settled_by(*seq, fate))?;
+        self.sent.take().map(|s| s.text).filter(|_| back)
     }
 
     /// Notes the user's reply to a question, and returns what to send to the
@@ -153,18 +211,26 @@ impl Chat {
                 }
             }
             Update::Lost(why) => self.connection = Connection::Lost(why),
-            Update::Gone(why) => self.connection = Connection::Gone(why),
+            Update::Gone(why) => {
+                self.connection = Connection::Gone(why);
+                return self.sent.take().map(|s| s.text);
+            }
             Update::Reset => {
+                // All of it comes again.
+                let mut sent = self.sent.take();
+                if let Some(sent) = &mut sent {
+                    sent.seen.clear();
+                }
                 *self = Self {
                     connection: self.connection.clone(),
-                    sent: self.sent.take(),
+                    sent,
                     ..Self::new()
                 }
             }
             Update::CaughtUp => self.loaded = true,
-            Update::Accepted { key, id } => {
-                if let Some(sent) = self.sent.as_mut().filter(|s| s.key == key) {
-                    sent.id = Some(id);
+            Update::Accepted { key, id, after } => {
+                if self.sent.as_ref().is_some_and(|s| s.key == key) {
+                    return self.accepted(id, after);
                 }
             }
             Update::Refused { key, problem } => {
@@ -184,6 +250,9 @@ impl Chat {
     }
 
     fn message(&mut self, message: HostMessage) -> Option<String> {
+        if let Some((_, seq)) = message.position() {
+            self.seq = seq;
+        }
         match message {
             HostMessage::RecordMessage(m) => return self.record(m.record.into_value()),
             HostMessage::StatusMessage(m) => return self.status(m),
@@ -227,8 +296,7 @@ impl Chat {
         self.compacting = false;
         self.needs_model = false;
         let interrupted = self.transcript.cut_off();
-        // The Pi that took the prompt did not get to it.
-        let lost = self.sent.take_if(|s| s.id.is_some()).map(|s| s.text);
+        let lost = self.settle(Fate::Stopped);
         let what = match m.status {
             Status::Failed => "Pi does not run. Your next message starts it again.",
             Status::Restarting if interrupted => {
@@ -259,20 +327,24 @@ impl Chat {
             "agent_start" => self.needs_model = false,
             "compaction_start" => self.compacting = true,
             "compaction_end" => self.compacting = false,
-            "message_start" if record["message"]["role"] == "user" => self.sent = None,
-            "agent_settled" => self.sent = None,
             _ => {}
         }
+        let kind = &record["type"];
+        let turn = kind == "agent_settled"
+            || kind == "message_start" && record["message"]["role"] == "user";
         self.transcript.apply(&Event::from(record));
+        if turn {
+            return self.settle(Fate::Turn);
+        }
         None
     }
 
     fn response(&mut self, record: &Value) -> Option<String> {
-        let mine = |s: &mut Sent| s.id.is_some() && s.id.as_deref() == record["id"].as_str();
+        let id = record["id"].as_str().unwrap_or_default().to_owned();
         if record["success"] != false {
-            // Otherwise a turn starts, with the prompt as its first message.
+            // Otherwise the prompt gets into the conversation, now or later.
             if record["data"]["disposition"] == "handled" {
-                self.sent.take_if(mine);
+                return self.settle(Fate::Done(id));
             }
             return None;
         }
@@ -285,7 +357,7 @@ impl Chat {
             self.transcript
                 .push_notice(format!("Pi refused {command}: {problem}"));
         }
-        self.sent.take_if(mine).map(|s| s.text)
+        self.settle(Fate::Refused(id))
     }
 }
 
@@ -330,6 +402,7 @@ mod tests {
         let accepted = Update::Accepted {
             key: "k-1".into(),
             id: "h-7".into(),
+            after: Some(1),
         };
         f.0.apply(accepted);
         // Somebody else's command.
@@ -346,6 +419,7 @@ mod tests {
         f.0.apply(Update::Accepted {
             key: "k-3".into(),
             id: "h-8".into(),
+            after: Some(f.1),
         });
         let taken = json!({"type":"response","id":"h-8","command":"prompt","success":true,
             "data":{"disposition":"started"}});
@@ -361,6 +435,75 @@ mod tests {
         };
         assert_eq!(f.0.apply(refused).as_deref(), Some("again"));
         assert_eq!(f.notices(), ["That did not reach Pi: Pi is not running"]);
+    }
+
+    /// The connection was lost right after a prompt was sent, so the ack comes
+    /// after all that happened since.
+    #[test]
+    fn a_late_ack_tells_what_became_of_the_prompt() {
+        let user =
+            json!({"record": {"type":"message_start","message":{"role":"user","content":"hi"}}});
+        let refused = json!({"record": {"type":"response","id":"h-7","command":"prompt",
+            "success":false,"error":"Busy"}});
+        let handled = json!({"record": {"type":"response","id":"h-7","command":"prompt",
+            "success":true,"data":{"disposition":"handled"}}});
+        let other = json!({"record": {"type":"response","id":"h-6","command":"prompt",
+            "success":false,"error":"Busy"}});
+        let status = |s: &str| json!({"status": s});
+        // What came before the ack, the number of the message after which Pi
+        // got the prompt, and then: is it back, and does the chat still wait?
+        let (back, waits) = (Some("hi"), true);
+        let cases = [
+            // The host died with it, or only Pi did.
+            (vec![status("stopped")], Some(1), back, !waits),
+            (
+                vec![status("restarting"), status("starting"), status("idle")],
+                Some(1),
+                back,
+                !waits,
+            ),
+            // It waited for the next host, and that one's Pi has it.
+            (
+                vec![status("stopped"), status("idle")],
+                Some(3),
+                None,
+                waits,
+            ),
+            // It ran, and then the host died.
+            (vec![user.clone(), status("stopped")], Some(1), None, !waits),
+            // Somebody else's turn, before this one was sent.
+            (vec![user, status("stopped")], Some(2), back, !waits),
+            (vec![refused], Some(1), back, !waits),
+            (vec![handled, status("stopped")], Some(1), None, !waits),
+            (vec![other], Some(1), None, waits),
+            (vec![status("stopped")], None, None, waits),
+        ];
+        for (messages, after, expected, waiting) in cases {
+            let mut f = Feed(Chat::new(), 0);
+            f.send(status("idle"));
+            f.0.prompt_sent("k-1".into(), "hi".into());
+            for m in &messages {
+                assert_eq!(f.send(m.clone()), None, "too early to tell: {messages:?}");
+            }
+            let ack = Update::Accepted {
+                key: "k-1".into(),
+                id: "h-7".into(),
+                after,
+            };
+            let got = f.0.apply(ack);
+            assert_eq!(got.as_deref(), expected, "{messages:?} {after:?}");
+            assert_eq!(f.0.sending().is_some(), waiting, "{messages:?} {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_is_gone_gives_the_prompt_back() {
+        let mut f = Feed(Chat::new(), 0);
+        f.0.prompt_sent("k-1".into(), "hi".into());
+        assert_eq!(f.0.apply(Update::Lost("closed".into())), None);
+        let back = f.0.apply(Update::Gone("deleted".into()));
+        assert_eq!(back.as_deref(), Some("hi"));
+        assert!(!f.0.is_working());
     }
 
     #[test]

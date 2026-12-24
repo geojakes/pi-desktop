@@ -236,7 +236,7 @@ export interface AckMessage {
   ack: Ack;
 }
 /**
- * The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed.
+ * The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed. `epoch` and `seq` say after which numbered message the command went to Pi. If Pi stopped after that, and neither Pi's response nor a turn for the command follows, the command is lost: the host does not repeat it.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "Ack".
@@ -249,6 +249,14 @@ export interface Ack {
    */
   error?: string;
   code?: RefusalCode;
+  /**
+   * With `id`: the epoch of the Pi that got the command. A repeated ack still names the first one.
+   */
+  epoch?: number;
+  /**
+   * With `id`: the latest numbered message when Pi got the command.
+   */
+  seq?: number;
 }
 /**
  * The first answer to `resumeFrom`. The numbered messages that follow start at `from`, or at the next seq the journal still has. With `reset`, the client's cache came from another journal or a position this host cannot place: the client drops everything it cached before applying the replay. In every case the client drops cached messages with seq >= `from`.

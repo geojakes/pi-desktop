@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nix::sys::stat::{Mode, umask};
 use pi_session_protocol::{PiCheck, PiVersions};
+use serde::{Deserialize, Serialize};
 
 use crate::journal::{Journal, JournalError};
 use crate::process;
@@ -35,7 +37,15 @@ pub fn own_env() -> Env {
         .collect()
 }
 
-/// The environment of the user's interactive login shell.
+/// What Pi gets from the user's login shell, as it would in a terminal.
+#[derive(Serialize, Deserialize)]
+pub struct Shell {
+    pub env: Env,
+    /// In octal.
+    umask: String,
+}
+
+/// The environment and umask of the user's interactive login shell.
 ///
 /// A program started by macOS rather than from a terminal has a short `PATH`
 /// and none of the user's exported keys. Tools such as nvm add themselves in
@@ -43,7 +53,7 @@ pub fn own_env() -> Env {
 /// `$SHELL -i -l -c '<pi-host> print-env FILE'`, like VS Code does. The
 /// result comes back in a file, because start-up scripts may print anything
 /// and may leave background processes that hold the output open.
-pub fn shell_env(pi_host: &Path) -> Result<Env, String> {
+pub fn shell_env(pi_host: &Path) -> Result<Shell, String> {
     let shell = std::env::var_os("SHELL").or_else(|| {
         let me = nix::unistd::User::from_uid(nix::unistd::getuid());
         Some(me.ok()??.shell.into_os_string())
@@ -62,12 +72,12 @@ pub fn shell_env(pi_host: &Path) -> Result<Env, String> {
     let _ = std::fs::remove_file(&file);
     result?;
     let text = text.map_err(|e| format!("the shell did not run the command: {e}"))?;
-    let mut env: Env = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    let mut shell: Shell = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     // These describe the helper shell, not the user's set-up.
     for name in ["PWD", "OLDPWD", "SHLVL", "_", RESOLVING] {
-        env.remove(name);
+        shell.env.remove(name);
     }
-    Ok(env)
+    Ok(shell)
 }
 
 /// Set while the shell runs, so that start-up scripts can tell.
@@ -92,14 +102,21 @@ fn run_shell(shell: &OsStr, pi_host: &Path, file: &Path) -> Result<(), String> {
     process::run(&mut cmd, SHELL_WAIT).map(|_| ())
 }
 
-/// `pi-host print-env FILE`: writes this process's environment as JSON.
+/// `pi-host print-env FILE`: writes this process's environment and umask as
+/// JSON.
 pub fn print_env(file: &Path) -> std::io::Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(file)?;
-    f.write_all(serde_json::to_string(&own_env())?.as_bytes())
+    // There is no other way to read it. The file is open already.
+    let mode = umask(Mode::empty());
+    let shell = Shell {
+        env: own_env(),
+        umask: format!("{:o}", mode.bits()),
+    };
+    f.write_all(serde_json::to_string(&shell)?.as_bytes())
 }
 
 /// Pi's version, from `pi --version`.
@@ -159,6 +176,8 @@ fn is_executable(path: &Path) -> bool {
 /// The Pi that would run, and the environment it gets.
 pub struct Found {
     pub env: Env,
+    /// The login shell's umask.
+    pub umask: Option<Mode>,
     /// Or why there is none.
     pub pi: Result<PathBuf, String>,
     /// Or why it did not say.
@@ -169,7 +188,7 @@ pub struct Found {
 
 impl Found {
     fn look(pi_bin: Option<&Path>, login_env: bool) -> Self {
-        let env = environment(login_env);
+        let (env, umask) = environment(login_env);
         let pi = match pi_bin {
             Some(pi) => Ok(pi.to_owned()),
             None => find_pi(&env),
@@ -178,6 +197,7 @@ impl Found {
         let version = pi.clone().and_then(|pi| pi_version(&pi, &env));
         Self {
             env,
+            umask,
             pi,
             version,
             file,
@@ -254,15 +274,19 @@ impl PiFinder {
 }
 
 /// The environment Pi gets.
-fn environment(login: bool) -> Env {
+fn environment(login: bool) -> (Env, Option<Mode>) {
     if login {
         let me = std::env::current_exe().map_err(|e| e.to_string());
         match me.and_then(|me| shell_env(&me)) {
-            Ok(env) => return env,
+            Ok(shell) => {
+                let mode = u16::from_str_radix(&shell.umask, 8).ok();
+                let mode = mode.map(|m| Mode::from_bits_truncate(m.into()));
+                return (shell.env, mode);
+            }
             Err(e) => eprintln!("pi-host: could not read your shell's environment: {e}"),
         }
     }
-    own_env()
+    (own_env(), None)
 }
 
 /// Pi's own id for the conversation. The same id at every start makes Pi

@@ -516,6 +516,8 @@ macro_rules! conformance_tests {
             session_replacement_is_refused,
             command_with_an_id_is_rejected,
             pi_crash_restarts_in_a_new_epoch,
+            an_ack_says_when_pi_got_the_command,
+            a_command_that_died_with_pi_can_be_told,
             crash_loop_gives_up,
             a_command_after_failed_starts_pi,
             an_unavailable_refusal_is_not_remembered,

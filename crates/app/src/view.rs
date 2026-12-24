@@ -304,9 +304,10 @@ impl AppView {
             };
             // The prompt did not reach Pi, so the user gets it back.
             self.input.update(cx, |input, cx| {
-                if input.value().is_empty() {
-                    input.set_value(text, window, cx);
-                }
+                // Before what they have typed since.
+                let typed = input.value();
+                let both = format!("{text} {typed}");
+                input.set_value(both.trim_end().to_owned(), window, cx);
             });
         }
         let first = session.chat.questions.first().map(|q| &q.dialog);
@@ -642,7 +643,7 @@ impl OpenSession {
     fn status_text(&self) -> String {
         match &self.chat.connection {
             Connection::Connecting => return "Opening…".into(),
-            Connection::Lost(_) => return "Connection lost. Connecting again…".into(),
+            Connection::Lost(why) => return format!("Connecting again… ({why})"),
             Connection::Gone(why) => return format!("This session cannot be opened: {why}"),
             Connection::Live if !self.chat.loaded => return "Opening…".into(),
             Connection::Live => {}

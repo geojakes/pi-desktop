@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
+use nix::sys::stat::Mode;
 use nix::unistd::Pid;
 use pi_session_protocol::{self as proto, Answer, PiCommand, Status};
 use serde_json::{Value, json};
@@ -58,6 +59,8 @@ pub struct PiLaunch {
     pub cwd: Option<PathBuf>,
     /// The whole environment, or `None` to pass on pi-host's own.
     pub env: Option<Vec<(String, String)>>,
+    /// `None`: the one that pi-host was started with.
+    pub umask: Option<Mode>,
     /// Pi's version, when known.
     pub version: Option<String>,
 }
@@ -157,6 +160,8 @@ struct State {
     stopping: bool,
     /// A command arrived while Pi was stopping.
     restart_after_stop: bool,
+    /// The host is about to exit, and takes no more commands.
+    retiring: bool,
     /// The host is exiting.
     shutdown: bool,
     /// The supervisor has returned: no Pi runs and none will.
@@ -218,6 +223,7 @@ impl Session {
                 want_running: config.start_now,
                 stopping: false,
                 restart_after_stop: false,
+                retiring: false,
                 shutdown: false,
                 finished: false,
                 listening_to: None,
@@ -300,12 +306,21 @@ impl Session {
         self.changed.notify_all();
     }
 
-    /// Pi has something to do, or waits for an answer.
-    pub fn is_busy(&self) -> bool {
-        let st = self.lock();
-        !matches!(st.status, Status::Idle | Status::Stopped | Status::Failed)
+    /// Takes no more commands from now on. False, and nothing changes, if Pi
+    /// has something to do or waits for an answer.
+    pub fn retire(&self) -> bool {
+        let mut st = self.lock();
+        let busy = !matches!(st.status, Status::Idle | Status::Stopped | Status::Failed)
             || !st.dialogs.is_empty()
             || !st.unanswered.is_empty()
+            || !st.in_flight.is_empty();
+        st.retiring = !busy;
+        !busy
+    }
+
+    /// Takes commands again after [`Session::retire`].
+    pub fn carry_on(&self) {
+        self.lock().retiring = false;
     }
 
     pub fn is_broken(&self) -> bool {
@@ -422,6 +437,7 @@ impl Session {
             cmd.env_clear()
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
+        process::with_umask(&mut cmd, launch.umask);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -701,6 +717,9 @@ impl Session {
                 return;
             }
         }
+        if st.retiring || st.shutdown {
+            return self.send_away(&mut st, conn);
+        }
         st.in_flight.insert(slot.clone());
         let ticket = st.next_ticket;
         st.next_ticket += 1;
@@ -711,34 +730,46 @@ impl Session {
         let kind = command.kind().to_owned();
         let refuse =
             |code: &str, error: String| json!({"ack": {"key": key, "error": error, "code": code}});
-        let result = if proto::BLOCKED_COMMANDS.contains(&kind.as_str()) {
-            Ok(refuse(
+        let ack = if proto::BLOCKED_COMMANDS.contains(&kind.as_str()) {
+            Ok(Some(refuse(
                 "blocked",
                 format!("{kind} is not allowed: it would replace the session under the host"),
-            ))
+            )))
         } else {
             st = self.wait_for_pi(st);
             if st.pi_ready() {
                 self.deliver(&mut st, client, key, command).map(|ack| {
-                    ack.unwrap_or_else(|| refuse("unavailable", "could not write to Pi".into()))
+                    ack.or_else(|| Some(refuse("unavailable", "could not write to Pi".into())))
                 })
+            } else if st.shutdown {
+                Ok(None)
             } else {
                 let status = serde_json::to_value(st.status).unwrap_or_default();
-                Ok(refuse(
+                Ok(Some(refuse(
                     "unavailable",
                     format!(
                         "Pi is not running (status: {})",
                         status.as_str().unwrap_or("")
                     ),
-                ))
+                )))
             }
         };
-        match result {
-            Ok(ack) => st.send(conn, &ack),
+        match ack {
+            Ok(Some(ack)) => st.send(conn, &ack),
+            Ok(None) => self.send_away(&mut st, conn),
             Err(e) => st.fail(e),
         }
         st.now_serving += 1;
         st.in_flight.remove(&slot);
+        self.changed.notify_all();
+    }
+
+    /// Closes a client's connection in place of an ack. The client connects
+    /// to the next host and sends its command there.
+    fn send_away(&self, st: &mut State, conn: u64) {
+        if let Some(client) = st.clients.get_mut(&conn) {
+            client.closing = true;
+        }
         self.changed.notify_all();
     }
 
@@ -753,7 +784,8 @@ impl Session {
         command: PiCommand,
     ) -> Result<Option<Value>, JournalError> {
         let id = format!("h-{}", st.journal.next_number("last_command")?);
-        let ack = json!({"ack": {"key": key, "id": id}});
+        let seq = st.journal.last_seq();
+        let ack = json!({"ack": {"key": key, "id": id, "epoch": st.epoch, "seq": seq}});
         st.journal
             .save_ack(client, key, &proto::encode(&ack), proto::COMMAND_KEY_TTL)?;
         st.last_activity = Instant::now();

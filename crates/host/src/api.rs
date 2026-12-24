@@ -96,18 +96,20 @@ impl Api {
                 Err(problem) => refuse(&stream, problem),
             };
         }
+        if let ("POST", ["host", "retire"]) = (request.method.as_str(), &path[..]) {
+            let retired = self.manager.retire();
+            let body = serde_json::to_string(&Retired { retired })?;
+            let told = wire::respond(&stream, 200, &body);
+            // Also if the asker has gone: this host takes no more work.
+            if retired {
+                (self.retire)();
+            }
+            return told;
+        }
         match self.answer(&request, &path) {
-            Ok((status, body)) => wire::respond(&stream, status, &body)?,
-            Err(problem) => return refuse(&stream, problem),
+            Ok((status, body)) => wire::respond(&stream, status, &body),
+            Err(problem) => refuse(&stream, problem),
         }
-        if let ("POST", ["host", "retire"], true) = (
-            request.method.as_str(),
-            &path[..],
-            self.manager.is_closing(),
-        ) {
-            (self.retire)();
-        }
-        Ok(())
     }
 
     fn answer(&self, request: &Request, path: &[&str]) -> Answer {
@@ -139,12 +141,6 @@ impl Api {
                 let again = request.query.split('&').any(|q| q == "refresh=1");
                 ok(200, &manager.pi.get(again).check())
             }
-            ("POST", ["host", "retire"]) => ok(
-                200,
-                &Retired {
-                    retired: manager.retire(),
-                },
-            ),
             _ => Err(Problem::new(404, "notFound", "there is nothing here")),
         }
     }
