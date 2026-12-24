@@ -1,0 +1,15 @@
+[package]
+name = "pi-session"
+version = "0.1.0"
+description = "SessionClient: one client for every session host"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pi-rpc = { path = "../pi-rpc" }
+pi-session-protocol = { path = "../../protocol/rust" }
+pi-session-wire = { path = "../wire" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

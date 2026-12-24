@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pi-rpc", "crates/app", "crates/host", "protocol/rust", "protocol/fake-pi", "protocol/reference-host", "protocol/conformance"]
+members = ["crates/pi-rpc", "crates/app", "crates/host", "crates/session", "crates/wire", "protocol/rust", "protocol/fake-pi", "protocol/reference-host", "protocol/conformance"]
 
 [workspace.package]
 edition = "2024"

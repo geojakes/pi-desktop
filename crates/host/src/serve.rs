@@ -1,5 +1,6 @@
-//! Serves one session on a Unix socket: the session protocol as one JSON
-//! object per LF-ended line.
+//! Connects clients to a session. The session protocol is the same however
+//! its messages travel: here as one JSON object per LF-ended line on a Unix
+//! socket, and in [`crate::api`] over a WebSocket.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -10,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use pi_session_protocol::{self as proto, ClientMessage};
+use pi_session_wire::is_same_user;
 use serde_json::json;
 
 use crate::session::Session;
@@ -63,34 +65,20 @@ pub fn serve(session: &Arc<Session>, listener: UnixListener) {
         }
         let session = session.clone();
         thread::spawn(move || {
-            if let Err(e) = client(&session, stream) {
+            if let Err(e) = lines(&session, stream) {
                 eprintln!("pi-host: client: {e}");
             }
         });
     }
 }
 
-fn is_same_user(stream: &UnixStream) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let peer = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
-        .map(|c| nix::unistd::Uid::from_raw(c.uid()));
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let peer = nix::unistd::getpeereid(stream).map(|(uid, _)| uid);
-    peer.is_ok_and(|uid| uid == nix::unistd::geteuid())
-}
+struct Lines(BufReader<UnixStream>);
 
-struct Lines {
-    reader: BufReader<UnixStream>,
-}
-
-impl Lines {
-    /// The next line that is not empty; `None` when the client is gone.
+impl Messages for Lines {
     fn next(&mut self) -> std::io::Result<Option<String>> {
         loop {
             let mut buf = Vec::new();
-            (&mut self.reader)
-                .take(MAX_LINE)
-                .read_until(b'\n', &mut buf)?;
+            (&mut self.0).take(MAX_LINE).read_until(b'\n', &mut buf)?;
             if buf.pop_if(|b| *b == b'\n').is_none() {
                 // The end, a line cut short, or one that is too long.
                 return Ok(None);
@@ -103,15 +91,43 @@ impl Lines {
     }
 }
 
-fn client(session: &Arc<Session>, mut stream: UnixStream) -> std::io::Result<()> {
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut lines = Lines {
-        reader: BufReader::new(stream.try_clone()?),
-    };
+impl Output for UnixStream {
+    fn send(&mut self, lines: &[String]) -> std::io::Result<()> {
+        self.write_all(lines.concat().as_bytes())
+    }
+    fn close(self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
 
+fn lines(session: &Arc<Session>, stream: UnixStream) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    client(session, Lines(BufReader::new(stream.try_clone()?)), stream)
+}
+
+/// What a client sends.
+pub trait Messages {
+    /// The next message; `None` when the client is gone.
+    fn next(&mut self) -> std::io::Result<Option<String>>;
+}
+
+/// What a client is sent.
+pub trait Output: Send + 'static {
+    /// Sends messages, each ending with an LF.
+    fn send(&mut self, lines: &[String]) -> std::io::Result<()>;
+    /// Ends the connection, which also ends its [`Messages`].
+    fn close(self);
+}
+
+/// Speaks the session protocol with one client until it is gone.
+pub fn client(
+    session: &Arc<Session>,
+    mut messages: impl Messages,
+    mut output: impl Output,
+) -> std::io::Result<()> {
     // Before hello there is no session client, so answer directly.
     let (name, protocol) = loop {
-        let Some(line) = lines.next()? else {
+        let Some(line) = messages.next()? else {
             return Ok(());
         };
         let refusal = match proto::decode::<ClientMessage>(&line) {
@@ -131,11 +147,13 @@ fn client(session: &Arc<Session>, mut stream: UnixStream) -> std::io::Result<()>
             Err(e) => {
                 let message = format!("not a valid client message: {e}");
                 let reply = json!({"error": {"message": message}});
-                stream.write_all(proto::encode(&reply).as_bytes())?;
+                output.send(&[proto::encode(&reply)])?;
                 continue;
             }
         };
-        return stream.write_all(proto::encode(&refusal).as_bytes());
+        output.send(&[proto::encode(&refusal)])?;
+        output.close();
+        return Ok(());
     };
 
     let conn = session.join(protocol);
@@ -143,15 +161,15 @@ fn client(session: &Arc<Session>, mut stream: UnixStream) -> std::io::Result<()>
         let session = session.clone();
         thread::spawn(move || {
             while let Some(messages) = session.next(conn) {
-                if stream.write_all(messages.concat().as_bytes()).is_err() {
+                if output.send(&messages).is_err() {
                     break;
                 }
             }
             // Also ends the reader below.
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            output.close();
         })
     };
-    while let Ok(Some(line)) = lines.next() {
+    while let Ok(Some(line)) = messages.next() {
         match proto::decode::<ClientMessage>(&line) {
             Ok(ClientMessage::HelloMessage(_)) => {
                 session.error(conn, "hello was already sent on this connection")

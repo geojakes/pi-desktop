@@ -263,7 +263,7 @@ fn a_client_that_stops_reading_does_not_hold_up_the_others() {
     let host = h.start(&Launch::recording("tool-call").fake("LOOP", "1"));
     // Says hello and resumes, then never reads: its socket buffer fills.
     use std::io::Write;
-    let mut stuck = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+    let mut stuck = std::os::unix::net::UnixStream::connect(&*host.socket).unwrap();
     stuck
         .write_all(b"{\"hello\":{\"protocol\":[1,1],\"client\":\"stuck\"}}\n{\"resumeFrom\":{\"journal\":\"x\",\"epoch\":0,\"seq\":0}}\n")
         .unwrap();

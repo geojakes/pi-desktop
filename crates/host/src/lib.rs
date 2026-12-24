@@ -7,8 +7,13 @@
 
 #![cfg(unix)]
 
+pub mod api;
+pub mod index;
 pub mod journal;
 pub mod launch;
+pub mod manager;
 pub mod process;
 pub mod serve;
 pub mod session;
+pub mod start;
+pub mod trust;

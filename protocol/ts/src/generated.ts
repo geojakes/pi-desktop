@@ -62,6 +62,13 @@ export type RefusalCode = "blocked" | "invalid" | "unavailable";
 export interface PiSessionProtocol {
   client?: ClientMessage;
   host?: HostMessage;
+  sessionInfo?: SessionInfo;
+  sessionList?: SessionList;
+  createSession?: CreateSession;
+  apiError?: ApiError;
+  hostInfo?: HostInfo;
+  piCheck?: PiCheck;
+  retired?: Retired;
 }
 /**
  * The first message on every connection. The host answers with `welcome` or `refused`.
@@ -326,6 +333,10 @@ export interface StatusMessage {
    */
   seq: number;
   status: Status;
+  /**
+   * Why, on `failed` and `restarting`: for example that Pi was not found, that the folder is gone, or the last lines Pi wrote to stderr. For people to read, and at most about 2000 characters, since it is kept in the journal.
+   */
+  reason?: string;
 }
 /**
  * A dialog opened and waits for an answer.
@@ -390,4 +401,155 @@ export interface DialogClosed {
    * `answered`: a client answered. `timedOut`: the dialog's own timeout passed. `withdrawn`: Pi closed it without an answer. `cancelled`: the host cancelled it, for example because a client sent `abort`. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.
    */
   reason: "answered" | "timedOut" | "withdrawn" | "cancelled" | "piExited" | "stopped";
+}
+/**
+ * One session in the session API. Clients ignore fields they do not know, here and in every other answer of the API.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "SessionInfo".
+ */
+export interface SessionInfo {
+  /**
+   * The session's id, used in the API's paths.
+   */
+  id: string;
+  workspace: Workspace;
+  /**
+   * Unix time in milliseconds.
+   */
+  createdAt: number;
+  /**
+   * When the session last changed state, as Unix time in milliseconds.
+   */
+  updatedAt: number;
+  status: Status;
+  /**
+   * A dialog waits for an answer.
+   */
+  needsInput: boolean;
+}
+/**
+ * Where a session works. On a device: a folder. (A gateway will use an environment and its repositories instead.)
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "Workspace".
+ */
+export interface Workspace {
+  /**
+   * An existing folder on the host, as an absolute path.
+   */
+  folder: string;
+}
+/**
+ * The answer to `GET /sessions`: the most recently changed session first.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "SessionList".
+ */
+export interface SessionList {
+  sessions: SessionInfo[];
+}
+/**
+ * The body of `POST /sessions`, which starts a session and answers 201 with its SessionInfo.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "CreateSession".
+ */
+export interface CreateSession {
+  /**
+   * Chosen by the client. A request with the key of an earlier one returns the session that one made, so a request can be repeated safely when its answer was lost.
+   */
+  key: string;
+  workspace: Workspace;
+  /**
+   * The user's answer to the trust question: whether Pi may load the settings, extensions and skills that the folder brings along. The host remembers it for the folder. Without it, the host answers 409 `trustNeeded` if somebody has to decide.
+   */
+  trust?: boolean;
+}
+/**
+ * The body of every answer of the session API with a status of 400 or more.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ApiError".
+ */
+export interface ApiError {
+  error: ApiProblem;
+}
+/**
+ * What went wrong.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ApiProblem".
+ */
+export interface ApiProblem {
+  /**
+   * `invalid`: the request makes no sense, such as a folder that does not exist. `notFound`: no such session or path. `trustNeeded`: ask the user whether to trust the folder and send the request again with `trust`. `internal`: the host could not do it. Clients treat a code they do not know as a plain error.
+   */
+  code: string;
+  /**
+   * For people to read.
+   */
+  message: string;
+  /**
+   * With `trustNeeded`: the files and folders that Pi loads only when it trusts the folder.
+   */
+  resources?: string[];
+}
+/**
+ * The answer to `GET /host` of a host on the user's own device.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "HostInfo".
+ */
+export interface HostInfo {
+  /**
+   * The host program and version.
+   */
+  host: string;
+  /**
+   * Identifies the program file that runs. Compared for equality only.
+   */
+  build: string;
+  protocol: VersionRange1;
+}
+/**
+ * The answer to `GET /host/pi`, and what `pi-host check` prints: which Pi the host runs and whether that works. With `?refresh=1` the host first reads the user's shell environment again.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "PiCheck".
+ */
+export interface PiCheck {
+  ok: boolean;
+  /**
+   * The Pi program.
+   */
+  pi?: string;
+  version?: string;
+  /**
+   * Why Pi does not work, for people to read.
+   */
+  problem?: string;
+  supported: PiVersions;
+}
+/**
+ * The Pi versions this host was built for.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "PiVersions".
+ */
+export interface PiVersions {
+  from: string;
+  before: string;
+}
+/**
+ * The answer to `POST /host/retire`, which asks the host to exit so that a newer one can take its place.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "Retired".
+ */
+export interface Retired {
+  /**
+   * False if a session is working or waits for an answer. The host then carries on.
+   */
+  retired: boolean;
 }

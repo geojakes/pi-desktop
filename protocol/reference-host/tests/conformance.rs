@@ -10,6 +10,7 @@ fn harness() -> Harness {
         host: HostUnderTest {
             program: PathBuf::from(env!("CARGO_BIN_EXE_reference-host")),
             args: Vec::new(),
+            api: false,
         },
         fake_pi: fake_pi(),
     }

@@ -1,0 +1,138 @@
+//! Pi's project trust: which folders bring along settings and extensions
+//! that Pi loads only with the user's consent. See Pi's `docs/security.md`.
+//!
+//! In a terminal, Pi asks. In RPC mode it cannot, and skips those files. So
+//! pi-host finds out whether there is a question to ask, and the app asks.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::launch::Env;
+
+/// What Pi gates in a folder's `.pi`.
+const GATED: [&str; 8] = [
+    "settings.json",
+    "mcp.json",
+    "extensions",
+    "skills",
+    "prompts",
+    "themes",
+    "SYSTEM.md",
+    "APPEND_SYSTEM.md",
+];
+
+/// The files and folders that Pi would load only if it trusts `folder`,
+/// which must be a canonical path.
+pub fn gated(folder: &Path, env: &Env) -> Vec<PathBuf> {
+    let pi = folder.join(".pi");
+    let mut found: Vec<PathBuf> = GATED
+        .iter()
+        .map(|name| pi.join(name))
+        .filter(|p| p.exists())
+        .collect();
+    // The user's own skills, not a project's.
+    let own = env
+        .get("HOME")
+        .and_then(|home| Path::new(home).canonicalize().ok())
+        .map(|home| home.join(".agents/skills"));
+    found.extend(
+        folder
+            .ancestors()
+            .map(|dir| dir.join(".agents/skills"))
+            .filter(|p| Some(p) != own.as_ref() && p.exists()),
+    );
+    found
+}
+
+/// Whether Pi will decide by itself: the user trusted or refused this folder
+/// or one above it in terminal Pi, or has a rule for all folders.
+pub fn pi_decides(folder: &Path, env: &Env) -> bool {
+    let Some(agent) = agent_dir(env) else {
+        return false;
+    };
+    let read = |name: &str| -> Option<Value> {
+        let text = std::fs::read_to_string(agent.join(name)).ok()?;
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    };
+    let saved = read("trust.json").is_some_and(|trust| {
+        folder
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|dir| trust.get(dir).is_some_and(Value::is_boolean))
+    });
+    saved
+        || read("settings.json").is_some_and(|settings| {
+            matches!(
+                settings["defaultProjectTrust"].as_str(),
+                Some("always" | "never")
+            )
+        })
+}
+
+fn agent_dir(env: &Env) -> Option<PathBuf> {
+    let home = env.get("HOME").map(PathBuf::from);
+    match env.get("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => match dir.strip_prefix('~') {
+            Some(rest) => Some(home?.join(rest.trim_start_matches('/'))),
+            None => Some(dir.into()),
+        },
+        None => Some(home?.join(".pi/agent")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn asks_only_when_there_is_something_to_decide() {
+        let root = std::env::temp_dir().join(format!("pi-host-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home/.agents/skills")).unwrap();
+        fs::create_dir_all(root.join("home/code/app/.pi")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("home");
+        let app = home.join("code/app");
+        let mut env = Env::from([("HOME".to_owned(), home.display().to_string())]);
+
+        // An empty .pi, and the user's own skills.
+        assert_eq!(gated(&app, &env), Vec::<PathBuf>::new());
+        fs::write(app.join(".pi/settings.json"), "{}").unwrap();
+        fs::create_dir_all(home.join("code/.agents/skills")).unwrap();
+        let expected = [
+            app.join(".pi/settings.json"),
+            home.join("code/.agents/skills"),
+        ];
+        assert_eq!(gated(&app, &env), expected);
+        assert!(!pi_decides(&app, &env));
+
+        // An answer given in terminal Pi for a folder above.
+        let agent = home.join(".pi/agent");
+        fs::create_dir_all(&agent).unwrap();
+        let trust = |dir: &Path, value: &str| {
+            fs::write(
+                agent.join("trust.json"),
+                format!("{{\"{}\": {value}}}", dir.display()),
+            )
+            .unwrap()
+        };
+        trust(&home.join("code"), "null");
+        assert!(!pi_decides(&app, &env));
+        trust(&home.join("code"), "false");
+        assert!(pi_decides(&app, &env));
+        trust(&home.join("co"), "true");
+        assert!(!pi_decides(&app, &env));
+
+        // A rule for all folders, in an agent folder of the user's choice.
+        env.insert("PI_CODING_AGENT_DIR".into(), "~/agent".into());
+        fs::create_dir_all(home.join("agent")).unwrap();
+        for (rule, decides) in [("ask", false), ("never", true), ("always", true)] {
+            let text = format!("{{\"defaultProjectTrust\": \"{rule}\"}}");
+            fs::write(home.join("agent/settings.json"), text).unwrap();
+            assert_eq!(pi_decides(&app, &env), decides, "{rule}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

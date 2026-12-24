@@ -7,10 +7,12 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use pi_session_protocol::{PiCheck, PiVersions};
 
+use crate::journal::{Journal, JournalError};
 use crate::process;
 
 /// Pi versions this release was built for: from the first, up to but not
@@ -42,7 +44,11 @@ pub fn own_env() -> Env {
 /// result comes back in a file, because start-up scripts may print anything
 /// and may leave background processes that hold the output open.
 pub fn shell_env(pi_host: &Path) -> Result<Env, String> {
-    let shell = std::env::var_os("SHELL").ok_or("SHELL is not set")?;
+    let shell = std::env::var_os("SHELL").or_else(|| {
+        let me = nix::unistd::User::from_uid(nix::unistd::getuid());
+        Some(me.ok()??.shell.into_os_string())
+    });
+    let shell = shell.ok_or("there is no login shell")?;
     let file = std::env::temp_dir().join(format!(
         "pi-host-env-{}-{:x}",
         std::process::id(),
@@ -126,30 +132,146 @@ fn dotted(v: [u64; 3]) -> String {
     v.map(|n| n.to_string()).join(".")
 }
 
-/// What `pi-host check` prints: which Pi would run, and whether it can.
-pub fn check(env: &Env) -> Value {
-    let supported = json!({"from": dotted(PI_SUPPORTED.0), "before": dotted(PI_SUPPORTED.1)});
-    let pi = match pi_rpc::find_pi_in(|name| env.get(name).map(Into::into)) {
-        Ok(pi) => pi,
-        Err(e) => return json!({"ok": false, "problem": e.to_string(), "supported": supported}),
-    };
-    match pi_version(&pi, env) {
-        Err(problem) => {
-            json!({"ok": false, "pi": pi, "problem": problem, "supported": supported})
-        }
-        Ok(version) => {
-            let ok = is_supported(&version);
-            let mut out = json!({"ok": ok, "pi": pi, "version": version, "supported": supported});
-            if !ok {
-                out["problem"] = json!(format!(
-                    "Pi {version} is outside the range this release was built for ({} up to {})",
-                    dotted(PI_SUPPORTED.0),
-                    dotted(PI_SUPPORTED.1)
-                ));
+/// The Pi that would run, and the environment it gets.
+pub struct Found {
+    pub env: Env,
+    /// Or why there is none.
+    pub pi: Result<PathBuf, String>,
+    /// Or why it did not say.
+    pub version: Result<String, String>,
+    /// Changes when Pi is updated.
+    file: Option<(u64, i64, i64)>,
+}
+
+impl Found {
+    fn look(pi_bin: Option<&Path>, login_env: bool) -> Self {
+        let env = environment(login_env);
+        let pi = match pi_bin {
+            Some(pi) => Ok(pi.to_owned()),
+            None => {
+                pi_rpc::find_pi_in(|name| env.get(name).map(Into::into)).map_err(|e| e.to_string())
             }
-            out
+        };
+        let file = pi.as_deref().ok().and_then(file_id);
+        let version = pi.clone().and_then(|pi| pi_version(&pi, &env));
+        Self {
+            env,
+            pi,
+            version,
+            file,
         }
     }
+
+    /// Why this Pi does not work, or may not.
+    pub fn problem(&self) -> Option<String> {
+        match (&self.pi, &self.version) {
+            (Err(problem), _) | (_, Err(problem)) => Some(problem.clone()),
+            (_, Ok(v)) if is_supported(v) => None,
+            (_, Ok(v)) => Some(format!(
+                "Pi {v} is outside the range this release was built for ({} up to {})",
+                dotted(PI_SUPPORTED.0),
+                dotted(PI_SUPPORTED.1)
+            )),
+        }
+    }
+
+    pub fn check(&self) -> PiCheck {
+        let problem = self.problem();
+        PiCheck {
+            ok: problem.is_none(),
+            pi: self.pi.as_ref().ok().map(|p| p.display().to_string()),
+            version: self.version.clone().ok(),
+            problem,
+            supported: PiVersions {
+                from: dotted(PI_SUPPORTED.0),
+                before: dotted(PI_SUPPORTED.1),
+            },
+        }
+    }
+}
+
+fn file_id(path: &Path) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.metadata().ok()?;
+    // npm gives its files an old modification time, so use the change time.
+    Some((m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+/// Finds Pi, and remembers the result: a login shell and `pi --version` can
+/// take seconds.
+pub struct PiFinder {
+    pi_bin: Option<PathBuf>,
+    login_env: bool,
+    found: Mutex<Option<Arc<Found>>>,
+}
+
+impl PiFinder {
+    pub fn new(pi_bin: Option<PathBuf>, login_env: bool) -> Self {
+        Self {
+            pi_bin,
+            login_env,
+            found: Mutex::new(None),
+        }
+    }
+
+    /// Looks again if asked to, if Pi was not there before, and if it has
+    /// been updated since.
+    pub fn get(&self, look_again: bool) -> Arc<Found> {
+        let mut found = self.found.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = &*found
+            && !look_again
+            && f.version.is_ok()
+            && f.file == f.pi.as_deref().ok().and_then(file_id)
+        {
+            return f.clone();
+        }
+        let new = Arc::new(Found::look(self.pi_bin.as_deref(), self.login_env));
+        *found = Some(new.clone());
+        new
+    }
+}
+
+/// The environment Pi gets.
+fn environment(login: bool) -> Env {
+    if login {
+        let me = std::env::current_exe().map_err(|e| e.to_string());
+        match me.and_then(|me| shell_env(&me)) {
+            Ok(env) => return env,
+            Err(e) => eprintln!("pi-host: could not read your shell's environment: {e}"),
+        }
+    }
+    own_env()
+}
+
+/// Pi's own id for the conversation. The same id at every start makes Pi
+/// carry on where it was.
+pub fn pi_session_id(journal: &mut Journal) -> Result<String, JournalError> {
+    if let Some(id) = journal.meta("pi_session")? {
+        return Ok(id);
+    }
+    let id = journal.id().replacen("j-", "desktop-", 1);
+    journal.set_meta("pi_session", &id)?;
+    Ok(id)
+}
+
+/// Pi's arguments after `--mode rpc`: the guard, then where Pi keeps the
+/// conversation and its id.
+pub fn pi_args(guard: &Path, session: Option<(&Path, &str)>) -> Result<Vec<String>, String> {
+    let text = |p: &Path| {
+        p.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{} is not UTF-8", p.display()))
+    };
+    let mut args = vec!["-e".to_owned(), text(guard)?];
+    if let Some((dir, id)) = session {
+        args.extend([
+            "--session-dir".into(),
+            text(dir)?,
+            "--session-id".into(),
+            id.into(),
+        ]);
+    }
+    Ok(args)
 }
 
 /// Writes the guard extension beside the journal and returns its path.
