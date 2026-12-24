@@ -75,8 +75,8 @@ pub struct Receiver(WebSocket<Shared>);
 pub struct Sender(WebSocket<Shared>);
 
 fn split(stream: UnixStream, already_read: Vec<u8>, role: Role) -> io::Result<(Receiver, Sender)> {
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    set_timeout(stream.set_read_timeout(None))?;
+    set_timeout(stream.set_write_timeout(Some(IO_TIMEOUT)))?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
@@ -154,10 +154,20 @@ pub struct Request {
     websocket: Option<(String, Vec<u8>)>,
 }
 
+/// For the result of setting a socket's timeout. macOS refuses that when the
+/// other end is gone. Then reads and writes return at once, so the timeout
+/// is not missed, and what the other end sent before is still there to read.
+pub fn set_timeout(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    }
+}
+
 /// Reads the connection's request. `None` if the client left without one.
 pub fn read_request(stream: &UnixStream) -> io::Result<Option<Request>> {
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    set_timeout(stream.set_read_timeout(Some(IO_TIMEOUT)))?;
+    set_timeout(stream.set_write_timeout(Some(IO_TIMEOUT)))?;
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader)?;
     if head.is_empty() {
@@ -235,7 +245,7 @@ pub fn request(
     patience: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut stream = connect(socket)?;
-    stream.set_read_timeout(Some(patience))?;
+    set_timeout(stream.set_read_timeout(Some(patience)))?;
     let head = format!(
         "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -250,7 +260,7 @@ pub fn request(
 #[allow(clippy::type_complexity)]
 pub fn open(socket: &Path, target: &str) -> io::Result<Result<(Receiver, Sender), (u16, Vec<u8>)>> {
     let mut stream = connect(socket)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    set_timeout(stream.set_read_timeout(Some(IO_TIMEOUT)))?;
     let key = tungstenite::handshake::client::generate_key();
     write!(
         stream,
@@ -285,7 +295,7 @@ fn connect(socket: &Path) -> io::Result<UnixStream> {
             "the host belongs to another user",
         ));
     }
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    set_timeout(stream.set_write_timeout(Some(IO_TIMEOUT)))?;
     Ok(stream)
 }
 

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use pi_session_protocol::{self as proto, ClientMessage};
-use pi_session_wire::is_same_user;
+use pi_session_wire::{is_same_user, set_timeout};
 use serde_json::json;
 
 use crate::session::Session;
@@ -101,7 +101,7 @@ impl Output for UnixStream {
 }
 
 fn lines(session: &Arc<Session>, stream: UnixStream) -> std::io::Result<()> {
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    set_timeout(stream.set_write_timeout(Some(WRITE_TIMEOUT)))?;
     client(session, Lines(BufReader::new(stream.try_clone()?)), stream)
 }
 
