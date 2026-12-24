@@ -24,6 +24,10 @@ pub enum JournalError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("the session cannot be saved: {0}")]
+    Broken(String),
+    #[error("Pi from an earlier run (process {0}) does not stop")]
+    LeftoverPi(i32),
     #[error("journal: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -96,10 +100,14 @@ impl Journal {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        // A power cut may lose the last records, never corrupt the file. A
-        // new epoch then replaces what was lost (see the protocol's resume
+        // A power cut may lose the last records, never corrupt the file or
+        // lose an epoch that a client has heard of (see `append`). The next
+        // epoch then replaces what was lost (see the protocol's resume
         // rules). A crash of this process loses nothing.
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // On macOS, a plain fsync leaves data in the drive's cache.
+        db.pragma_update(None, "fullfsync", true)?;
+        db.pragma_update(None, "checkpoint_fullfsync", true)?;
 
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
@@ -148,11 +156,17 @@ impl Journal {
     }
 
     /// Writes the record that follows `last_seq`. The first record of an
-    /// epoch also writes where the epoch starts, in the same transaction.
+    /// epoch also writes where the epoch starts, in the same transaction, and
+    /// is on disk when this returns: an epoch number that a client has heard
+    /// of must never be given out again, also after a power cut.
     pub fn append(&mut self, epoch: u64, line: &str, change: Change) -> Result<()> {
         let seq = self.last_seq + 1;
+        let new_epoch = epoch != self.last_epoch;
+        if new_epoch {
+            self.db.pragma_update(None, "synchronous", "FULL")?;
+        }
         let tx = self.db.transaction()?;
-        if epoch != self.last_epoch {
+        if new_epoch {
             tx.prepare_cached("INSERT INTO epochs VALUES (?1, ?2)")?
                 .execute(params![epoch, seq])?;
         }
@@ -173,6 +187,9 @@ impl Journal {
             }
         }
         tx.commit()?;
+        if new_epoch {
+            self.db.pragma_update(None, "synchronous", "NORMAL")?;
+        }
         self.last_seq = seq;
         self.last_epoch = epoch;
         if settled {

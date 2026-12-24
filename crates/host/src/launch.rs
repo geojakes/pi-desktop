@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::process;
 
 /// Pi versions this release was built for: from the first, up to but not
 /// including the second.
@@ -20,6 +21,8 @@ const GUARD: &str = include_str!("../assets/guard.ts");
 
 /// How long the user's shell gets to start and print its environment.
 const SHELL_WAIT: Duration = Duration::from_secs(10);
+/// How long `pi --version` gets.
+const VERSION_WAIT: Duration = Duration::from_secs(10);
 
 pub type Env = BTreeMap<String, String>;
 
@@ -77,41 +80,10 @@ fn run_shell(shell: &OsStr, pi_host: &Path, file: &Path) -> Result<(), String> {
     cmd.args(["-i", "-l", "-c"])
         .arg(format!("{} print-env {}", quote(pi_host)?, quote(file)?))
         .env(RESOLVING, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe. Without a session of its own, an
-    // interactive shell would fight over the terminal pi-host runs in.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()?;
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{}: {e}", shell.to_string_lossy()))?;
-    let deadline = Instant::now() + SHELL_WAIT;
-    loop {
-        match child.try_wait() {
-            // The exit status says nothing useful: a script may end with an
-            // error after the environment was written.
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let group = nix::unistd::Pid::from_raw(child.id() as i32);
-                let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
-                let _ = child.wait();
-                return Err(format!(
-                    "{} did not finish within {} seconds",
-                    shell.to_string_lossy(),
-                    SHELL_WAIT.as_secs()
-                ));
-            }
-        }
-    }
+    // The exit status says nothing useful: a script may end with an error
+    // after the environment was written.
+    process::run(&mut cmd, SHELL_WAIT).map(|_| ())
 }
 
 /// `pi-host print-env FILE`: writes this process's environment as JSON.
@@ -126,22 +98,13 @@ pub fn print_env(file: &Path) -> std::io::Result<()> {
 
 /// Pi's version, from `pi --version`.
 pub fn pi_version(pi: &Path, env: &Env) -> Result<String, String> {
-    let out = Command::new(pi)
-        .arg("--version")
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", pi.display()))?;
-    let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if !out.status.success() || version.is_empty() {
-        return Err(format!(
-            "`{} --version` failed: {}",
-            pi.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let mut cmd = Command::new(pi);
+    cmd.arg("--version").env_clear().envs(env);
+    let out = process::run(&mut cmd, VERSION_WAIT)?;
+    if !out.success || out.stdout.is_empty() {
+        return Err(format!("`{} --version` failed", pi.display()));
     }
-    Ok(version)
+    Ok(out.stdout)
 }
 
 /// Whether this release was built for that Pi. A pre-release counts as the

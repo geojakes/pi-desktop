@@ -9,5 +9,6 @@
 
 pub mod journal;
 pub mod launch;
+pub mod process;
 pub mod serve;
 pub mod session;

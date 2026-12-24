@@ -33,7 +33,8 @@ const piBin = process.env.PI_BIN ?? path.join(here, "node_modules", ".bin", "pi"
 
 const isDialog = (r) => r.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(r.method);
 
-// Each scenario: model replies, extra Pi args, and steps run in order.
+// Each scenario: model replies, extra Pi args, and steps run in order. An
+// `answer` step answers the next dialog, or the first one after record `from`.
 const scenarios = {
   chat: {
     description: "One prompt, one streamed text reply, then get_state.",
@@ -157,6 +158,88 @@ const scenarios = {
       { waitFor: (r) => r.type === "agent_settled" },
     ],
   },
+  "dialog-timeout": {
+    description: "An extension asks with a timeout; nobody answers, so Pi closes the dialog itself and the tool is blocked.",
+    extension: "ask.ts",
+    env: { ASK_MODE: "timeout" },
+    model: [
+      { text: "Checking the folder.", toolCall: { id: "call_pwd_2", name: "bash", args: { command: "pwd" } } },
+      { text: "Nobody allowed the command.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Where am I?" } },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
+  "dialog-withdraw": {
+    description: "An extension asks, then gives up on its question; Pi closes the dialog itself.",
+    extension: "ask.ts",
+    env: { ASK_MODE: "withdraw" },
+    model: [
+      { text: "Checking the folder.", toolCall: { id: "call_pwd_3", name: "bash", args: { command: "pwd" } } },
+      { text: "The question was withdrawn.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Where am I?" } },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
+  "dialog-overlap": {
+    description: "Two questions at once: the first times out while the second waits; then the client answers the second.",
+    extension: "ask.ts",
+    env: { ASK_MODE: "overlap" },
+    model: [
+      { text: "Checking the folder.", toolCall: { id: "call_pwd_4", name: "bash", args: { command: "pwd" } } },
+      { text: "One of the two questions got no answer.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Where am I?" } },
+      { waitFor: isDialog },
+      { sleep: 800 },
+      { answer: (req) => ({ type: "extension_ui_response", id: req.id, confirmed: true }) },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
+  "dialog-abort": {
+    description: "The client aborts while a dialog is open that its extension did not tie to the abort. Cancelling it opens another; the turn ends once that is cancelled too.",
+    extension: "ask.ts",
+    env: { ASK_MODE: "wait" },
+    model: [{ text: "Checking the folder.", toolCall: { id: "call_pwd_5", name: "bash", args: { command: "pwd" } } }],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Where am I?" } },
+      { waitFor: isDialog },
+      { send: { id: "r-2", type: "abort" } },
+      { answer: (req) => ({ type: "extension_ui_response", id: req.id, cancelled: true }), from: 0 },
+      { answer: (req) => ({ type: "extension_ui_response", id: req.id, cancelled: true }) },
+      { waitFor: (r) => r.type === "response" && r.id === "r-2" },
+    ],
+  },
+  "dialog-command": {
+    description: "A slash command asks a question while a turn runs; the turn settles first, then the client answers.",
+    extension: "ask.ts",
+    model: [
+      { text: "Let me look.", toolCall: { id: "call_sleep_2", name: "bash", args: { command: "sleep 1; ls" } } },
+      { text: "There is a README.md and a src folder.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "What is in this folder?" } },
+      { waitFor: (r) => r.type === "tool_execution_start" },
+      { send: { id: "r-2", type: "prompt", message: "/ask" } },
+      { waitFor: (r) => r.type === "agent_settled" },
+      { answer: (req) => ({ type: "extension_ui_response", id: req.id, confirmed: true }), from: 0 },
+      { waitFor: (r) => r.type === "response" && r.id === "r-2" },
+    ],
+  },
+  "user-bash": {
+    description: "One prompt, then a bash command from the client that takes a second.",
+    model: [{ text: "Hello!", chunk: 6 }],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Say hello" } },
+      { waitFor: (r) => r.type === "agent_settled" },
+      { send: { id: "r-2", type: "bash", command: "sleep 1; echo finished" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-2" },
+    ],
+  },
   "steer": {
     description: "A second prompt sent with streamingBehavior=steer while a tool runs.",
     model: [
@@ -210,6 +293,8 @@ async function record(name, scenario, version) {
   fs.writeFileSync(path.join(dirs.agent, "settings.json"), JSON.stringify(scenario.settings ?? {}, null, 2));
 
   const args = ["--mode", "rpc", "--no-session", "--provider", "mock", "--model", "mock-1", "--no-skills", "--no-context-files", "--approve"];
+  // pi-host's guard, first as pi-host loads it: it reports dialogs that Pi closed.
+  if (scenario.extension === "ask.ts") args.push("-e", path.resolve(here, "../../crates/host/assets/guard.ts"));
   if (scenario.extension) args.push("-e", path.join(here, scenario.extension));
 
   const started = Date.now();
@@ -225,7 +310,7 @@ async function record(name, scenario, version) {
 
   const child = spawn(piBin, args, {
     cwd: dirs.project,
-    env: { ...process.env, PI_CODING_AGENT_DIR: dirs.agent, PI_OFFLINE: "1", NO_COLOR: "1" },
+    env: { ...process.env, PI_CODING_AGENT_DIR: dirs.agent, PI_OFFLINE: "1", NO_COLOR: "1", ...scenario.env },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -298,8 +383,9 @@ async function record(name, scenario, version) {
     for (const step of scenario.steps) {
       if (step.send) send(step.send);
       else if (step.waitFor) cursor = await waitFor(step.waitFor, cursor, step.count, step.timeoutMs);
+      else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep));
       else if (step.answer) {
-        cursor = await waitFor(isDialog, cursor);
+        cursor = await waitFor(isDialog, step.from ?? cursor);
         await new Promise((r) => setTimeout(r, 150)); // a person takes a moment to answer
         send(step.answer(records[cursor - 1]));
       }

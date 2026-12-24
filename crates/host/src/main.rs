@@ -17,12 +17,14 @@ fn main() {
 #[cfg(unix)]
 mod unix {
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use pi_host::journal::Journal;
     use pi_host::launch::{self, Env};
+    use pi_host::process::{self, stop_leftover_pi};
     use pi_host::serve;
-    use pi_host::session::{Config, PiLaunch, Session, stop_leftover_pi};
+    use pi_host::session::{Config, PiLaunch, Session};
     use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
 
@@ -134,8 +136,24 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         let journal_path = std::path::absolute(journal_path)?;
         let home = journal_path.parent().ok_or("--journal has no folder")?;
 
-        // Blocks these signals' default action from here on.
+        // Set once the session runs. A signal before that ends the process
+        // at once: there is nothing to stop but a helper.
+        let running: Arc<Mutex<Option<Arc<Session>>>> = Arc::default();
         let mut signals = Signals::new([SIGTERM, SIGINT])?;
+        {
+            let (running, socket) = (running.clone(), socket.clone());
+            std::thread::spawn(move || {
+                signals.forever().next();
+                match &*running.lock().unwrap_or_else(|e| e.into_inner()) {
+                    Some(session) => {
+                        session.shut_down();
+                        let _ = std::fs::remove_file(&socket);
+                    }
+                    None => process::stop_helper(),
+                }
+                std::process::exit(0);
+            });
+        }
         let mut journal = Journal::open(&journal_path)?;
         stop_leftover_pi(&mut journal)?;
         let listener = serve::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -177,6 +195,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         }
         args.extend(o.pi_args);
 
+        let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
         let session = Session::start(
             journal,
             Config {
@@ -191,22 +210,16 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 max_restarts: o.max_restarts.unwrap_or(5),
             },
         )?;
+        *slot = Some(session.clone());
+        drop(slot);
         {
             let session = session.clone();
             std::thread::spawn(move || serve::serve(&session, listener));
         }
-        {
-            let session = session.clone();
-            std::thread::spawn(move || {
-                session.wait_until_broken();
-                session.shut_down();
-                std::process::exit(1);
-            });
-        }
-        signals.forever().next();
+        // Runs until a signal ends the process, or the journal fails.
+        session.wait_until_broken();
         session.shut_down();
-        let _ = std::fs::remove_file(&socket);
-        Ok(())
+        std::process::exit(1);
     }
 
     fn path_arg(p: &Path) -> Result<String, String> {

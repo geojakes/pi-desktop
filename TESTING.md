@@ -47,10 +47,10 @@ cargo test --workspace
 This runs, in under a minute after the first build:
 
 - the protocol schema checks and the generated Rust types;
-- Fake Pi playing the eleven recordings of real Pi sessions;
+- Fake Pi playing the seventeen recordings of real Pi sessions;
 - `pi-rpc` and the app's chat model against Fake Pi: "list the files here" with its tool call, an extension dialog, a model error, a Pi crash, a Pi that ignores a closed stdin, and a U+2028 character inside a record;
-- the host conformance suite (35 cases) against the reference host and against pi-host;
-- what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, deltas deleted after a turn, a client that stops reading, a leftover Pi, a clean stop, a Pi that stops reading, and the login-shell environment.
+- the host conformance suite (42 cases) against the reference host and against pi-host;
+- what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 

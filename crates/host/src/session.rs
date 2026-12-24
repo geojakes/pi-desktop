@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
@@ -26,6 +26,7 @@ use pi_session_protocol::{self as proto, Answer, PiCommand, Status};
 use serde_json::{Value, json};
 
 use crate::journal::{Change, Journal, JournalError};
+use crate::process;
 
 pub const HOST_NAME: &str = concat!("pi-host ", env!("CARGO_PKG_VERSION"));
 
@@ -37,6 +38,12 @@ const START_WAIT: Duration = Duration::from_secs(30);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// Unexpected exits count toward the restart limit for this long.
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// The guard extension's status key: Pi has no open dialog any more. The
+/// same key is in `assets/guard.ts`.
+const DIALOGS_KEY: &str = "pi-host:dialogs";
+/// When a dialog's own timeout passes, Pi's report and this host's timer
+/// come at almost the same time. A report this close to it means a timeout.
+const TIMEOUT_SLACK: Duration = Duration::from_millis(250);
 /// Records handed to a client at a time.
 const PAGE: usize = 256;
 
@@ -68,6 +75,8 @@ struct OpenDialog {
     method: String,
     /// A select dialog's options.
     options: Vec<String>,
+    /// When the dialog's own timeout passes.
+    times_out: Option<Instant>,
     seq: u64,
     line: String,
 }
@@ -115,6 +124,12 @@ struct State {
     /// The first record of the turn Pi is running.
     turn_start: Option<u64>,
     compacting: bool,
+    /// Commands that Pi has not answered yet, by host id.
+    unanswered: HashSet<String>,
+    /// Pi has an `abort` that it has not answered, which it does after the
+    /// turn has settled. Until then every dialog is cancelled, also new
+    /// ones, so that nothing keeps the turn alive.
+    aborting: bool,
     last_activity: Instant,
     crashes: Vec<Instant>,
     /// Pi should be running.
@@ -152,7 +167,7 @@ impl Session {
     /// new epoch.
     pub fn start(journal: Journal, config: Config) -> Result<Arc<Self>, JournalError> {
         let left_open = journal.open_dialogs()?;
-        let epoch = journal.last_epoch() + 1;
+        let epoch = next_epoch(journal.last_epoch());
         let session = Arc::new(Self {
             config,
             state: Mutex::new(State {
@@ -166,6 +181,8 @@ impl Session {
                 pi: None,
                 turn_start: None,
                 compacting: false,
+                unanswered: HashSet::new(),
+                aborting: false,
                 last_activity: Instant::now(),
                 crashes: Vec::new(),
                 want_running: true,
@@ -187,6 +204,12 @@ impl Session {
             for id in left_open {
                 st.close_dialog(&id, "piExited");
             }
+            // The epoch is in the journal, and on disk, before any client
+            // can hear of it.
+            st.set_status(Status::Starting);
+        }
+        if let Some(why) = &session.lock().broken {
+            return Err(JournalError::Broken(why.clone()));
         }
         let s = session.clone();
         spawn("supervise", move || {
@@ -269,10 +292,9 @@ impl Session {
                 if st.shutdown || st.broken.is_some() {
                     return;
                 }
-                if !st.epoch_unused {
-                    st.epoch += 1;
+                if !std::mem::take(&mut st.epoch_unused) {
+                    st.epoch = next_epoch(st.epoch);
                 }
-                st.epoch_unused = false;
                 st.set_status(Status::Starting);
                 self.changed.notify_all();
             }
@@ -292,6 +314,8 @@ impl Session {
             }
             st.turn_start = None;
             st.compacting = false;
+            st.unanswered.clear();
+            st.aborting = false;
             if std::mem::take(&mut st.stopping) || st.shutdown {
                 st.set_status(Status::Stopped);
                 st.want_running = std::mem::take(&mut st.restart_after_stop) && !st.shutdown;
@@ -347,7 +371,7 @@ impl Session {
         let stderr = child.stderr.take().expect("piped");
         set_nonblocking(&stdin)?;
         let group = Pid::from_raw(child.id() as i32);
-        let mark = process_mark(group);
+        let mark = process::mark(group);
         let epoch;
         {
             let mut st = self.lock();
@@ -386,10 +410,12 @@ impl Session {
         Ok(())
     }
 
-    /// Waits for Pi to exit; kills its process group `STOP_GRACE` after the
-    /// host asked it to stop or after its stdout closed.
+    /// Waits for Pi to exit; kills it `STOP_GRACE` after the host asked it
+    /// to stop or after its stdout closed. Also closes dialogs whose timeout
+    /// has passed, since this loop runs for as long as Pi does.
     fn reap(&self, mut child: Child) {
         let mut stop_by: Option<Instant> = None;
+        let mut killed = false;
         loop {
             let mut st = self.lock();
             // Reaped under the lock: nobody can signal a reused pid.
@@ -401,15 +427,20 @@ impl Session {
                 return;
             }
             let Some(pi) = &st.pi else { return };
+            let mut pause = Duration::from_secs(1);
             if pi.stdin.is_none() {
                 let by = *stop_by.get_or_insert_with(|| Instant::now() + STOP_GRACE);
-                if Instant::now() >= by {
-                    let _ = killpg(pi.group, Signal::SIGKILL);
+                if Instant::now() >= by && !killed {
+                    process::kill_tree(pi.group);
+                    killed = true;
                 }
+                // An exit closes stdout, which wakes this through `read_pi`.
+                pause = Duration::from_millis(20);
+            } else if let Some(next) = st.close_timed_out_dialogs() {
+                pause = pause.min(next);
             }
-            // An exit closes stdout, which wakes this through `read_pi`.
-            let pause = if pi.stdin.is_none() { 20 } else { 1000 };
-            drop(self.wait_for(st, Duration::from_millis(pause)));
+            self.changed.notify_all();
+            drop(self.wait_for(st, pause));
         }
     }
 
@@ -449,7 +480,10 @@ impl Session {
         let timeout = self.config.idle_timeout.expect("started with a timeout");
         let mut st = self.lock();
         while !st.shutdown {
-            let idle = st.status == Status::Idle && st.dialogs.is_empty() && !st.stopping;
+            let idle = st.status == Status::Idle
+                && st.dialogs.is_empty()
+                && st.unanswered.is_empty()
+                && !st.stopping;
             if !idle {
                 st = self.wait(st);
                 continue;
@@ -636,7 +670,15 @@ impl Session {
         st.journal
             .save_ack(client, key, &proto::encode(&ack), proto::COMMAND_KEY_TTL)?;
         st.last_activity = Instant::now();
+        let aborts = command.kind() == "abort";
         if st.write_to_pi(&Value::Object(command.with_id(&id))) {
+            st.unanswered.insert(id);
+            if aborts {
+                st.aborting = true;
+                for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
+                    st.cancel_dialog(&id, "cancelled");
+                }
+            }
             return Ok(Some(ack));
         }
         st.journal.forget_ack(client, key)?;
@@ -751,6 +793,50 @@ impl State {
         );
     }
 
+    /// Closes a dialog that no client answered, and tells Pi. Pi ignores
+    /// that for a dialog it has already dropped. If it is still waiting, the
+    /// extension gets a "no" instead of waiting for ever.
+    fn cancel_dialog(&mut self, id: &str, reason: &str) {
+        let Some(dialog) = self.dialogs.iter().find(|d| d.id == id) else {
+            return;
+        };
+        let response =
+            json!({"type": "extension_ui_response", "id": dialog.pi_id, "cancelled": true});
+        self.write_to_pi(&response);
+        self.last_activity = Instant::now();
+        self.close_dialog(id, reason);
+    }
+
+    /// Returns how long until the next dialog times out.
+    fn close_timed_out_dialogs(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let timed_out = |d: &&OpenDialog| d.times_out.is_some_and(|at| at <= now);
+        let ids: Vec<String> = self
+            .dialogs
+            .iter()
+            .filter(timed_out)
+            .map(|d| d.id.clone())
+            .collect();
+        for id in ids {
+            self.cancel_dialog(&id, "timedOut");
+        }
+        let next = self.dialogs.iter().filter_map(|d| d.times_out).min()?;
+        Some(next.saturating_duration_since(now))
+    }
+
+    /// Pi reported, through the guard extension, that it has no open dialog.
+    fn pi_closed_its_dialogs(&mut self) {
+        let soon = Instant::now() + TIMEOUT_SLACK;
+        let open: Vec<(String, bool)> = self
+            .dialogs
+            .iter()
+            .map(|d| (d.id.clone(), d.times_out.is_some_and(|at| at <= soon)))
+            .collect();
+        for (id, timed_out) in open {
+            self.cancel_dialog(&id, if timed_out { "timedOut" } else { "withdrawn" });
+        }
+    }
+
     fn on_record(&mut self, record: Value) {
         let kind = record["type"].as_str().unwrap_or_default().to_owned();
         let method = record["method"].as_str().unwrap_or_default();
@@ -758,6 +844,18 @@ impl State {
             && matches!(method, "select" | "confirm" | "input" | "editor")
         {
             return self.open_dialog(&record);
+        }
+        if method == "setStatus" && record["statusKey"] == DIALOGS_KEY {
+            return self.pi_closed_its_dialogs();
+        }
+        if kind == "response"
+            && let Some(id) = record["id"].as_str()
+            && self.unanswered.remove(id)
+        {
+            self.last_activity = Instant::now();
+            if record["command"] == "abort" {
+                self.aborting = false;
+            }
         }
         match kind.as_str() {
             "agent_start" if self.turn_start.is_none() => {
@@ -809,8 +907,10 @@ impl State {
             }
         }
         let line = self.emit("dialog", Value::Object(dialog), Change::DialogOpened(&id));
+        let timeout = record["timeout"].as_u64().filter(|ms| *ms > 0);
         self.dialogs.push(OpenDialog {
-            id,
+            id: id.clone(),
+            times_out: timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
             pi_id: record["id"].as_str().unwrap_or_default().to_owned(),
             method: record["method"].as_str().unwrap_or_default().to_owned(),
             options: record["options"]
@@ -822,6 +922,9 @@ impl State {
             seq: self.journal.last_seq(),
             line,
         });
+        if self.aborting {
+            self.cancel_dialog(&id, "cancelled");
+        }
     }
 
     fn answer(&mut self, answer: &Answer) -> Result<(), String> {
@@ -879,7 +982,7 @@ impl State {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         eprintln!("pi-host: Pi stopped reading its input; killing it");
-                        let _ = killpg(pi.group, Signal::SIGKILL);
+                        process::kill_tree(pi.group);
                         break;
                     }
                     let left = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
@@ -980,40 +1083,14 @@ impl State {
     }
 }
 
-/// Identifies a process across pi-host restarts: its id and start time, as
-/// `ps` prints it, since ids are reused.
-fn process_mark(pid: Pid) -> String {
-    let started = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default();
-    format!("{pid} {started}")
-}
-
-/// Kills the Pi that a previous host left behind, if it is still running, so
-/// that a session never has two. Its stdin closed when that host died, but
-/// Pi can take a while to notice in the middle of a tool call.
-pub fn stop_leftover_pi(journal: &mut Journal) -> Result<(), JournalError> {
-    let Some(mark) = journal.meta("pi_process")? else {
-        return Ok(());
-    };
-    let pid = mark
-        .split_once(' ')
-        .and_then(|(pid, started)| (!started.is_empty()).then(|| pid.parse::<i32>().ok())?);
-    let Some(pid) = pid.filter(|p| *p > 1).map(Pid::from_raw) else {
-        return Ok(());
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while process_mark(pid) == mark {
-        if Instant::now() >= deadline {
-            let _ = killpg(pid, Signal::SIGKILL);
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    Ok(())
+/// Epochs are numbered by the clock, so that a journal restored from a backup
+/// does not give a number out twice. They always go up, also when the clock
+/// does not.
+fn next_epoch(last: u64) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    now.max(last + 1)
 }
 
 fn set_nonblocking(fd: &impl AsFd) -> std::io::Result<()> {

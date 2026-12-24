@@ -118,7 +118,7 @@ fn a_session_carries_on_after_the_host_is_killed() {
     let count = seen.len();
     assert_eq!(replay[..count], seen[..], "history is intact");
     let next = replay.iter().find(|m| position(m).0 > epoch).unwrap();
-    assert_eq!(position(next).0, epoch + 1, "a new host is a new epoch");
+    assert!(position(next).0 > epoch, "a new host is a new epoch");
 
     // A retry of the command the old host accepted is not run again.
     let mut between = Vec::new();
@@ -186,6 +186,75 @@ fn deltas_go_once_the_turn_has_settled_and_live_clients_have_them() {
         !replay.iter().any(is_delta)
     });
     assert_eq!(replay, lasting(&live), "nothing else changes");
+}
+
+#[test]
+fn a_live_client_that_reads_slowly_still_gets_every_delta() {
+    let h = harness(&[]);
+    let host = h.start(&Launch::recording("tool-call").fake("LOOP", "1"));
+    let (mut slow, _) = join_idle(&host, "slow");
+    let (mut fast, _) = join_idle(&host, "fast");
+    // `slow` is live and reads nothing while turns settle, until far more
+    // is waiting for it than a socket and its reader thread hold.
+    let mut live = Vec::new();
+    let mut bytes = 0;
+    while bytes < 3_000_000 {
+        let turn = run(&mut fast, &format!("k-{}", live.len()));
+        bytes += turn.iter().map(|m| m.to_string().len()).sum::<usize>();
+        live.extend(turn.into_iter().filter(|m| m.get("seq").is_some()));
+    }
+    let last = live.last().unwrap();
+    let got = slow.until(|m| m == last);
+    assert!(got == live, "the slow client missed something");
+    drop((slow, fast));
+    wait_until("the deltas are deleted", || {
+        !Client::join(&host.socket, "late").1.iter().any(is_delta)
+    });
+}
+
+/// Kills the host and puts its journal back to an earlier copy, as a restored
+/// backup or a lost disk would.
+#[test]
+fn an_epoch_missing_from_a_restored_journal_is_not_reused() {
+    let h = harness(&[]);
+    let launch = Launch::recording("chat").fake("LOOP", "1");
+    let mut host = h.start(&launch);
+    let (mut a, _) = join_idle(&host, "a");
+    run(&mut a, "k-1");
+    // A clean stop leaves everything in the main file and its -wal.
+    let files = ["journal.db", "journal.db-wal"];
+    let copy = |from: &Path, to: &Path| {
+        for f in files {
+            let _ = std::fs::remove_file(to.join(f));
+            if from.join(f).exists() {
+                std::fs::copy(from.join(f), to.join(f)).unwrap();
+            }
+        }
+        let _ = std::fs::remove_file(to.join("journal.db-shm"));
+    };
+    let pid = host.pid().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    host.wait();
+    let backup = host_conformance::scratch_dir();
+    copy(&host.dir, &backup);
+
+    let host = h.start_in(host.crash(), &launch);
+    let (mut a, _) = join_idle(&host, "a");
+    let lost = position(run(&mut a, "k-2").last().unwrap());
+    let dir = host.crash();
+    copy(&backup, &dir);
+
+    let host = h.start_in(dir, &launch);
+    let (mut b, _) = join_idle(&host, "b");
+    // Now the host is past the position the client had.
+    run(&mut b, "k-3");
+    let now = position(run(&mut b, "k-4").last().unwrap());
+    assert!(now.0 != lost.0 && now.1 > lost.1);
+    let (mut c, w) = Client::hello(&host.socket, "a");
+    let r = c.resume_in(w["journal"].as_str().unwrap(), lost.0, lost.1);
+    assert!(r.reset);
+    assert_eq!(r.from, 1);
+    std::fs::remove_dir_all(backup).unwrap();
 }
 
 #[test]
@@ -266,9 +335,10 @@ fn a_pi_that_stops_reading_is_restarted() {
     h.fake_pi = script(
         &dir,
         "pi",
-        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\nexec sleep 600\n",
+        // Like Pi, it runs its tool in a process group of its own.
+        "#!/bin/bash\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\nset -m\nsleep 601 &\necho $! > tool.new; [ -e tool ] || mv tool.new tool\nexec sleep 600\n",
     );
-    let host = h.start_in(dir, &Launch::default());
+    let host = h.start_in(dir.clone(), &Launch::default());
     let (mut a, _) = join_idle(&host, "a");
     // More than a pipe holds.
     a.send(&json!({"command": prompt(&"x".repeat(1 << 20)), "key": "k"}));
@@ -285,6 +355,60 @@ fn a_pi_that_stops_reading_is_restarted() {
         }
     }
     assert!(acked);
+    let tool = read_written(&dir.join("tool"));
+    wait_until("the tool of the killed Pi is gone", || !alive(tool.trim()));
+}
+
+#[test]
+fn a_pi_that_hangs_on_its_version_does_not_hold_up_a_stop() {
+    let dir = host_conformance::scratch_dir();
+    let pi = script(
+        &dir,
+        "pi",
+        &format!(
+            "#!/bin/sh\necho $$ > '{0}/pid.new'; mv '{0}/pid.new' '{0}/pid'\nexec sleep 600\n",
+            dir.display()
+        ),
+    );
+    let mut host = Command::new(env!("CARGO_BIN_EXE_pi-host"))
+        .args([
+            "session",
+            "--journal",
+            "journal.db",
+            "--socket",
+            "s",
+            "--pi-bin",
+        ])
+        .arg(pi)
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    let version = read_written(&dir.join("pid"));
+    let host_pid = host.id().to_string();
+    assert!(
+        Command::new("kill")
+            .arg(host_pid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_until("the host stops", || host.try_wait().unwrap().is_some());
+    wait_until("the helper is gone", || !alive(version.trim()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_that_is_not_a_socket_is_left_alone() {
+    let dir = host_conformance::scratch_dir();
+    std::fs::write(dir.join("notes"), "mine").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pi-host"))
+        .args(["session", "--journal", "journal.db", "--socket", "notes"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_to_string(dir.join("notes")).unwrap(), "mine");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The first line a client gets is Pi's own way of starting: which

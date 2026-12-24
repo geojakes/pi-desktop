@@ -470,6 +470,13 @@ macro_rules! conformance_tests {
             compaction_counts_as_working,
             host_survives_bad_lines_from_pi,
             session_outlives_its_clients,
+            a_dialog_closes_when_its_timeout_passes,
+            a_dialog_closes_when_pi_withdraws_it,
+            a_dialog_times_out_while_another_stays_open,
+            abort_cancels_dialogs_until_pi_has_stopped,
+            a_commands_dialog_outlives_the_turn,
+            an_unanswered_command_keeps_pi_running,
+            a_client_that_joins_mid_turn_gets_the_turn_so_far,
         }
     };
     (@cases $harness:expr; $($name:ident),* $(,)?) => {
