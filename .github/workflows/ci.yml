@@ -19,7 +19,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests (unit, Fake Pi replays, host conformance against the reference host)
+      - name: Tests (unit, Fake Pi replays, host conformance)
         run: cargo test --workspace
 
   rust-macos:

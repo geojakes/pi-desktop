@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::{Client, Harness, Launch, record_type, scratch_dir};
+use crate::{Client, Harness, Launch, lasting, record_type, scratch_dir};
 
 type Case = fn(&Harness);
 
@@ -313,19 +313,22 @@ fn replay_matches_what_live_clients_saw(h: &Harness) {
     let live = numbered(&[seen, after].concat());
 
     let (_b, replay) = Client::join(&host.socket, "b");
-    assert_eq!(
-        replay, live,
-        "a full replay is exactly what a live client saw"
-    );
+    assert_replays(&replay, &live);
 
     let mid = &live[live.len() / 2];
     let (mut c, _) = Client::hello(&host.socket, "c");
     let tail = c.resume(mid["epoch"].as_u64().unwrap(), mid["seq"].as_u64().unwrap());
-    assert_eq!(
-        tail,
-        live[live.len() / 2 + 1..].to_vec(),
-        "resumeFrom sends only what comes after"
-    );
+    assert_replays(&tail, &live[live.len() / 2 + 1..]);
+}
+
+/// A replay holds what live clients saw, in order and unchanged. Only
+/// streaming deltas may be missing.
+fn assert_replays(replay: &[Value], live: &[Value]) {
+    assert_eq!(lasting(replay), lasting(live));
+    let mut rest = live.iter();
+    for m in replay {
+        assert!(rest.any(|l| l == m), "not seen live, or out of order: {m}");
+    }
 }
 
 fn resume_from_an_unknown_position_replays_everything(h: &Harness) {
@@ -425,16 +428,19 @@ fn resume_from_an_older_epoch_stops_at_the_next_epoch(h: &Harness) {
     assert_eq!(r.messages, all[(next_start - 2) as usize..].to_vec());
 
     // A client that claims the first epoch went further than this journal
-    // has it gets everything from the next epoch's start again.
-    let (mut d, _) = Client::hello(&host.socket, "d");
+    // has it gets everything from the next epoch's start again, also when
+    // its position is past the journal's end.
     let last_seq = all.last().unwrap()["seq"].as_u64().unwrap();
-    let r = d.resume_in(&journal, first_epoch, last_seq);
-    assert!(!r.reset);
-    assert_eq!(
-        r.from, next_start,
-        "replay starts at the next epoch's first seq"
-    );
-    assert_eq!(r.messages.first().unwrap()["seq"], next_start);
+    for (name, seq) in [("d", last_seq), ("e", last_seq + 1000)] {
+        let (mut d, _) = Client::hello(&host.socket, name);
+        let r = d.resume_in(&journal, first_epoch, seq);
+        assert!(!r.reset);
+        assert_eq!(
+            r.from, next_start,
+            "replay starts at the next epoch's first seq"
+        );
+        assert_eq!(r.messages.first().unwrap()["seq"], next_start);
+    }
     let _ = std::fs::remove_dir_all(marker.parent().unwrap());
 }
 

@@ -1,0 +1,416 @@
+//! The journal: everything a session's clients have been or will be told,
+//! numbered, in one SQLite file.
+//!
+//! A record is written here before any client gets it. The file also holds
+//! what must survive a host restart to keep the protocol's promises: the
+//! journal id, the first sequence number of each epoch, the acks of recent
+//! command keys, and which dialogs are open.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    #[error("another pi-host is already using {0}")]
+    InUse(PathBuf),
+    #[error("{0} was written by a newer version of pi-host")]
+    TooNew(PathBuf),
+    #[error("cannot open the journal {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("journal: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+type Result<T> = std::result::Result<T, JournalError>;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE epochs (epoch INTEGER PRIMARY KEY, first_seq INTEGER NOT NULL);
+CREATE TABLE records (
+    seq INTEGER PRIMARY KEY,
+    line TEXT NOT NULL,
+    -- 1 for a streaming delta, which goes once its turn has settled.
+    delta INTEGER NOT NULL
+);
+CREATE INDEX record_deltas ON records (seq) WHERE delta = 1;
+-- Settled turns whose deltas have not been deleted yet.
+CREATE TABLE settled (from_seq INTEGER NOT NULL, to_seq INTEGER NOT NULL);
+CREATE TABLE acks (
+    client TEXT NOT NULL,
+    key TEXT NOT NULL,
+    line TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (client, key)
+) WITHOUT ROWID;
+CREATE TABLE open_dialogs (id TEXT PRIMARY KEY) WITHOUT ROWID;
+";
+
+pub struct Journal {
+    db: Connection,
+    id: String,
+    last_seq: u64,
+    last_epoch: u64,
+    /// Where the oldest settled turn that still has its deltas ends.
+    oldest_settled: Option<u64>,
+    /// Held for as long as the journal is open, so it has one writer.
+    _lock: File,
+}
+
+impl Journal {
+    /// Opens the journal at `path`, creating it (readable only by this user)
+    /// if there is none.
+    pub fn open(path: &Path) -> Result<Self> {
+        let io = |source| JournalError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let private = |p: &Path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(p)
+        };
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = private(Path::new(&lock_path)).map_err(io)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(JournalError::InUse(path.to_owned())),
+            Err(TryLockError::Error(e)) => return Err(io(e)),
+        }
+        // SQLite gives its -wal and -shm files the mode of the main file.
+        drop(private(path).map_err(io)?);
+
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        // A power cut may lose the last records, never corrupt the file. A
+        // new epoch then replaces what was lost (see the protocol's resume
+        // rules). A crash of this process loses nothing.
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(JournalError::TooNew(path.to_owned()));
+        }
+        if version == 0 {
+            let tx = db.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute(
+                "INSERT INTO meta VALUES ('journal_id', 'j-' || lower(hex(randomblob(16))))",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        let id = db.query_row("SELECT value FROM meta WHERE key = 'journal_id'", [], |r| {
+            r.get(0)
+        })?;
+        let last_seq = db.query_row("SELECT coalesce(max(seq), 0) FROM records", [], |r| {
+            r.get(0)
+        })?;
+        let last_epoch = db.query_row("SELECT coalesce(max(epoch), 0) FROM epochs", [], |r| {
+            r.get(0)
+        })?;
+        let oldest_settled = db.query_row("SELECT min(to_seq) FROM settled", [], |r| r.get(0))?;
+        Ok(Self {
+            db,
+            id,
+            last_seq,
+            last_epoch,
+            oldest_settled,
+            _lock: lock,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// The sequence number of the latest record, 0 if there is none.
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+    /// The epoch of the latest record, 0 if there is none.
+    pub fn last_epoch(&self) -> u64 {
+        self.last_epoch
+    }
+
+    /// Writes the record that follows `last_seq`. The first record of an
+    /// epoch also writes where the epoch starts, in the same transaction.
+    pub fn append(&mut self, epoch: u64, line: &str, change: Change) -> Result<()> {
+        let seq = self.last_seq + 1;
+        let tx = self.db.transaction()?;
+        if epoch != self.last_epoch {
+            tx.prepare_cached("INSERT INTO epochs VALUES (?1, ?2)")?
+                .execute(params![epoch, seq])?;
+        }
+        tx.prepare_cached("INSERT INTO records VALUES (?1, ?2, ?3)")?
+            .execute(params![seq, line, matches!(change, Change::Delta)])?;
+        let mut settled = false;
+        match change {
+            Change::None | Change::Delta => {}
+            Change::DialogOpened(id) => {
+                tx.execute("INSERT INTO open_dialogs VALUES (?1)", [id])?;
+            }
+            Change::DialogClosed(id) => {
+                tx.execute("DELETE FROM open_dialogs WHERE id = ?1", [id])?;
+            }
+            Change::TurnSettled { from } => {
+                settled = true;
+                tx.execute("INSERT INTO settled VALUES (?1, ?2)", params![from, seq])?;
+            }
+        }
+        tx.commit()?;
+        self.last_seq = seq;
+        self.last_epoch = epoch;
+        if settled {
+            self.oldest_settled.get_or_insert(seq);
+        }
+        Ok(())
+    }
+
+    /// Up to `limit` records after `seq`, in order.
+    pub fn read_after(&self, seq: u64, limit: usize) -> Result<Vec<(u64, String)>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT seq, line FROM records WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
+        let rows = q.query_map(params![seq, limit as u64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_epoch(&self, epoch: u64) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT 1 FROM epochs WHERE epoch = ?1", [epoch], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// The first sequence number of the epoch after `epoch`.
+    pub fn next_epoch_start(&self, epoch: u64) -> Result<Option<u64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT first_seq FROM epochs WHERE epoch > ?1 ORDER BY epoch LIMIT 1",
+                [epoch],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Deletes the deltas of settled turns that end at or before `seen`,
+    /// the last record that every live client has.
+    pub fn prune_deltas(&mut self, seen: u64) -> Result<()> {
+        if self.oldest_settled.is_none_or(|to| to > seen) {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        let turns: Vec<(u64, u64)> = tx
+            .prepare_cached("SELECT from_seq, to_seq FROM settled WHERE to_seq <= ?1")?
+            .query_map([seen], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (from, to) in turns {
+            tx.execute(
+                "DELETE FROM records WHERE delta = 1 AND seq BETWEEN ?1 AND ?2",
+                params![from, to],
+            )?;
+        }
+        tx.execute("DELETE FROM settled WHERE to_seq <= ?1", [seen])?;
+        let oldest = tx.query_row("SELECT min(to_seq) FROM settled", [], |r| r.get(0))?;
+        tx.commit()?;
+        self.oldest_settled = oldest;
+        Ok(())
+    }
+
+    /// Dialogs that were announced and never closed, oldest first.
+    pub fn open_dialogs(&self) -> Result<Vec<String>> {
+        let mut q = self.db.prepare(
+            // Ids are d-N: order them by N.
+            "SELECT id FROM open_dialogs ORDER BY CAST(substr(id, 3) AS INTEGER)",
+        )?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The ack already given to this client's key within `ttl`.
+    pub fn ack(&self, client: &str, key: &str, ttl: Duration) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT line FROM acks WHERE client = ?1 AND key = ?2 AND at_ms > ?3")?
+            .query_row(
+                params![client, key, now_ms() - ttl.as_millis() as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Remembers an ack, and forgets those older than `ttl`.
+    pub fn save_ack(&mut self, client: &str, key: &str, line: &str, ttl: Duration) -> Result<()> {
+        let now = now_ms();
+        let tx = self.db.transaction()?;
+        tx.prepare_cached("DELETE FROM acks WHERE at_ms <= ?1")?
+            .execute([now - ttl.as_millis() as i64])?;
+        tx.prepare_cached("INSERT OR REPLACE INTO acks VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![client, key, line, now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn forget_ack(&mut self, client: &str, key: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM acks WHERE client = ?1 AND key = ?2",
+            params![client, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.db
+            .prepare_cached("INSERT OR REPLACE INTO meta VALUES (?1, ?2)")?
+            .execute(params![key, value])?;
+        Ok(())
+    }
+
+    /// Adds one to a stored counter and returns it, starting at 1.
+    pub fn next_number(&mut self, counter: &str) -> Result<u64> {
+        let n = self
+            .meta(counter)?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            + 1;
+        self.set_meta(counter, &n.to_string())?;
+        Ok(n)
+    }
+}
+
+/// What a record changes besides being one more line.
+pub enum Change<'a> {
+    None,
+    /// A streaming delta, deleted once its turn has settled.
+    Delta,
+    DialogOpened(&'a str),
+    DialogClosed(&'a str),
+    /// The turn that started at `from` ends with this record.
+    TurnSettled {
+        from: u64,
+    },
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pi-host-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seqs(j: &Journal) -> Vec<u64> {
+        j.read_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    #[test]
+    fn everything_survives_a_reopen() {
+        let dir = scratch("reopen");
+        let path = dir.join("journal.db");
+        let mut j = Journal::open(&path).unwrap();
+        let id = j.id().to_owned();
+        assert_eq!((j.last_epoch(), j.last_seq()), (0, 0));
+        j.append(1, "a", Change::None).unwrap();
+        j.append(1, "b", Change::DialogOpened("d-10")).unwrap();
+        j.append(1, "b", Change::DialogOpened("d-9")).unwrap();
+        j.append(2, "c", Change::None).unwrap();
+        j.save_ack("mac", "k", "ack", Duration::from_secs(600))
+            .unwrap();
+        assert_eq!(j.next_number("n").unwrap(), 1);
+        assert!(matches!(Journal::open(&path), Err(JournalError::InUse(_))));
+        drop(j);
+
+        let mut j = Journal::open(&path).unwrap();
+        assert_eq!(j.id(), id);
+        assert_eq!((j.last_epoch(), j.last_seq()), (2, 4));
+        assert_eq!(j.next_epoch_start(1).unwrap(), Some(4));
+        assert_eq!(j.next_epoch_start(2).unwrap(), None);
+        assert!(j.has_epoch(1).unwrap() && !j.has_epoch(3).unwrap());
+        assert_eq!(j.open_dialogs().unwrap(), ["d-9", "d-10"]);
+        let ttl = Duration::from_secs(600);
+        assert_eq!(j.ack("mac", "k", ttl).unwrap().as_deref(), Some("ack"));
+        assert_eq!(j.ack("other", "k", ttl).unwrap(), None);
+        assert_eq!(j.ack("mac", "k", Duration::ZERO).unwrap(), None, "expired");
+        assert_eq!(j.next_number("n").unwrap(), 2);
+        use std::os::unix::fs::PermissionsExt;
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?}", f.path());
+        }
+        drop(j);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_settled_turns_lose_their_deltas_and_nothing_is_renumbered() {
+        let dir = scratch("prune");
+        let mut j = Journal::open(&dir.join("journal.db")).unwrap();
+        // Records 1-2: a turn that Pi crashed in. Its deltas are all that is
+        // left of the reply, so they stay.
+        j.append(1, "start", Change::None).unwrap();
+        j.append(1, "delta", Change::Delta).unwrap();
+        j.append(2, "start", Change::None).unwrap();
+        j.append(2, "delta", Change::Delta).unwrap();
+        j.append(2, "end", Change::None).unwrap();
+        j.append(2, "settled", Change::TurnSettled { from: 3 })
+            .unwrap();
+        j.prune_deltas(5).unwrap();
+        assert_eq!(seqs(&j), [1, 2, 3, 4, 5, 6], "a client is still reading");
+        j.prune_deltas(6).unwrap();
+        assert_eq!(seqs(&j), [1, 2, 3, 5, 6]);
+        j.append(2, "next", Change::None).unwrap();
+        assert_eq!(j.last_seq(), 7);
+        drop(j);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_newer_file_is_refused() {
+        let dir = scratch("newer");
+        let path = dir.join("journal.db");
+        drop(Journal::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(Journal::open(&path), Err(JournalError::TooNew(_))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -56,6 +56,8 @@ pub struct Launch {
     pub fake_pi: Vec<(String, String)>,
     pub idle_timeout_ms: Option<u64>,
     pub max_restarts: Option<u32>,
+    /// Other environment variables for the host.
+    pub env: Vec<(String, String)>,
 }
 
 impl Launch {
@@ -80,7 +82,9 @@ impl Drop for RunningHost {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -106,9 +110,32 @@ pub fn scratch_dir() -> PathBuf {
     dir
 }
 
+impl RunningHost {
+    /// Kills the host without warning and keeps its folder, for a second
+    /// host to start in.
+    pub fn crash(mut self) -> PathBuf {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        std::mem::take(&mut self.dir)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Waits for the host to exit by itself.
+    pub fn wait(&mut self) -> std::process::ExitStatus {
+        self.child.wait().expect("wait for the host")
+    }
+}
+
 impl Harness {
     pub fn start(&self, launch: &Launch) -> RunningHost {
-        let dir = scratch_dir();
+        self.start_in(scratch_dir(), launch)
+    }
+
+    /// Starts a host in a folder that an earlier one may have used.
+    pub fn start_in(&self, dir: PathBuf, launch: &Launch) -> RunningHost {
         let socket = dir.join("host.sock");
         let mut cmd = Command::new(&self.host.program);
         cmd.args(&self.host.args)
@@ -132,6 +159,9 @@ impl Harness {
         }
         for (k, v) in &launch.fake_pi {
             cmd.env(format!("FAKE_PI_{k}"), v);
+        }
+        for (k, v) in &launch.env {
+            cmd.env(k, v);
         }
         let child = cmd
             .spawn()
@@ -369,6 +399,17 @@ pub fn record_type(m: &Value) -> &str {
     m["record"]["type"].as_str().unwrap_or("")
 }
 
+/// True for a streaming delta, which a host may delete from its journal once
+/// the turn has settled. Replays may leave these out; live clients get them.
+pub fn is_delta(m: &Value) -> bool {
+    matches!(record_type(m), "message_update" | "tool_execution_update")
+}
+
+/// The messages that every replay must contain.
+pub fn lasting(messages: &[Value]) -> Vec<Value> {
+    messages.iter().filter(|m| !is_delta(m)).cloned().collect()
+}
+
 /// Runs every case; returns the names of the ones that failed.
 pub fn run_all(harness: &Harness, filter: Option<&str>) -> Vec<&'static str> {
     let mut failed = Vec::new();
@@ -387,4 +428,65 @@ pub fn run_all(harness: &Harness, filter: Option<&str>) -> Vec<&'static str> {
         }
     }
     failed
+}
+
+/// Writes one `#[test]` per case, run against the [`Harness`] that the
+/// given expression makes.
+#[macro_export]
+macro_rules! conformance_tests {
+    ($harness:expr) => {
+        $crate::conformance_tests! { @cases $harness;
+            handshake_welcome,
+            handshake_refuses_unknown_versions,
+            first_message_must_be_hello,
+            invalid_message_gets_an_error,
+            numbered_messages_wait_for_resume,
+            prompt_streams_numbered_records_in_order,
+            replay_matches_what_live_clients_saw,
+            resume_from_an_unknown_position_replays_everything,
+            resume_with_another_journal_id_resets,
+            resume_from_an_older_epoch_stops_at_the_next_epoch,
+            replay_and_caught_up_come_even_with_nothing_to_replay,
+            two_clients_see_the_same_stream,
+            duplicate_key_runs_the_command_once,
+            a_retry_while_the_first_try_waits_runs_once,
+            ack_comes_before_the_commands_output,
+            keys_are_scoped_to_the_client,
+            session_replacement_is_refused,
+            command_with_an_id_is_rejected,
+            pi_crash_restarts_in_a_new_epoch,
+            crash_loop_gives_up,
+            a_command_after_failed_starts_pi,
+            an_unavailable_refusal_is_not_remembered,
+            dialog_is_resent_and_first_answer_wins,
+            dialogs_close_when_pi_exits,
+            dialog_confirm_false_reaches_pi,
+            dialog_cancel_reaches_pi,
+            dialog_select_value_reaches_pi,
+            invalid_answers_are_refused,
+            fire_and_forget_ui_is_a_plain_record,
+            idle_timeout_stops_pi_and_a_command_starts_it,
+            a_command_during_the_idle_stop_is_delivered,
+            compaction_counts_as_working,
+            host_survives_bad_lines_from_pi,
+            session_outlives_its_clients,
+        }
+    };
+    (@cases $harness:expr; $($name:ident),* $(,)?) => {
+        $( #[test] fn $name() {
+            let (_, case) = $crate::CASES
+                .iter()
+                .find(|(n, _)| *n == stringify!($name))
+                .expect("case exists");
+            case(&$harness);
+        } )*
+
+        #[test]
+        fn every_case_has_a_test() {
+            let listed = [$(stringify!($name)),*];
+            for (name, _) in $crate::CASES {
+                assert!(listed.contains(name), "add {name} to conformance_tests!");
+            }
+        }
+    };
 }

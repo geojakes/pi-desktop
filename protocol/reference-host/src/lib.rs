@@ -605,11 +605,12 @@ impl Host {
         if epoch == 0 && seq == 0 {
             return (1, false); // A client with no cache.
         }
-        if seq > st.seq {
-            return from_scratch;
-        }
         if epoch == st.epoch {
-            return (seq + 1, false);
+            return if seq <= st.seq {
+                (seq + 1, false)
+            } else {
+                from_scratch
+            };
         }
         if !st.epoch_starts.iter().any(|(e, _)| *e == epoch) {
             return from_scratch;
@@ -621,8 +622,8 @@ impl Host {
             .epoch_starts
             .iter()
             .find(|(e, _)| *e > epoch)
-            .map_or(u64::MAX, |(_, s)| *s);
-        ((seq + 1).min(next_start), false)
+            .map_or(st.seq + 1, |(_, s)| *s);
+        (seq.saturating_add(1).min(next_start), false)
     }
 
     fn resume(&self, conn: u64, tx: &Sender<String>, journal: &str, epoch: u64, seq: u64) {

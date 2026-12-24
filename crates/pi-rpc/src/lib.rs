@@ -19,7 +19,7 @@ mod protocol;
 mod transcript;
 
 pub use chat::{Chat, ChatStatus};
-pub use discover::{PiNotFound, add_login_shell_path, desktop_session_dir, find_pi};
+pub use discover::{PiNotFound, add_login_shell_path, desktop_session_dir, find_pi, find_pi_in};
 pub use process::{PiConfig, PiProcess, SpawnError};
 pub use protocol::{AssistantEvent, Command, Event, Incoming, Response, parse_record};
 pub use transcript::{AssistantBlock, ToolStatus, Transcript, TranscriptItem};
