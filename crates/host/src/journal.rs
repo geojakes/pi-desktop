@@ -65,8 +65,19 @@ pub struct Journal {
     last_epoch: u64,
     /// Where the oldest settled turn that still has its deltas ends.
     oldest_settled: Option<u64>,
-    /// Held for as long as the journal is open, so it has one writer.
-    _lock: File,
+    /// Held for as long as the journal is open, so it has one writer. The
+    /// last field, so that it is released last.
+    _lock: Lock,
+}
+
+struct Lock(File);
+
+impl Drop for Lock {
+    /// Closing the file is not enough: a process that another thread is just
+    /// starting has a copy of it, which would hold the lock a little longer.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Journal {
@@ -94,6 +105,7 @@ impl Journal {
             Err(TryLockError::WouldBlock) => return Err(JournalError::InUse(path.to_owned())),
             Err(TryLockError::Error(e)) => return Err(io(e)),
         }
+        let lock = Lock(lock);
         // SQLite gives its -wal and -shm files the mode of the main file.
         drop(private(path).map_err(io)?);
 
@@ -372,6 +384,8 @@ mod tests {
             .unwrap();
         assert_eq!(j.next_number("n").unwrap(), 1);
         assert!(matches!(Journal::open(&path), Err(JournalError::InUse(_))));
+        // What a process has that is being started right now.
+        let _copy = j._lock.0.try_clone().unwrap();
         drop(j);
 
         let mut j = Journal::open(&path).unwrap();
