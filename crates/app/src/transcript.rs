@@ -1,0 +1,144 @@
+//! How the items of a transcript look.
+
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{Theme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use pi_session::{AssistantBlock, ToolStatus, TranscriptItem};
+
+/// Leaves out what the window shows elsewhere: a tool call has an item of its
+/// own, and an open question is on the card.
+pub fn is_shown(item: &TranscriptItem) -> bool {
+    match item {
+        TranscriptItem::Assistant { blocks, streaming } => {
+            let tool_call = |b: &AssistantBlock| matches!(b, AssistantBlock::ToolCall { .. });
+            *streaming || !blocks.iter().all(tool_call)
+        }
+        TranscriptItem::Question { outcome, .. } => outcome.is_some(),
+        _ => true,
+    }
+}
+
+/// `i` is the place of the item in the transcript.
+pub fn render_item(i: usize, item: &TranscriptItem, theme: &Theme) -> AnyElement {
+    match item {
+        TranscriptItem::User(text) => h_flex()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(relative(0.8))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(theme.secondary)
+                    .child(text.clone()),
+            )
+            .into_any_element(),
+        TranscriptItem::Assistant { blocks, streaming } => {
+            let mut col = v_flex().gap_2();
+            for (j, block) in blocks.iter().enumerate() {
+                col = col.child(match block {
+                    AssistantBlock::Text(text) => {
+                        TextView::markdown(SharedString::from(format!("a-{i}-{j}")), text.clone())
+                            .into_any_element()
+                    }
+                    AssistantBlock::Thinking(text) => div()
+                        .text_sm()
+                        .italic()
+                        .text_color(theme.muted_foreground)
+                        .child(text.clone())
+                        .into_any_element(),
+                    AssistantBlock::ToolCall { .. } => div().into_any_element(),
+                });
+            }
+            if *streaming {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("…"),
+                );
+            }
+            col.into_any_element()
+        }
+        TranscriptItem::Tool {
+            name,
+            summary,
+            output,
+            status,
+            ..
+        } => {
+            let (label, color) = match status {
+                ToolStatus::Running => ("running", theme.muted_foreground),
+                ToolStatus::Done => ("done", theme.success),
+                ToolStatus::Failed => ("failed", theme.danger),
+                ToolStatus::CutOff => ("interrupted", theme.warning),
+            };
+            let shown: String = output.lines().take(12).collect::<Vec<_>>().join("\n");
+            let more = output.lines().count().saturating_sub(12);
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("monospace")
+                                .child(summary.clone()),
+                        )
+                        .child(div().text_xs().text_color(color).child(label)),
+                )
+                .when(!shown.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(theme.muted_foreground)
+                            .child(shown),
+                    )
+                })
+                .when(more > 0, |card| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("… {more} more lines")),
+                    )
+                })
+                .into_any_element()
+        }
+        TranscriptItem::Question {
+            title,
+            message,
+            outcome,
+            ..
+        } => v_flex()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .text_sm()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+            .when(!message.is_empty(), |card| card.child(message.clone()))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .children(outcome.clone()),
+            )
+            .into_any_element(),
+        TranscriptItem::Notice(text) => div()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(text.clone())
+            .into_any_element(),
+    }
+}

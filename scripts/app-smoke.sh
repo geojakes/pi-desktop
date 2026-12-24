@@ -1,0 +1,69 @@
+#!/bin/sh
+# Starts the app the way a user does, and checks that it works with its host:
+#   - it starts pi-host and makes a session in the folder it is given;
+#   - pi-host and the session outlive the app;
+#   - started again, the app opens that session and does not make another.
+#
+# Usage: scripts/app-smoke.sh APP_PROGRAM FAKE_PI [SCREENSHOT.png]
+# Needs a screen (on Linux: run it under xvfb-run) and curl.
+set -eu
+APP=$1
+FAKE_PI=$2
+SHOT=${3:-}
+DIR=$(mktemp -d /tmp/pi-smoke-XXXXXX)
+DIR=$(cd "$DIR" && pwd -P)
+export PI_DESKTOP_HOME="$DIR/home" PI_BIN="$FAKE_PI"
+mkdir "$DIR/project"
+PID=
+
+finish() {
+  status=$?
+  [ -z "$PID" ] || kill "$PID" 2>/dev/null || true
+  [ ! -f "$PI_DESKTOP_HOME/host.lock" ] || kill "$(cat "$PI_DESKTOP_HOME/host.lock")" || true
+  if [ $status -ne 0 ]; then
+    echo "--- app"; cat "$DIR/app.log" || true
+    echo "--- host"; cat "$PI_DESKTOP_HOME/host.log" || true
+  fi
+  rm -rf "$DIR"
+}
+trap finish EXIT
+
+sessions() {
+  curl -sS --unix-socket "$PI_DESKTOP_HOME/host.sock" http://pi-host/sessions 2>/dev/null
+}
+
+# Waits up to a minute for a command to succeed.
+wait_for() {
+  what=$1; shift
+  i=0
+  until "$@"; do
+    i=$((i + 1))
+    [ $i -lt 120 ] || { echo "timed out waiting: $what"; exit 1; }
+    kill -0 "$PID" 2>/dev/null || { echo "the app has quit, waiting: $what"; exit 1; }
+    sleep 0.5
+  done
+}
+
+one_session() { [ "$(sessions | grep -o '"createdAt"' | wc -l)" -eq 1 ]; }
+connected() { [ "$(grep -c "client \"app-.* connected" "$PI_DESKTOP_HOME/host.log")" -ge "$1" ]; }
+
+start() { "$APP" "$@" >>"$DIR/app.log" 2>&1 & PID=$!; }
+stop() { kill "$PID"; wait "$PID" 2>/dev/null || true; }
+
+start "$DIR/project"
+wait_for "a session" one_session
+wait_for "the app to open it" connected 1
+stop
+one_session || { echo "the session is gone with the app"; exit 1; }
+HOST=$(cat "$PI_DESKTOP_HOME/host.lock")
+
+start
+wait_for "the app to open the session again" connected 2
+one_session || { echo "the app made another session"; exit 1; }
+[ "$HOST" = "$(cat "$PI_DESKTOP_HOME/host.lock")" ] || { echo "the app replaced its own host"; exit 1; }
+if [ -n "$SHOT" ]; then
+  sleep 2
+  if [ "$(uname)" = Darwin ]; then screencapture -x "$SHOT"; else import -window root "$SHOT"; fi || echo "no screenshot"
+fi
+stop
+echo "The app works with its host."

@@ -253,7 +253,7 @@ pub struct Client {
 
 enum Out {
     Lines(UnixStream),
-    Live(pi_session_wire::Sender),
+    Live(Box<pi_session_wire::Sender>),
 }
 
 /// What `resumeFrom` returned.
@@ -293,8 +293,8 @@ impl Client {
                     .unwrap_or_else(|(status, body)| {
                         panic!("{status}: {}", String::from_utf8_lossy(&body))
                     });
-                next = Box::new(move || Some(receiver.next().ok()??.into_bytes()));
-                Out::Live(sender)
+                next = Box::new(move || Some(receiver.receive().ok()??.into_bytes()));
+                Out::Live(Box::new(sender))
             }
         };
         let (tx, rx) = mpsc::channel();

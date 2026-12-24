@@ -229,7 +229,7 @@ impl<F: FnMut(Update)> Connection<F> {
         }
         sender.send([&*proto::encode(&ClientMessage::hello(&self.client))])?;
         let mut sender = Some(sender);
-        while let Some(line) = receiver.next()? {
+        while let Some(line) = receiver.receive()? {
             let message: HostMessage = proto::decode(&line)
                 .map_err(|e| End::Lost(format!("a message this app does not know: {e}")))?;
             match message {

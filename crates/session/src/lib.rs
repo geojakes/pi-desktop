@@ -15,7 +15,7 @@ mod events;
 mod host;
 mod transcript;
 
-pub use chat::{Chat, Connection, Question};
+pub use chat::{Chat, Connection, Question, Reply};
 pub use client::{SessionClient, Update};
 pub use events::{AssistantEvent, Event};
 pub use host::{ApiFailure, Host, Starter};

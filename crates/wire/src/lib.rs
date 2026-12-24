@@ -92,7 +92,7 @@ fn split(stream: UnixStream, already_read: Vec<u8>, role: Role) -> io::Result<(R
 
 impl Receiver {
     /// The next message; `None` when the other end is gone.
-    pub fn next(&mut self) -> io::Result<Option<String>> {
+    pub fn receive(&mut self) -> io::Result<Option<String>> {
         loop {
             match self.0.read() {
                 Ok(Message::Text(text)) => return Ok(Some(text.to_string())),
@@ -397,7 +397,7 @@ mod tests {
                 }
                 tx
             });
-            assert_eq!(rx.next().unwrap().as_deref(), Some("done"));
+            assert_eq!(rx.receive().unwrap().as_deref(), Some("done"));
             writer.join().unwrap().close();
         });
         let (mut rx, mut tx) = open(&path, "/live").unwrap().ok().unwrap();
@@ -408,11 +408,11 @@ mod tests {
             tx
         });
         for i in 0..N {
-            let m = rx.next().unwrap().unwrap();
+            let m = rx.receive().unwrap().unwrap();
             assert!(m.starts_with(&i.to_string()) && m.ends_with('x'));
         }
         pings.join().unwrap().send(["done"]).unwrap();
-        assert_eq!(rx.next().ok().flatten(), None, "closed");
+        assert_eq!(rx.receive().ok().flatten(), None, "closed");
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

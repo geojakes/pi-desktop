@@ -1,7 +1,7 @@
 //! What a window shows of a session: the transcript, open questions, and
 //! what Pi is doing.
 
-use pi_session_protocol::{Dialog, DialogClosedReason, HostMessage, Status, StatusMessage};
+use pi_session_protocol::{Answer, Dialog, DialogClosedReason, HostMessage, Status, StatusMessage};
 use serde_json::Value;
 
 use crate::client::Update;
@@ -23,6 +23,46 @@ pub struct Question {
     pub dialog: Dialog,
     /// What the user chose here, until the host confirms it.
     pub answer: Option<String>,
+}
+
+/// What the user can say to a question.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Yes,
+    No,
+    /// An option of the list, or a text.
+    Value(String),
+    Cancel,
+}
+
+impl Reply {
+    /// Exactly one field may be set: Pi takes an answer that says
+    /// `cancelled` for a refusal, whatever else is in it.
+    fn to_answer(&self, dialog: &str) -> Answer {
+        let mut answer = Answer {
+            dialog: dialog.to_owned(),
+            confirmed: None,
+            value: None,
+            cancelled: None,
+        };
+        match self {
+            Self::Yes => answer.confirmed = Some(true),
+            Self::No => answer.confirmed = Some(false),
+            Self::Value(value) => answer.value = Some(value.clone()),
+            Self::Cancel => answer.cancelled = Some(true),
+        }
+        answer
+    }
+
+    /// What the transcript says of it.
+    fn shown(&self) -> String {
+        match self {
+            Self::Yes => "Yes".into(),
+            Self::No => "No".into(),
+            Self::Value(value) => value.clone(),
+            Self::Cancel => "Cancelled".into(),
+        }
+    }
 }
 
 /// A prompt that Pi has not taken yet.
@@ -92,11 +132,13 @@ impl Chat {
         });
     }
 
-    /// Call right after answering a question.
-    pub fn answered(&mut self, dialog: &str, answer: String) {
-        if let Some(q) = self.questions.iter_mut().find(|q| q.dialog.id == dialog) {
-            q.answer = Some(answer);
-        }
+    /// Notes the user's reply to a question, and returns what to send to the
+    /// host. `None` if the question is closed or has its answer.
+    pub fn reply(&mut self, dialog: &str, reply: &Reply) -> Option<Answer> {
+        let mut open = self.questions.iter_mut();
+        let q = open.find(|q| q.dialog.id == dialog && q.answer.is_none())?;
+        q.answer = Some(reply.shown());
+        Some(reply.to_answer(dialog))
     }
 
     /// Takes in an update. Returns the text of a prompt that did not reach
@@ -214,6 +256,7 @@ impl Chat {
                 }
                 return None;
             }
+            "agent_start" => self.needs_model = false,
             "compaction_start" => self.compacting = true,
             "compaction_end" => self.compacting = false,
             "message_start" if record["message"]["role"] == "user" => self.sent = None,
@@ -321,6 +364,36 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_says_one_thing() {
+        let mut f = Feed(Chat::new(), 0);
+        let cases = [
+            (Reply::Yes, json!({"dialog": "d", "confirmed": true}), "Yes"),
+            (Reply::No, json!({"dialog": "d", "confirmed": false}), "No"),
+            (
+                Reply::Value("b".into()),
+                json!({"dialog": "d", "value": "b"}),
+                "b",
+            ),
+            (
+                Reply::Cancel,
+                json!({"dialog": "d", "cancelled": true}),
+                "Cancelled",
+            ),
+        ];
+        for (reply, sent, shown) in cases {
+            f.send(json!({"dialog": {"id":"d","method":"select","title":"Which?"}}));
+            let answer = f.0.reply("d", &reply).unwrap();
+            assert_eq!(serde_json::to_value(answer).unwrap(), sent);
+            assert_eq!(f.0.reply("d", &Reply::Yes), None, "answered twice");
+            f.send(json!({"dialogClosed": {"id":"d","reason":"answered"}}));
+            let Some(TranscriptItem::Question { outcome, .. }) = f.0.transcript.items.last() else {
+                panic!("no question");
+            };
+            assert_eq!(outcome.as_deref(), Some(shown));
+        }
+    }
+
+    #[test]
     fn a_turn_that_was_cut_off_says_so() {
         let mut f = Feed(Chat::new(), 0);
         f.record(json!({"type":"agent_start"}));
@@ -351,12 +424,12 @@ mod tests {
     fn an_answer_shows_until_the_host_confirms_it() {
         let mut f = Feed(Chat::new(), 0);
         f.send(json!({"dialog": {"id":"d-1","method":"confirm","title":"Go on?"}}));
-        f.0.answered("d-1", "Yes".into());
+        assert!(f.0.reply("d-1", &Reply::Yes).is_some());
         assert_eq!(f.0.questions[0].answer.as_deref(), Some("Yes"));
         // It never arrived.
         f.0.apply(Update::Error("dialog d-1: Pi is not running".into()));
         assert_eq!(f.0.questions[0].answer, None);
-        f.0.answered("d-1", "No".into());
+        assert!(f.0.reply("d-1", &Reply::No).is_some());
         f.send(json!({"dialogClosed": {"id":"d-1","reason":"answered"}}));
         assert!(matches!(
             &f.0.transcript.items[0],

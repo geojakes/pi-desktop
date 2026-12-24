@@ -18,7 +18,7 @@ use crate::session::HOST_NAME;
 
 impl Messages for Receiver {
     fn next(&mut self) -> std::io::Result<Option<String>> {
-        Receiver::next(self)
+        Receiver::receive(self)
     }
 }
 

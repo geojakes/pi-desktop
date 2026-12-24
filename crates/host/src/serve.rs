@@ -156,6 +156,7 @@ pub fn client(
         return Ok(());
     };
 
+    eprintln!("pi-host: client {name:?} connected");
     let conn = session.join(protocol);
     let writer = {
         let session = session.clone();

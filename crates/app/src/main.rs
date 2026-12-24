@@ -1,27 +1,30 @@
-//! Pi Desktop, phase 0 test app.
+//! Pi Desktop: a window on the Pi sessions of this device.
 //!
-//! One window that talks straight to your installed Pi (`pi --mode rpc`)
-//! in one folder: type a prompt, watch the reply stream, see tool calls.
-//! pi-host, the sidebar and saved sessions come in L1.
+//! The sessions belong to pi-host, which runs in the background. The app
+//! starts it, and shows one session at a time. Quitting the app leaves the
+//! sessions running.
 //!
-//! Usage: `pi-desktop [FOLDER]`. Without a folder it uses the current one,
-//! or your home folder when started from Finder; "Change folder" picks
-//! another and restarts Pi there.
+//! Usage: `pi-desktop [FOLDER]`. Opens the latest session, or the latest one
+//! in FOLDER, which gets its first session if it has none.
+//!
+//! Environment, for tests: `PI_DESKTOP_HOME` keeps the sessions elsewhere,
+//! and starts a separate host for them, without a launch agent.
 
+mod card;
+mod transcript;
 mod view;
 
 use std::path::PathBuf;
 
 use gpui_kit::*;
+use pi_session::Starter;
+
+const LAUNCH_AGENT: &str = "dev.pi-desktop.host";
 
 fn main() {
-    // Before any thread starts: Finder gives apps a short PATH.
-    pi_rpc::add_login_shell_path();
-    let folder = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(default_folder);
-    let folder = folder.canonicalize().unwrap_or(folder);
+    let folder = std::env::args_os().nth(1).map(PathBuf::from);
+    let folder = folder.map(|f| f.canonicalize().unwrap_or(f));
+    let starter = starter();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -36,26 +39,40 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(720.)), cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Pi Desktop (test app)".into()),
+                    title: Some("Pi Desktop".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| view::ChatView::new(folder, window, cx))
+                cx.new(|cx| view::AppView::new(starter, folder, window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
 
-/// The current folder, unless the app was started from Finder (which starts
-/// apps in `/`), in which case the home folder.
-fn default_folder() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
-    if cwd.parent().is_none() {
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or(cwd)
-    } else {
-        cwd
+/// How to start this device's host. The program is next to the app's own.
+fn starter() -> Starter {
+    let own = std::env::current_exe().unwrap_or_default();
+    let other_home = std::env::var_os("PI_DESKTOP_HOME").filter(|h| !h.is_empty());
+    let launch_agent = cfg!(target_os = "macos") && other_home.is_none();
+    Starter {
+        pi_host: own.with_file_name("pi-host"),
+        home: other_home.map_or_else(default_home, PathBuf::from),
+        launch_agent: launch_agent.then(|| LAUNCH_AGENT.to_owned()),
+        serve_args: vec!["--login-env".into()],
     }
+}
+
+fn default_home() -> PathBuf {
+    let dir = |name| std::env::var_os(name).map(PathBuf::from);
+    let user = dir("HOME").unwrap_or_else(|| "/".into());
+    if cfg!(target_os = "macos") {
+        return user.join("Library/Application Support/Pi Desktop");
+    }
+    dir("XDG_DATA_HOME")
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| user.join(".local/share"))
+        .join("pi-desktop")
 }

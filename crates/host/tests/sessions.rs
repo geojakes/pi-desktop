@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use host_conformance::scratch_dir;
 use pi_session::{
-    ApiFailure, Chat, Connection, Host, SessionClient, Starter, ToolStatus, TranscriptItem, Update,
+    ApiFailure, AssistantBlock, Chat, Connection, Host, Reply, SessionClient, Starter, ToolStatus,
+    TranscriptItem, Update,
 };
-use pi_session_protocol::{Answer, CreateSession, SessionInfo, Status};
+use pi_session_protocol::{CreateSession, SessionInfo, Status};
 use serde_json::json;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -191,14 +192,8 @@ impl Window {
 
     fn confirm(&mut self, yes: bool) {
         let id = self.chat.questions[0].dialog.id.clone();
-        self.client.answer(Answer {
-            dialog: id.clone(),
-            confirmed: Some(yes),
-            value: None,
-            cancelled: None,
-        });
-        self.chat
-            .answered(&id, if yes { "Yes" } else { "No" }.into());
+        let reply = if yes { Reply::Yes } else { Reply::No };
+        self.client.answer(self.chat.reply(&id, &reply).unwrap());
     }
 
     fn has(&self, f: impl Fn(&TranscriptItem) -> bool) -> bool {
@@ -656,4 +651,74 @@ fn the_launch_agent() {
     updated.pi_host = other_build(&desk.dir);
     Host::start(updated).unwrap();
     w.ask("Say hello");
+}
+
+#[test]
+fn what_a_window_shows_of_real_sessions() {
+    let desk = Desk::new(&[
+        ("error", "error 1"),
+        ("deny", "dialog-deny 1"),
+        ("select", "dialog-select 1"),
+        ("abort", "abort 1"),
+        ("lines", "u2028.jsonl 1"),
+    ]);
+    let host = desk.host();
+    let open = |project: &str| Window::open(&host, &desk.create(&host, project));
+
+    let mut w = open("error");
+    w.ask("Trigger an error");
+    assert!(w.has(|i| matches!(i, TranscriptItem::Notice(n) if n.contains("Invalid request"))));
+
+    let mut w = open("deny");
+    w.prompt("Clean the build");
+    w.until("a question", |c| !c.questions.is_empty());
+    w.confirm(false);
+    w.until("Pi is done", |c| !c.is_working());
+    assert!(w.has(|i| matches!(i, TranscriptItem::Question { outcome: Some(o), .. } if o == "No")));
+    assert!(w.has(|i| matches!(i, TranscriptItem::Notice(n) if n == "Command blocked")));
+
+    // Fake Pi stops with an error if it gets another answer than real Pi got.
+    let mut w = open("select");
+    w.prompt("Clean the build");
+    w.until("a question", |c| !c.questions.is_empty());
+    let dialog = w.chat.questions[0].dialog.clone();
+    let choice = Reply::Value(dialog.options[0].clone());
+    w.client.answer(w.chat.reply(&dialog.id, &choice).unwrap());
+    w.until("Pi is done", |c| {
+        assert_ne!(c.status, Status::Restarting, "Fake Pi refused the answer");
+        !c.is_working()
+    });
+
+    let mut w = open("abort");
+    w.prompt("Write a long essay");
+    w.until("Pi writes", |c| c.transcript.items.len() > 1);
+    w.client.send(json!({"type": "abort"}));
+    w.until("Pi has stopped", |c| !c.is_working());
+    let notices = w.chat.transcript.items.iter();
+    let notices = notices.filter(|i| matches!(i, TranscriptItem::Notice(_)));
+    assert_eq!(
+        notices.collect::<Vec<_>>(),
+        [&TranscriptItem::Notice("Stopped.".into())]
+    );
+
+    // U+2028 ends a line in JavaScript, but not a record of Pi.
+    let text = "line\u{2028}sep";
+    let delta = json!({"type": "text_delta", "contentIndex": 0, "delta": text});
+    let records = [
+        json!({"recording": 1, "scenario": "u2028", "pi": "1.10.0", "description": ""}),
+        json!({"t": 0, "in": {"id": "r-1", "type": "prompt", "message": "x"}}),
+        json!({"t": 1, "out": {"id": "r-1", "type": "response", "command": "prompt", "success": true}}),
+        json!({"t": 2, "out": {"type": "message_update", "assistantMessageEvent": delta}}),
+        json!({"t": 3, "out": {"type": "agent_settled", "aborted": false}}),
+    ];
+    let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
+    assert!(lines.contains('\u{2028}'), "written as it is, not escaped");
+    std::fs::write(desk.dir.join("lines/u2028.jsonl"), lines).unwrap();
+    let mut w = open("lines");
+    w.prompt("x");
+    w.until("the text", |c| !c.transcript.items.is_empty());
+    let TranscriptItem::Assistant { blocks, .. } = &w.chat.transcript.items[0] else {
+        panic!("{:#?}", w.chat.transcript.items);
+    };
+    assert_eq!(blocks, &[AssistantBlock::Text(text.into())]);
 }
