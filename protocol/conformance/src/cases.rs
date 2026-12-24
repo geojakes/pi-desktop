@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::{Client, Harness, Launch, record_type, scratch_dir};
+use crate::{Client, Harness, Launch, lasting, record_type, scratch_dir};
 
 type Case = fn(&Harness);
 
@@ -121,6 +121,42 @@ pub const CASES: &[(&str, Case)] = &[
         host_survives_bad_lines_from_pi,
     ),
     ("session_outlives_its_clients", session_outlives_its_clients),
+    (
+        "an_abort_that_pi_never_answered_ends_with_that_pi",
+        an_abort_that_pi_never_answered_ends_with_that_pi,
+    ),
+    (
+        "a_command_that_pi_never_answered_ends_with_that_pi",
+        a_command_that_pi_never_answered_ends_with_that_pi,
+    ),
+    (
+        "a_dialog_closes_when_its_timeout_passes",
+        a_dialog_closes_when_its_timeout_passes,
+    ),
+    (
+        "a_dialog_closes_when_pi_withdraws_it",
+        a_dialog_closes_when_pi_withdraws_it,
+    ),
+    (
+        "a_dialog_times_out_while_another_stays_open",
+        a_dialog_times_out_while_another_stays_open,
+    ),
+    (
+        "abort_cancels_dialogs_until_pi_has_stopped",
+        abort_cancels_dialogs_until_pi_has_stopped,
+    ),
+    (
+        "a_commands_dialog_outlives_the_turn",
+        a_commands_dialog_outlives_the_turn,
+    ),
+    (
+        "an_unanswered_command_keeps_pi_running",
+        an_unanswered_command_keeps_pi_running,
+    ),
+    (
+        "a_client_that_joins_mid_turn_gets_the_turn_so_far",
+        a_client_that_joins_mid_turn_gets_the_turn_so_far,
+    ),
 ];
 
 const QUIET: Duration = Duration::from_millis(300);
@@ -313,19 +349,22 @@ fn replay_matches_what_live_clients_saw(h: &Harness) {
     let live = numbered(&[seen, after].concat());
 
     let (_b, replay) = Client::join(&host.socket, "b");
-    assert_eq!(
-        replay, live,
-        "a full replay is exactly what a live client saw"
-    );
+    assert_replays(&replay, &live);
 
     let mid = &live[live.len() / 2];
     let (mut c, _) = Client::hello(&host.socket, "c");
     let tail = c.resume(mid["epoch"].as_u64().unwrap(), mid["seq"].as_u64().unwrap());
-    assert_eq!(
-        tail,
-        live[live.len() / 2 + 1..].to_vec(),
-        "resumeFrom sends only what comes after"
-    );
+    assert_replays(&tail, &live[live.len() / 2 + 1..]);
+}
+
+/// A replay holds what live clients saw, in order and unchanged. Only
+/// streaming deltas may be missing.
+fn assert_replays(replay: &[Value], live: &[Value]) {
+    assert_eq!(lasting(replay), lasting(live));
+    let mut rest = live.iter();
+    for m in replay {
+        assert!(rest.any(|l| l == m), "not seen live, or out of order: {m}");
+    }
 }
 
 fn resume_from_an_unknown_position_replays_everything(h: &Harness) {
@@ -425,16 +464,19 @@ fn resume_from_an_older_epoch_stops_at_the_next_epoch(h: &Harness) {
     assert_eq!(r.messages, all[(next_start - 2) as usize..].to_vec());
 
     // A client that claims the first epoch went further than this journal
-    // has it gets everything from the next epoch's start again.
-    let (mut d, _) = Client::hello(&host.socket, "d");
+    // has it gets everything from the next epoch's start again, also when
+    // its position is past the journal's end.
     let last_seq = all.last().unwrap()["seq"].as_u64().unwrap();
-    let r = d.resume_in(&journal, first_epoch, last_seq);
-    assert!(!r.reset);
-    assert_eq!(
-        r.from, next_start,
-        "replay starts at the next epoch's first seq"
-    );
-    assert_eq!(r.messages.first().unwrap()["seq"], next_start);
+    for (name, seq) in [("d", last_seq), ("e", last_seq + 1000)] {
+        let (mut d, _) = Client::hello(&host.socket, name);
+        let r = d.resume_in(&journal, first_epoch, seq);
+        assert!(!r.reset);
+        assert_eq!(
+            r.from, next_start,
+            "replay starts at the next epoch's first seq"
+        );
+        assert_eq!(r.messages.first().unwrap()["seq"], next_start);
+    }
     let _ = std::fs::remove_dir_all(marker.parent().unwrap());
 }
 
@@ -620,10 +662,9 @@ fn pi_crash_restarts_in_a_new_epoch(h: &Harness) {
     let all = numbered(&[seen, msgs.clone()].concat());
     assert_consecutive(&all);
     let last = all.last().unwrap();
-    assert_eq!(
-        last["epoch"].as_u64().unwrap(),
-        first_epoch + 1,
-        "a restarted Pi runs in the next epoch"
+    assert!(
+        last["epoch"].as_u64().unwrap() > first_epoch,
+        "a restarted Pi runs in a later epoch"
     );
     assert!(
         !msgs.iter().any(|m| record_type(m) == "agent_settled"),
@@ -635,7 +676,7 @@ fn pi_crash_restarts_in_a_new_epoch(h: &Harness) {
     assert!(
         after
             .iter()
-            .any(|m| record_type(m) == "agent_settled" && m["epoch"] == first_epoch + 1)
+            .any(|m| record_type(m) == "agent_settled" && m["epoch"].as_u64() > Some(first_epoch))
     );
     let _ = std::fs::remove_dir_all(marker.parent().unwrap());
 }
@@ -787,27 +828,32 @@ fn dialog_is_resent_and_first_answer_wins(h: &Harness) {
     assert_eq!(end["record"]["isError"], false);
 }
 
-/// How many records the dialog recording writes up to and including its
-/// dialog request.
-fn records_through_dialog() -> usize {
-    let text = include_str!("../../recordings/dialog.jsonl");
-    let mut n = 0;
-    for line in text.lines().skip(1) {
-        let v: Value = serde_json::from_str(line).unwrap();
-        if let Some(out) = v.get("out") {
-            n += 1;
-            if out["type"] == "extension_ui_request" {
-                return n;
+/// How many records a recording writes up to and including the `nth` one
+/// that matches.
+fn records_through(recording: &str, nth: usize, matches: impl Fn(&Value) -> bool) -> String {
+    let recording = fake_pi::Recording::load(recording).unwrap();
+    let mut found = 0;
+    let mut records = 0;
+    for entry in &recording.entries {
+        if let fake_pi::Entry::Out { record, .. } = entry {
+            records += 1;
+            found += usize::from(matches(record));
+            if found == nth {
+                return records.to_string();
             }
         }
     }
-    panic!("the dialog recording has no dialog");
+    panic!("the recording has no such record");
+}
+
+fn is_confirm(record: &Value) -> bool {
+    record["method"] == "confirm"
 }
 
 fn dialogs_close_when_pi_exits(h: &Harness) {
     let marker = scratch_dir().join("crashed");
     let launch = Launch::recording("dialog")
-        .fake("CRASH_AFTER", &records_through_dialog().to_string())
+        .fake("CRASH_AFTER", &records_through("dialog", 1, is_confirm))
         .fake("CRASH_ONCE", marker.to_str().unwrap());
     let host = h.start(&launch);
     let (mut c, seen) = Client::join(&host.socket, "conformance");
@@ -991,9 +1037,8 @@ fn idle_timeout_stops_pi_and_a_command_starts_it(h: &Harness) {
         .iter()
         .find(|m| record_type(m) == "agent_settled")
         .unwrap();
-    assert_eq!(
-        settled["epoch"].as_u64().unwrap(),
-        epoch + 1,
+    assert!(
+        settled["epoch"].as_u64().unwrap() > epoch,
         "Pi starts again in a new epoch"
     );
 }
@@ -1084,4 +1129,220 @@ fn session_outlives_its_clients(h: &Harness) {
             "Pi did not finish without a client"
         );
     }
+}
+
+/// Starts a host with a recording whose first prompt makes an extension ask,
+/// and returns everything up to the first dialog.
+fn ask(h: &Harness, launch: &Launch) -> (crate::RunningHost, Client, Vec<Value>) {
+    let host = h.start(launch);
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    ready(&mut c, &seen);
+    seen.clear();
+    let prompt = json!({"type": "prompt", "message": "Where am I?"});
+    c.command("k-1", prompt, &mut seen);
+    seen.extend(c.until(|m| m.get("dialog").is_some()));
+    (host, c, seen)
+}
+
+/// The dialogs that closed, with their reasons, in order.
+fn closed(messages: &[Value]) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    messages
+        .iter()
+        .filter_map(|m| m.get("dialogClosed"))
+        .map(|d| (text(&d["id"]), text(&d["reason"])))
+        .collect()
+}
+
+fn dialog_ids(messages: &[Value]) -> Vec<String> {
+    let ids = messages.iter().filter_map(|m| m["dialog"]["id"].as_str());
+    ids.map(str::to_owned).collect()
+}
+
+/// After the turn: no dialog is open, clients never saw the guard's report,
+/// and Pi did not have to be restarted because of a wrong answer.
+fn assert_clean(host: &crate::RunningHost, epoch: &Value, seen: &[Value]) {
+    let (_, w) = Client::hello(&host.socket, "check");
+    assert_eq!(w["openDialogs"], json!([]));
+    assert_eq!(&w["epoch"], epoch, "Pi was restarted");
+    let report = |m: &&Value| m["record"]["statusKey"] == "pi-host:dialogs";
+    assert_eq!(seen.iter().find(report), None);
+}
+
+fn a_dialog_closes_when_its_timeout_passes(h: &Harness) {
+    let (host, mut c, mut seen) = ask(h, &Launch::recording("dialog-timeout").fake("SPEED", "1"));
+    let id = dialog_ids(&seen).remove(0);
+    seen.extend(c.until_status("idle"));
+    assert_eq!(closed(&seen), [(id.clone(), "timedOut".into())]);
+    c.send(&json!({"answer": {"dialog": id, "confirmed": true}}));
+    let late = c.until(|m| m.get("error").is_some());
+    assert_eq!(closed(&late), [], "a late answer is refused");
+    assert_clean(&host, &seen[1]["epoch"], &seen);
+}
+
+fn a_dialog_closes_when_pi_withdraws_it(h: &Harness) {
+    let (host, mut c, mut seen) = ask(h, &Launch::recording("dialog-withdraw"));
+    let id = dialog_ids(&seen).remove(0);
+    seen.extend(c.until_status("idle"));
+    assert_eq!(closed(&seen), [(id, "withdrawn".into())]);
+    assert_clean(&host, &seen[1]["epoch"], &seen);
+}
+
+/// Pi reports overlapping dialogs only when the last one closes, so the host
+/// has to watch the clock itself.
+fn a_dialog_times_out_while_another_stays_open(h: &Harness) {
+    let (host, mut c, mut seen) = ask(h, &Launch::recording("dialog-overlap"));
+    seen.extend(c.until(|m| m.get("dialogClosed").is_some()));
+    let ids = dialog_ids(&seen);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(closed(&seen), [(ids[0].clone(), "timedOut".into())]);
+    let (_, w) = Client::hello(&host.socket, "b");
+    assert_eq!(w["openDialogs"], json!([ids[1]]));
+    c.send(&json!({"answer": {"dialog": ids[1], "confirmed": true}}));
+    let rest = c.until_status("idle");
+    assert_eq!(closed(&rest), [(ids[1].clone(), "answered".into())]);
+    seen.extend(rest);
+    assert_clean(&host, &seen[1]["epoch"], &seen);
+}
+
+/// Stop has to work while a question is open that does not listen to it, and
+/// also when that question is followed by another.
+fn abort_cancels_dialogs_until_pi_has_stopped(h: &Harness) {
+    let (host, mut c, mut seen) = ask(h, &Launch::recording("dialog-abort"));
+    let ack = c.command("k-2", json!({"type": "abort"}), &mut seen);
+    seen.extend(c.until(|m| m["record"]["command"] == "abort"));
+    assert_eq!(seen.last().unwrap()["record"]["id"], ack["id"]);
+    let ids = dialog_ids(&seen);
+    assert_eq!(ids.len(), 2, "a second dialog opened after the abort");
+    let cancelled = |id: &String| (id.clone(), "cancelled".to_owned());
+    assert_eq!(closed(&seen), ids.iter().map(cancelled).collect::<Vec<_>>());
+    assert!(seen.iter().any(|m| record_type(m) == "agent_settled"));
+    assert_clean(&host, &seen[1]["epoch"], &seen);
+}
+
+fn a_commands_dialog_outlives_the_turn(h: &Harness) {
+    let host = h.start(&Launch::recording("dialog-command"));
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    ready(&mut c, &seen);
+    seen.clear();
+    let prompt = json!({"type": "prompt", "message": "What is in this folder?"});
+    c.command("k-1", prompt, &mut seen);
+    seen.extend(c.until(|m| record_type(m) == "tool_execution_start"));
+    let ack = c.command(
+        "k-2",
+        json!({"type": "prompt", "message": "/ask"}),
+        &mut seen,
+    );
+    seen.extend(c.until_status("idle"));
+    let id = dialog_ids(&seen).remove(0);
+    assert_eq!(closed(&seen), [], "the question is not the turn's");
+    c.send(&json!({"answer": {"dialog": id, "confirmed": true}}));
+    let rest = c.until(|m| m["record"]["id"] == ack["id"]);
+    assert_eq!(closed(&rest), [(id, "answered".into())]);
+    seen.extend(rest);
+    assert_clean(&host, &seen[1]["epoch"], &seen);
+}
+
+fn an_unanswered_command_keeps_pi_running(h: &Harness) {
+    // The command takes a second, much longer than the idle timeout.
+    let launch = Launch {
+        idle_timeout_ms: Some(300),
+        ..Launch::recording("user-bash").fake("SPEED", "1")
+    };
+    let host = h.start(&launch);
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    let hello = json!({"type": "prompt", "message": "Say hello"});
+    c.command("k-1", hello, &mut seen);
+    seen.extend(c.until(|m| record_type(m) == "agent_settled"));
+    seen.clear();
+    let bash = json!({"type": "bash", "command": "sleep 1; echo finished"});
+    let ack = c.command("k-2", bash, &mut seen);
+    seen.extend(c.until(|m| m["record"]["id"] == ack["id"] && record_type(m) == "response"));
+    assert_eq!(seen.last().unwrap()["record"]["data"]["exitCode"], 0);
+    assert!(!seen.iter().any(|m| m["status"] == "stopped"));
+    // After that, the idle stop works as usual.
+    c.until_status("stopped");
+}
+
+fn a_client_that_joins_mid_turn_gets_the_turn_so_far(h: &Harness) {
+    let host = h.start(&Launch::recording("chat").fake("SPEED", "8"));
+    let (mut a, mut live) = Client::join(&host.socket, "a");
+    if last_status(&live) != Some("idle") {
+        live.extend(a.until_status("idle"));
+    }
+    a.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Say hello"}),
+        &mut live,
+    );
+    let mut deltas = 0;
+    live.extend(a.until(|m| {
+        deltas += usize::from(crate::is_delta(m));
+        deltas == 3
+    }));
+    let live = numbered(&live);
+    let (_b, replay) = Client::join(&host.socket, "b");
+    let replay = numbered(&replay);
+    assert!(
+        !replay.iter().any(|m| record_type(m) == "agent_settled"),
+        "the turn was over too soon for this test"
+    );
+    assert_eq!(replay[..live.len()], live, "deltas of a running turn stay");
+}
+
+fn an_abort_that_pi_never_answered_ends_with_that_pi(h: &Harness) {
+    // Pi crashes right after the second question, before it answers the
+    // abort.
+    let marker = scratch_dir().join("crashed");
+    let launch = Launch::recording("dialog-abort")
+        .fake(
+            "CRASH_AFTER",
+            &records_through("dialog-abort", 2, is_confirm),
+        )
+        .fake("CRASH_ONCE", marker.to_str().unwrap());
+    let (host, mut c, mut seen) = ask(h, &launch);
+    c.command("k-2", json!({"type": "abort"}), &mut seen);
+    seen.extend(c.until(|m| m["status"] == "restarting"));
+    assert!(!seen.iter().any(|m| m["record"]["command"] == "abort"));
+    c.until_status("idle");
+    // The new Pi was not told to stop, so its question stays open.
+    let prompt = json!({"type": "prompt", "message": "Where am I?"});
+    let mut seen = Vec::new();
+    c.command("k-3", prompt, &mut seen);
+    seen.extend(c.until(|m| m.get("dialog").is_some()));
+    let id = dialog_ids(&seen).remove(0);
+    while let Some(m) = c.recv_within(QUIET) {
+        seen.push(m);
+    }
+    assert_eq!(closed(&seen), []);
+    let (_, w) = Client::hello(&host.socket, "check");
+    assert_eq!(w["openDialogs"], json!([id]));
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+}
+
+fn a_command_that_pi_never_answered_ends_with_that_pi(h: &Harness) {
+    // Pi crashes while its bash command runs.
+    let marker = scratch_dir().join("crashed");
+    let running = |r: &Value| r["type"] == "bash_execution_update";
+    let launch = Launch {
+        idle_timeout_ms: Some(300),
+        ..Launch::recording("user-bash")
+            .fake("CRASH_AFTER", &records_through("user-bash", 1, running))
+            .fake("CRASH_ONCE", marker.to_str().unwrap())
+    };
+    let host = h.start(&launch);
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    let hello = json!({"type": "prompt", "message": "Say hello"});
+    c.command("k-1", hello, &mut seen);
+    c.command(
+        "k-2",
+        json!({"type": "bash", "command": "sleep 1"}),
+        &mut seen,
+    );
+    if !seen.iter().any(|m| m["status"] == "restarting") {
+        c.until_status("restarting");
+    }
+    // The new Pi has nothing to do, so the idle stop works.
+    c.until_status("stopped");
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
 }

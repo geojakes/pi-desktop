@@ -1,0 +1,14 @@
+//! pi-host keeps a Pi session running whether or not anyone is watching.
+//!
+//! It starts `pi --mode rpc`, writes everything Pi says to a journal, and
+//! serves any number of clients with the session protocol
+//! (`protocol/schema`). The same program runs on a Mac and, later, beside Pi
+//! in a cloud container.
+
+#![cfg(unix)]
+
+pub mod journal;
+pub mod launch;
+pub mod process;
+pub mod serve;
+pub mod session;

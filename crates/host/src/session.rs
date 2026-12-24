@@ -1,0 +1,1112 @@
+//! One session: one Pi process, its journal, and the clients watching it.
+//!
+//! All state sits behind one lock with one condition variable. Clients pull:
+//! each connection's writer thread calls [`Session::next`], which reads the
+//! journal from that client's own position. A slow client therefore costs
+//! nothing but its place in the journal, and replay and live delivery are
+//! the same code.
+//!
+//! The behaviour is described in `protocol/schema` and checked by the
+//! conformance suite.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use pi_session_protocol::{self as proto, Answer, PiCommand, Status};
+use serde_json::{Value, json};
+
+use crate::journal::{Change, Journal, JournalError};
+use crate::process;
+
+pub const HOST_NAME: &str = concat!("pi-host ", env!("CARGO_PKG_VERSION"));
+
+/// How long Pi gets to exit after its stdin closes.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long a command waits for Pi to start.
+const START_WAIT: Duration = Duration::from_secs(30);
+/// How long Pi may leave a full stdin pipe unread before it counts as hung.
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// Unexpected exits count toward the restart limit for this long.
+const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// The guard extension's status key: Pi has no open dialog any more. The
+/// same key is in `assets/guard.ts`.
+pub(crate) const DIALOGS_KEY: &str = "pi-host:dialogs";
+/// When a dialog's own timeout passes, Pi's report and this host's timer
+/// come at almost the same time. A report this close to it means a timeout.
+const TIMEOUT_SLACK: Duration = Duration::from_millis(250);
+/// Records handed to a client at a time.
+const PAGE: usize = 256;
+
+/// How to start Pi, decided once per session.
+#[derive(Debug, Clone)]
+pub struct PiLaunch {
+    pub program: PathBuf,
+    /// Arguments after `--mode rpc`.
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    /// The whole environment, or `None` to pass on pi-host's own.
+    pub env: Option<Vec<(String, String)>>,
+    /// Pi's version, when known.
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub launch: PiLaunch,
+    /// Stop Pi after this long idle. `None` keeps it running.
+    pub idle_timeout: Option<Duration>,
+    /// Give up after this many unexpected exits within a minute.
+    pub max_restarts: u32,
+}
+
+struct OpenDialog {
+    id: String,
+    pi_id: String,
+    method: String,
+    /// A select dialog's options.
+    options: Vec<String>,
+    /// When the dialog's own timeout passes.
+    times_out: Option<Instant>,
+    seq: u64,
+    line: String,
+}
+
+struct RunningPi {
+    /// Pi leads its own process group.
+    group: Pid,
+    /// `None` once the host has asked Pi to stop.
+    stdin: Option<ChildStdin>,
+}
+
+/// Where a client is in the journal.
+enum Reading {
+    /// Before `resumeFrom`: no numbered messages.
+    NotYet,
+    /// Replaying toward the present. Open dialogs announced before `from`
+    /// are sent again at the end.
+    Replay {
+        cursor: u64,
+        from: u64,
+    },
+    Live {
+        cursor: u64,
+    },
+}
+
+struct Client {
+    /// Messages for this client alone (welcome, acks, errors, replay).
+    outbox: VecDeque<String>,
+    reading: Reading,
+    /// Close the connection once the outbox is empty.
+    closing: bool,
+}
+
+struct State {
+    journal: Journal,
+    epoch: u64,
+    /// The current epoch has no Pi process yet.
+    epoch_unused: bool,
+    status: Status,
+    clients: HashMap<u64, Client>,
+    next_client: u64,
+    dialogs: Vec<OpenDialog>,
+    pi: Option<RunningPi>,
+    /// The first record of the turn Pi is running.
+    turn_start: Option<u64>,
+    compacting: bool,
+    /// Commands that Pi has not answered yet, by host id.
+    unanswered: HashSet<String>,
+    /// Pi has an `abort` that it has not answered, which it does after the
+    /// turn has settled. Until then every dialog is cancelled, also new
+    /// ones, so that nothing keeps the turn alive.
+    aborting: bool,
+    last_activity: Instant,
+    crashes: Vec<Instant>,
+    /// Pi should be running.
+    want_running: bool,
+    /// Pi was asked to stop and has not exited yet.
+    stopping: bool,
+    /// A command arrived while Pi was stopping.
+    restart_after_stop: bool,
+    /// The host is exiting.
+    shutdown: bool,
+    /// The supervisor has returned: no Pi runs and none will.
+    finished: bool,
+    /// Output is accepted only from the Pi of this epoch.
+    listening_to: Option<u64>,
+    /// Set when the journal cannot be written. Nothing may be sent that is
+    /// not journaled, so the session ends.
+    broken: Option<String>,
+    /// Commands reach Pi in arrival order, also when several wait for it.
+    next_ticket: u64,
+    now_serving: u64,
+    /// Keys whose first command has no ack yet.
+    in_flight: HashSet<(String, String)>,
+}
+
+pub struct Session {
+    config: Config,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+type Guard<'a> = MutexGuard<'a, State>;
+
+impl Session {
+    /// Takes over the journal and starts Pi. Every start of a host begins a
+    /// new epoch.
+    pub fn start(journal: Journal, config: Config) -> Result<Arc<Self>, JournalError> {
+        let left_open = journal.open_dialogs()?;
+        let epoch = next_epoch(journal.last_epoch());
+        let session = Arc::new(Self {
+            config,
+            state: Mutex::new(State {
+                journal,
+                epoch,
+                epoch_unused: true,
+                status: Status::Stopped,
+                clients: HashMap::new(),
+                next_client: 1,
+                dialogs: Vec::new(),
+                pi: None,
+                turn_start: None,
+                compacting: false,
+                unanswered: HashSet::new(),
+                aborting: false,
+                last_activity: Instant::now(),
+                crashes: Vec::new(),
+                want_running: true,
+                stopping: false,
+                restart_after_stop: false,
+                shutdown: false,
+                finished: false,
+                listening_to: None,
+                broken: None,
+                next_ticket: 0,
+                now_serving: 0,
+                in_flight: HashSet::new(),
+            }),
+            changed: Condvar::new(),
+        });
+        {
+            let mut st = session.lock();
+            // The Pi that asked these died with the previous host.
+            for id in left_open {
+                st.close_dialog(&id, "piExited");
+            }
+            // The epoch is in the journal, and on disk, before any client
+            // can hear of it.
+            st.set_status(Status::Starting);
+        }
+        if let Some(why) = &session.lock().broken {
+            return Err(JournalError::Broken(why.clone()));
+        }
+        let s = session.clone();
+        spawn("supervise", move || {
+            s.supervise();
+            s.lock().finished = true;
+            s.changed.notify_all();
+        });
+        if session.config.idle_timeout.is_some() {
+            let s = session.clone();
+            spawn("idle", move || s.watch_idle());
+        }
+        Ok(session)
+    }
+
+    fn lock(&self) -> Guard<'_> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(&self, st: Guard<'a>) -> Guard<'a> {
+        self.changed.wait(st).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_for<'a>(&self, st: Guard<'a>, time: Duration) -> Guard<'a> {
+        self.changed
+            .wait_timeout(st, time)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    /// Stops Pi for good and returns once it has exited and clients had a
+    /// moment to read the last messages.
+    pub fn shut_down(&self) {
+        let mut st = self.lock();
+        st.shutdown = true;
+        st.want_running = false;
+        self.ask_pi_to_stop(&mut st);
+        self.changed.notify_all();
+        let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+        while !st.finished && Instant::now() < deadline {
+            st = self.wait_for(st, Duration::from_millis(100));
+        }
+        for c in st.clients.values_mut() {
+            c.closing = true;
+        }
+        self.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !st.clients.is_empty() && Instant::now() < deadline {
+            st = self.wait_for(st, Duration::from_millis(100));
+        }
+    }
+
+    /// Why the session can no longer run, if it cannot.
+    pub fn wait_until_broken(&self) -> String {
+        let mut st = self.lock();
+        loop {
+            if let Some(why) = &st.broken {
+                return why.clone();
+            }
+            st = self.wait(st);
+        }
+    }
+
+    // ----- Pi -----
+
+    /// Closes Pi's stdin, and kills Pi if it does not exit in time.
+    fn ask_pi_to_stop(&self, st: &mut State) {
+        let Some(pi) = &mut st.pi else { return };
+        if pi.stdin.take().is_some() {
+            st.stopping = true;
+        }
+    }
+
+    fn supervise(self: &Arc<Self>) {
+        loop {
+            {
+                let mut st = self.lock();
+                while !st.want_running && !st.shutdown {
+                    st = self.wait(st);
+                }
+                if st.shutdown || st.broken.is_some() {
+                    return;
+                }
+                if !std::mem::take(&mut st.epoch_unused) {
+                    st.epoch = next_epoch(st.epoch);
+                }
+                st.set_status(Status::Starting);
+                self.changed.notify_all();
+            }
+            let started = Instant::now();
+            if let Err(e) = self.run_pi() {
+                eprintln!(
+                    "pi-host: could not start {}: {e}",
+                    self.config.launch.program.display()
+                );
+            }
+
+            let mut st = self.lock();
+            st.pi = None;
+            for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
+                let reason = if st.stopping { "stopped" } else { "piExited" };
+                st.close_dialog(&id, reason);
+            }
+            st.turn_start = None;
+            st.compacting = false;
+            st.unanswered.clear();
+            st.aborting = false;
+            if std::mem::take(&mut st.stopping) || st.shutdown {
+                st.set_status(Status::Stopped);
+                st.want_running = std::mem::take(&mut st.restart_after_stop) && !st.shutdown;
+                self.changed.notify_all();
+                continue;
+            }
+            let now = Instant::now();
+            st.crashes.retain(|t| now - *t < CRASH_WINDOW);
+            st.crashes.push(now);
+            let crashes = st.crashes.len() as u32;
+            if crashes > self.config.max_restarts {
+                st.want_running = false;
+                st.set_status(Status::Failed);
+                self.changed.notify_all();
+                continue;
+            }
+            st.set_status(Status::Restarting);
+            self.changed.notify_all();
+            // Back off 50 ms, 100 ms ... 1.6 s, unless Pi ran for a while.
+            let delay = if started.elapsed() > Duration::from_secs(30) {
+                50
+            } else {
+                50 << (crashes - 1).min(5)
+            };
+            let until = now + Duration::from_millis(delay);
+            while !st.shutdown && Instant::now() < until {
+                let left = until.saturating_duration_since(Instant::now());
+                st = self.wait_for(st, left);
+            }
+        }
+    }
+
+    /// Starts Pi and reads its output until it has exited.
+    fn run_pi(self: &Arc<Self>) -> std::io::Result<()> {
+        let launch = &self.config.launch;
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(["--mode", "rpc"]).args(&launch.args);
+        if let Some(cwd) = &launch.cwd {
+            cmd.current_dir(cwd);
+        }
+        if let Some(env) = &launch.env {
+            cmd.env_clear()
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        set_nonblocking(&stdin)?;
+        let group = Pid::from_raw(child.id() as i32);
+        let mark = process::mark(group);
+        let epoch;
+        {
+            let mut st = self.lock();
+            epoch = st.epoch;
+            st.listening_to = Some(epoch);
+            st.pi = Some(RunningPi {
+                group,
+                stdin: Some(stdin),
+            });
+            if let Err(e) = st.journal.set_meta("pi_process", &mark) {
+                st.fail(e);
+            }
+            st.last_activity = Instant::now();
+            st.set_status(Status::Idle);
+            if st.shutdown {
+                self.ask_pi_to_stop(&mut st);
+            }
+            self.changed.notify_all();
+        }
+        spawn("pi-stderr", move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                eprintln!("pi: {}", String::from_utf8_lossy(&line));
+            }
+        });
+        let (done, reader_done) = mpsc::channel();
+        let session = self.clone();
+        spawn("pi-stdout", move || {
+            session.read_pi(stdout, epoch);
+            let _ = done.send(());
+        });
+        self.reap(child);
+        // Pi's last words are usually read by now. A process it left behind
+        // may hold its stdout open for ever, so do not wait for that.
+        let _ = reader_done.recv_timeout(Duration::from_secs(1));
+        self.lock().listening_to = None;
+        Ok(())
+    }
+
+    /// Waits for Pi to exit; kills it `STOP_GRACE` after the host asked it
+    /// to stop or after its stdout closed. Also closes dialogs whose timeout
+    /// has passed, since this loop runs for as long as Pi does.
+    fn reap(&self, mut child: Child) {
+        let mut stop_by: Option<Instant> = None;
+        let mut killed = false;
+        loop {
+            let mut st = self.lock();
+            // Reaped under the lock: nobody can signal a reused pid.
+            if !matches!(child.try_wait(), Ok(None)) {
+                if let Some(pi) = st.pi.take() {
+                    // Whatever Pi left in its group would hold its stdout.
+                    let _ = killpg(pi.group, Signal::SIGKILL);
+                }
+                return;
+            }
+            let Some(pi) = &st.pi else { return };
+            let mut pause = Duration::from_secs(1);
+            if pi.stdin.is_none() {
+                let by = *stop_by.get_or_insert_with(|| Instant::now() + STOP_GRACE);
+                if Instant::now() >= by && !killed {
+                    process::kill_tree(pi.group);
+                    killed = true;
+                }
+                // An exit closes stdout, which wakes this through `read_pi`.
+                pause = Duration::from_millis(20);
+            } else if let Some(next) = st.close_timed_out_dialogs() {
+                pause = pause.min(next);
+            }
+            self.changed.notify_all();
+            drop(self.wait_for(st, pause));
+        }
+    }
+
+    fn read_pi(&self, stdout: impl std::io::Read, epoch: u64) {
+        // Split on LF only: U+2028 is valid inside a JSON string.
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<Value>(line) {
+                Ok(record) if record.get("type").is_some_and(Value::is_string) => {
+                    let mut st = self.lock();
+                    if st.listening_to != Some(epoch) {
+                        return;
+                    }
+                    st.on_record(record);
+                    self.changed.notify_all();
+                }
+                _ => eprintln!(
+                    "pi-host: ignoring a line from Pi that is not a record: {}",
+                    String::from_utf8_lossy(&line[..line.len().min(200)])
+                ),
+            }
+        }
+        // Pi has nothing more to say. If it is still alive, it is told to go.
+        let mut st = self.lock();
+        if st.listening_to == Some(epoch)
+            && let Some(pi) = &mut st.pi
+        {
+            pi.stdin = None;
+        }
+        self.changed.notify_all();
+    }
+
+    fn watch_idle(&self) {
+        let timeout = self.config.idle_timeout.expect("started with a timeout");
+        let mut st = self.lock();
+        while !st.shutdown {
+            let idle = st.status == Status::Idle
+                && st.dialogs.is_empty()
+                && st.unanswered.is_empty()
+                && !st.stopping;
+            if !idle {
+                st = self.wait(st);
+                continue;
+            }
+            let left = timeout.saturating_sub(st.last_activity.elapsed());
+            if left.is_zero() {
+                self.ask_pi_to_stop(&mut st);
+                if !st.stopping {
+                    // Pi is exiting by itself; its supervisor takes over.
+                    st = self.wait(st);
+                }
+            } else {
+                st = self.wait_for(st, left);
+            }
+        }
+    }
+
+    // ----- clients -----
+
+    /// Adds a client that has said hello, and queues its welcome.
+    pub fn join(&self, protocol: u64) -> u64 {
+        let mut st = self.lock();
+        let conn = st.next_client;
+        st.next_client += 1;
+        let welcome = json!({"welcome": {
+            "protocol": protocol,
+            "host": HOST_NAME,
+            "journal": st.journal.id(),
+            "pi": self.config.launch.version,
+            "epoch": st.epoch,
+            "seq": st.journal.last_seq(),
+            "status": st.status,
+            "openDialogs": st.dialogs.iter().map(|d| &d.id).collect::<Vec<_>>(),
+        }});
+        st.clients.insert(
+            conn,
+            Client {
+                outbox: VecDeque::from([proto::encode(&welcome)]),
+                reading: Reading::NotYet,
+                closing: false,
+            },
+        );
+        self.changed.notify_all();
+        conn
+    }
+
+    pub fn leave(&self, conn: u64) {
+        let mut st = self.lock();
+        st.clients.remove(&conn);
+        st.prune();
+        self.changed.notify_all();
+    }
+
+    /// Queues an `error` for one client.
+    pub fn error(&self, conn: u64, message: &str) {
+        self.lock().send(conn, &error(message));
+        self.changed.notify_all();
+    }
+
+    /// The next messages for a client, waiting until there are some. `None`
+    /// when the connection should close.
+    pub fn next(&self, conn: u64) -> Option<Vec<String>> {
+        let mut st = self.lock();
+        loop {
+            match st.take_messages(conn) {
+                Ok(Some(messages)) if !messages.is_empty() => return Some(messages),
+                Ok(Some(_)) => {}
+                Ok(None) => return None,
+                Err(e) => {
+                    st.fail(e);
+                    self.changed.notify_all();
+                    return None;
+                }
+            }
+            if st.clients.get(&conn)?.closing || st.broken.is_some() {
+                return None;
+            }
+            st = self.wait(st);
+        }
+    }
+
+    pub fn resume(&self, conn: u64, journal: &str, epoch: u64, seq: u64) {
+        let mut st = self.lock();
+        let (from, reset) = match st.replay_start(journal, epoch, seq) {
+            Ok(start) => start,
+            Err(e) => {
+                st.fail(e);
+                self.changed.notify_all();
+                return;
+            }
+        };
+        let Some(client) = st.clients.get_mut(&conn) else {
+            return;
+        };
+        if !matches!(client.reading, Reading::NotYet) {
+            let line = error("resumeFrom was already sent on this connection");
+            st.send(conn, &line);
+        } else {
+            client.reading = Reading::Replay {
+                cursor: from - 1,
+                from,
+            };
+            st.send(conn, &json!({"replay": {"from": from, "reset": reset}}));
+        }
+        self.changed.notify_all();
+    }
+
+    /// Passes a command to Pi and acknowledges it. The ack is queued under
+    /// the same lock that journals Pi's output, so the client gets it before
+    /// anything the command causes.
+    pub fn command(&self, conn: u64, client: &str, key: &str, command: PiCommand) {
+        let mut st = self.lock();
+        let slot = (client.to_owned(), key.to_owned());
+        // A retry waits for the first try's outcome.
+        while st.in_flight.contains(&slot) {
+            st = self.wait(st);
+        }
+        match st.journal.ack(client, key, proto::COMMAND_KEY_TTL) {
+            Ok(None) => {}
+            Ok(Some(line)) => {
+                st.send_line(conn, line);
+                self.changed.notify_all();
+                return;
+            }
+            Err(e) => {
+                st.fail(e);
+                self.changed.notify_all();
+                return;
+            }
+        }
+        st.in_flight.insert(slot.clone());
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        while st.now_serving != ticket {
+            st = self.wait(st);
+        }
+
+        let kind = command.kind().to_owned();
+        let refuse =
+            |code: &str, error: String| json!({"ack": {"key": key, "error": error, "code": code}});
+        let result = if proto::BLOCKED_COMMANDS.contains(&kind.as_str()) {
+            Ok(refuse(
+                "blocked",
+                format!("{kind} is not allowed: it would replace the session under the host"),
+            ))
+        } else {
+            st = self.wait_for_pi(st);
+            if st.pi_ready() {
+                self.deliver(&mut st, client, key, command).map(|ack| {
+                    ack.unwrap_or_else(|| refuse("unavailable", "could not write to Pi".into()))
+                })
+            } else {
+                let status = serde_json::to_value(st.status).unwrap_or_default();
+                Ok(refuse(
+                    "unavailable",
+                    format!(
+                        "Pi is not running (status: {})",
+                        status.as_str().unwrap_or("")
+                    ),
+                ))
+            }
+        };
+        match result {
+            Ok(ack) => st.send(conn, &ack),
+            Err(e) => st.fail(e),
+        }
+        st.now_serving += 1;
+        st.in_flight.remove(&slot);
+        self.changed.notify_all();
+    }
+
+    /// Writes a command to Pi. Returns its ack, or `None` if Pi got none of
+    /// it. The ack is stored before the write: if the host dies in between,
+    /// a retry gets the ack and the command is lost, but never runs twice.
+    fn deliver(
+        &self,
+        st: &mut State,
+        client: &str,
+        key: &str,
+        command: PiCommand,
+    ) -> Result<Option<Value>, JournalError> {
+        let id = format!("h-{}", st.journal.next_number("last_command")?);
+        let ack = json!({"ack": {"key": key, "id": id}});
+        st.journal
+            .save_ack(client, key, &proto::encode(&ack), proto::COMMAND_KEY_TTL)?;
+        st.last_activity = Instant::now();
+        let aborts = command.kind() == "abort";
+        if st.write_to_pi(&Value::Object(command.with_id(&id))) {
+            st.unanswered.insert(id);
+            if aborts {
+                st.aborting = true;
+                for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
+                    st.cancel_dialog(&id, "cancelled");
+                }
+            }
+            return Ok(Some(ack));
+        }
+        st.journal.forget_ack(client, key)?;
+        Ok(None)
+    }
+
+    /// Makes sure Pi is up: starts it if it was stopped or had failed, and
+    /// waits while it stops, starts or restarts. Gives up when Pi fails
+    /// again, or after `START_WAIT`.
+    fn wait_for_pi<'a>(&self, mut st: Guard<'a>) -> Guard<'a> {
+        let deadline = Instant::now() + START_WAIT;
+        let mut asked = false;
+        while !st.pi_ready() && !st.shutdown && st.broken.is_none() {
+            if st.stopping {
+                st.restart_after_stop = true;
+                asked = true;
+            } else if !st.want_running {
+                if asked {
+                    break;
+                }
+                st.crashes.clear();
+                st.want_running = true;
+                asked = true;
+                self.changed.notify_all();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            st = self.wait_for(st, left);
+        }
+        st
+    }
+
+    /// Answers a dialog, or tells the client why not.
+    pub fn answer(&self, conn: u64, answer: Answer) {
+        let mut st = self.lock();
+        if let Err(problem) = st.answer(&answer) {
+            st.send(
+                conn,
+                &error(&format!("dialog {}: {problem}", answer.dialog)),
+            );
+        }
+        self.changed.notify_all();
+    }
+}
+
+impl State {
+    fn pi_ready(&self) -> bool {
+        self.pi.as_ref().is_some_and(|pi| pi.stdin.is_some())
+    }
+
+    /// Ends the session: the journal cannot be trusted any more.
+    fn fail(&mut self, e: JournalError) {
+        if self.broken.is_some() {
+            return;
+        }
+        let why = e.to_string();
+        eprintln!("pi-host: {why}");
+        let line = error(&format!("this session had to stop: {why}"));
+        for c in self.clients.values_mut() {
+            c.outbox.push_back(proto::encode(&line));
+            c.closing = true;
+        }
+        self.broken = Some(why);
+        self.want_running = false;
+        self.shutdown = true;
+        if let Some(pi) = &mut self.pi {
+            pi.stdin = None;
+        }
+    }
+
+    fn send(&mut self, conn: u64, message: &Value) {
+        self.send_line(conn, proto::encode(message));
+    }
+
+    fn send_line(&mut self, conn: u64, line: String) {
+        if let Some(c) = self.clients.get_mut(&conn) {
+            c.outbox.push_back(line);
+        }
+    }
+
+    /// Journals `body` as the next numbered message. Clients read it from
+    /// the journal. Returns the encoded line.
+    fn emit(&mut self, name: &str, body: Value, change: Change) -> String {
+        let mut message = serde_json::Map::new();
+        message.insert("epoch".into(), json!(self.epoch));
+        message.insert("seq".into(), json!(self.journal.last_seq() + 1));
+        message.insert(name.into(), body);
+        let line = proto::encode(&Value::Object(message));
+        if self.broken.is_none()
+            && let Err(e) = self.journal.append(self.epoch, &line, change)
+        {
+            self.fail(e);
+        }
+        line
+    }
+
+    fn set_status(&mut self, status: Status) {
+        if self.status != status {
+            self.status = status;
+            self.emit("status", json!(status), Change::None);
+        }
+    }
+
+    fn close_dialog(&mut self, id: &str, reason: &str) {
+        self.dialogs.retain(|d| d.id != id);
+        self.emit(
+            "dialogClosed",
+            json!({"id": id, "reason": reason}),
+            Change::DialogClosed(id),
+        );
+    }
+
+    /// Closes a dialog that no client answered, and tells Pi. Pi ignores
+    /// that for a dialog it has already dropped. If it is still waiting, the
+    /// extension gets a "no" instead of waiting for ever.
+    fn cancel_dialog(&mut self, id: &str, reason: &str) {
+        let Some(dialog) = self.dialogs.iter().find(|d| d.id == id) else {
+            return;
+        };
+        let response =
+            json!({"type": "extension_ui_response", "id": dialog.pi_id, "cancelled": true});
+        self.write_to_pi(&response);
+        self.last_activity = Instant::now();
+        self.close_dialog(id, reason);
+    }
+
+    /// Returns how long until the next dialog times out.
+    fn close_timed_out_dialogs(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let timed_out = |d: &&OpenDialog| d.times_out.is_some_and(|at| at <= now);
+        let ids: Vec<String> = self
+            .dialogs
+            .iter()
+            .filter(timed_out)
+            .map(|d| d.id.clone())
+            .collect();
+        for id in ids {
+            self.cancel_dialog(&id, "timedOut");
+        }
+        let next = self.dialogs.iter().filter_map(|d| d.times_out).min()?;
+        Some(next.saturating_duration_since(now))
+    }
+
+    /// Pi reported, through the guard extension, that it has no open dialog.
+    fn pi_closed_its_dialogs(&mut self) {
+        let soon = Instant::now() + TIMEOUT_SLACK;
+        let open: Vec<(String, bool)> = self
+            .dialogs
+            .iter()
+            .map(|d| (d.id.clone(), d.times_out.is_some_and(|at| at <= soon)))
+            .collect();
+        for (id, timed_out) in open {
+            self.cancel_dialog(&id, if timed_out { "timedOut" } else { "withdrawn" });
+        }
+    }
+
+    fn on_record(&mut self, record: Value) {
+        let kind = record["type"].as_str().unwrap_or_default().to_owned();
+        let method = record["method"].as_str().unwrap_or_default();
+        if kind == "extension_ui_request"
+            && matches!(method, "select" | "confirm" | "input" | "editor")
+        {
+            return self.open_dialog(&record);
+        }
+        if method == "setStatus" && record["statusKey"] == DIALOGS_KEY {
+            return self.pi_closed_its_dialogs();
+        }
+        if kind == "response"
+            && let Some(id) = record["id"].as_str()
+            && self.unanswered.remove(id)
+        {
+            self.last_activity = Instant::now();
+            if record["command"] == "abort" {
+                self.aborting = false;
+            }
+        }
+        match kind.as_str() {
+            "agent_start" if self.turn_start.is_none() => {
+                self.turn_start = Some(self.journal.last_seq() + 1);
+            }
+            "compaction_start" => self.compacting = true,
+            _ => {}
+        }
+        if self.turn_start.is_some() || self.compacting {
+            self.set_status(Status::Working);
+        }
+        let change = match kind.as_str() {
+            "message_update" | "tool_execution_update" => Change::Delta,
+            "agent_settled" => match self.turn_start.take() {
+                Some(from) => Change::TurnSettled { from },
+                None => Change::None,
+            },
+            _ => Change::None,
+        };
+        if kind == "compaction_end" {
+            self.compacting = false;
+        }
+        let ends = matches!(kind.as_str(), "agent_settled" | "compaction_end");
+        self.emit("record", record, change);
+        if ends {
+            self.last_activity = Instant::now();
+            if self.turn_start.is_none() && !self.compacting {
+                self.set_status(Status::Idle);
+            }
+            self.prune();
+        }
+    }
+
+    fn open_dialog(&mut self, record: &Value) {
+        let id = match self.journal.next_number("last_dialog") {
+            Ok(n) => format!("d-{n}"),
+            Err(e) => return self.fail(e),
+        };
+        let mut dialog = serde_json::Map::new();
+        dialog.insert("id".into(), json!(id));
+        dialog.insert("method".into(), record["method"].clone());
+        dialog.insert(
+            "title".into(),
+            json!(record["title"].as_str().unwrap_or("")),
+        );
+        for key in ["message", "options", "placeholder", "prefill", "timeout"] {
+            if let Some(v) = record.get(key).filter(|v| !v.is_null()) {
+                dialog.insert(key.into(), v.clone());
+            }
+        }
+        let line = self.emit("dialog", Value::Object(dialog), Change::DialogOpened(&id));
+        let timeout = record["timeout"].as_u64().filter(|ms| *ms > 0);
+        self.dialogs.push(OpenDialog {
+            id: id.clone(),
+            times_out: timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
+            pi_id: record["id"].as_str().unwrap_or_default().to_owned(),
+            method: record["method"].as_str().unwrap_or_default().to_owned(),
+            options: record["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.as_str().map(str::to_owned))
+                .collect(),
+            seq: self.journal.last_seq(),
+            line,
+        });
+        if self.aborting {
+            self.cancel_dialog(&id, "cancelled");
+        }
+    }
+
+    fn answer(&mut self, answer: &Answer) -> Result<(), String> {
+        let dialog = self
+            .dialogs
+            .iter()
+            .find(|d| d.id == answer.dialog)
+            .ok_or("it is not open")?;
+        let mut response = json!({"type": "extension_ui_response", "id": dialog.pi_id});
+        if answer.cancelled == Some(true) {
+            response["cancelled"] = json!(true);
+        } else if dialog.method == "confirm" {
+            let yes = answer
+                .confirmed
+                .ok_or("a confirm dialog needs confirmed or cancelled")?;
+            response["confirmed"] = json!(yes);
+        } else {
+            let value = answer
+                .value
+                .as_ref()
+                .ok_or_else(|| format!("a {} dialog needs value or cancelled", dialog.method))?;
+            if dialog.method == "select" && !dialog.options.contains(value) {
+                return Err(format!(
+                    "{value:?} is not one of the options {:?}",
+                    dialog.options
+                ));
+            }
+            response["value"] = json!(value);
+        }
+        if !self.write_to_pi(&response) {
+            return Err("Pi is not running".into());
+        }
+        self.last_activity = Instant::now();
+        self.close_dialog(&answer.dialog, "answered");
+        Ok(())
+    }
+
+    /// Writes one line to Pi. Returns true if any of it got through: a
+    /// partly written command may still run, so it must not be retried. A Pi
+    /// that stops reading is killed, which the client sees as a restart.
+    fn write_to_pi(&mut self, value: &Value) -> bool {
+        let Some(pi) = &mut self.pi else { return false };
+        let Some(stdin) = &mut pi.stdin else {
+            return false;
+        };
+        let line = proto::encode(value);
+        let mut rest = line.as_bytes();
+        let deadline = Instant::now() + WRITE_WAIT;
+        while !rest.is_empty() {
+            match stdin.write(rest) {
+                Ok(0) => break,
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        eprintln!("pi-host: Pi stopped reading its input; killing it");
+                        process::kill_tree(pi.group);
+                        break;
+                    }
+                    let left = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
+                    let _ = poll(&mut [PollFd::new(stdin.as_fd(), PollFlags::POLLOUT)], left);
+                }
+                Err(_) => break,
+            }
+        }
+        rest.len() < line.len()
+    }
+
+    /// Where a replay for a client at `(epoch, seq)` of `journal` starts,
+    /// and whether the client must drop everything it has.
+    fn replay_start(
+        &self,
+        journal: &str,
+        epoch: u64,
+        seq: u64,
+    ) -> Result<(u64, bool), JournalError> {
+        let last = self.journal.last_seq();
+        if journal != self.journal.id() {
+            return Ok((1, true));
+        }
+        if seq == 0 {
+            return Ok((1, false));
+        }
+        if epoch == self.epoch && seq <= last {
+            return Ok((seq + 1, false));
+        }
+        if epoch < self.epoch && self.journal.has_epoch(epoch)? {
+            // A client can hold the end of an old epoch that this journal
+            // lost in a power cut. The next epoch reused those numbers.
+            let next = self.journal.next_epoch_start(epoch)?.unwrap_or(last + 1);
+            return Ok((next.min(seq.saturating_add(1)), false));
+        }
+        Ok((1, true))
+    }
+
+    /// Everything that can be sent to a client now, up to a page of records.
+    /// `None` if the client is gone.
+    fn take_messages(&mut self, conn: u64) -> Result<Option<Vec<String>>, JournalError> {
+        let last = self.journal.last_seq();
+        let Some(client) = self.clients.get_mut(&conn) else {
+            return Ok(None);
+        };
+        // Acks go first: they were queued before anything they cause.
+        let mut out: Vec<String> = client.outbox.drain(..).collect();
+        let (Reading::Replay { cursor, .. } | Reading::Live { cursor }) = &mut client.reading
+        else {
+            return Ok(Some(out));
+        };
+        if *cursor < last {
+            let page = self.journal.read_after(*cursor, PAGE)?;
+            // A short page reaches the end, whatever was deleted on the way.
+            *cursor = if page.len() < PAGE {
+                last
+            } else {
+                page.last().map_or(last, |(seq, _)| *seq)
+            };
+            out.extend(page.into_iter().map(|(_, line)| line));
+        }
+        let cursor = *cursor;
+        if let Reading::Replay { from, .. } = client.reading
+            && cursor >= last
+        {
+            out.extend(
+                self.dialogs
+                    .iter()
+                    .filter(|d| d.seq < from)
+                    .map(|d| d.line.clone()),
+            );
+            out.push(proto::encode(
+                &json!({"caughtUp": {"epoch": self.epoch, "seq": last}}),
+            ));
+            client.reading = Reading::Live { cursor };
+        }
+        self.prune();
+        Ok(Some(out))
+    }
+
+    /// Deletes the deltas of settled turns once every live client has read
+    /// them, so that live clients never see a gap.
+    fn prune(&mut self) {
+        let seen = self
+            .clients
+            .values()
+            .filter_map(|c| match c.reading {
+                Reading::Live { cursor } => Some(cursor),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(self.journal.last_seq());
+        if self.broken.is_none()
+            && let Err(e) = self.journal.prune_deltas(seen)
+        {
+            self.fail(e);
+        }
+    }
+}
+
+/// Epochs are numbered by the clock, so that a journal restored from a backup
+/// does not give a number out twice. They always go up, also when the clock
+/// does not.
+fn next_epoch(last: u64) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    now.max(last + 1)
+}
+
+fn set_nonblocking(fd: &impl AsFd) -> std::io::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+fn error(message: &str) -> Value {
+    json!({"error": {"message": message}})
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("start a thread");
+}

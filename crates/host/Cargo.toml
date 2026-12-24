@@ -1,0 +1,24 @@
+[package]
+name = "pi-host"
+version = "0.1.0"
+description = "Session host for Pi: keeps Pi running, journals everything it says, and serves clients"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pi-host"
+path = "src/main.rs"
+
+[dependencies]
+nix = { version = "0.32", features = ["fs", "poll", "process", "signal", "socket", "user"] }
+pi-rpc = { path = "../pi-rpc" }
+pi-session-protocol = { path = "../../protocol/rust" }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+serde_json.workspace = true
+signal-hook = "0.4"
+thiserror.workspace = true
+
+[dev-dependencies]
+fake-pi = { path = "../../protocol/fake-pi" }
+host-conformance = { path = "../../protocol/conformance" }

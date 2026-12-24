@@ -1,6 +1,7 @@
 //! Finding the `pi` executable.
 
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Pi was not found in any of the places [`find_pi`] looks.
@@ -17,14 +18,19 @@ pub struct PiNotFound;
 /// Apps started from the macOS Finder get a minimal `PATH`, which is why the
 /// installer location is checked explicitly.
 pub fn find_pi() -> Result<PathBuf, PiNotFound> {
-    if let Some(path) = env::var_os("PI_BIN")
+    find_pi_in(|name| env::var_os(name))
+}
+
+/// [`find_pi`] with another environment than this process's own.
+pub fn find_pi_in(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, PiNotFound> {
+    if let Some(path) = var("PI_BIN")
         .map(PathBuf::from)
         .filter(|p| is_executable(p))
     {
         return Ok(path);
     }
     let exe = if cfg!(windows) { "pi.cmd" } else { "pi" };
-    if let Some(paths) = env::var_os("PATH") {
+    if let Some(paths) = var("PATH") {
         for dir in env::split_paths(&paths) {
             let candidate = dir.join(exe);
             if is_executable(&candidate) {
@@ -32,7 +38,8 @@ pub fn find_pi() -> Result<PathBuf, PiNotFound> {
             }
         }
     }
-    if let Some(home) = home_dir() {
+    let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    if let Some(home) = home {
         let candidate = home.join(".pi").join("agent").join("bin").join(exe);
         if is_executable(&candidate) {
             return Ok(candidate);

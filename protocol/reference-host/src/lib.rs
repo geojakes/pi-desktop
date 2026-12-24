@@ -26,17 +26,21 @@
 //!   up; commands that wait keep their arrival order.
 //! - Pi's dialog requests become numbered `dialog` messages with host ids.
 //!   The first valid answer wins; every client then gets `dialogClosed`.
-//!   When Pi exits, open dialogs close with reason `piExited`.
+//!   When Pi exits, open dialogs close with reason `piExited`. A dialog
+//!   closes as `timedOut` when its own timeout passes, and as `withdrawn`
+//!   when pi-host's guard extension reports (as a status under a reserved
+//!   key, which clients never see) that Pi has closed it. From an `abort`
+//!   until Pi's response to it, every dialog is `cancelled`.
 //! - When Pi exits unexpectedly, the host starts it again in a new epoch,
 //!   with back-off, and gives up (`failed`) after too many crashes in a
 //!   minute. Sequence numbers keep counting across epochs. After `failed`,
 //!   a command resets the crash count and starts Pi again.
 //! - With an idle timeout set, the host stops Pi (`stopped`) once it has
-//!   been idle that long with no open dialog; the next command starts it in
+//!   been idle that long with no open dialog and no unanswered command; the next command starts it in
 //!   a new epoch. The session counts as working, not idle, while Pi runs a
 //!   prompt or compacts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -50,6 +54,12 @@ use pi_session_protocol::{self as proto, ClientMessage, PiCommand, Status};
 use serde_json::{Value, json};
 
 pub const HOST_NAME: &str = concat!("reference-host ", env!("CARGO_PKG_VERSION"));
+
+/// The status key under which pi-host's guard extension reports that Pi has
+/// no open dialog any more.
+const DIALOGS_KEY: &str = "pi-host:dialogs";
+/// A report this close to a dialog's timeout means that it timed out.
+const TIMEOUT_SLACK: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -82,6 +92,8 @@ impl Config {
 
 struct OpenDialog {
     pi_id: String,
+    /// When its own timeout passes.
+    times_out: Option<Instant>,
     method: String,
     /// A select dialog's options.
     options: Vec<String>,
@@ -108,6 +120,10 @@ struct State {
     agent_running: bool,
     /// Between compaction_start and compaction_end.
     compacting: bool,
+    /// Commands that Pi has not answered yet, by host id.
+    unanswered: HashSet<String>,
+    /// Pi has not answered an `abort` yet.
+    aborting: bool,
     /// A command arrived while the idle stop was in progress: start Pi again
     /// once it has exited.
     restart_after_stop: bool,
@@ -155,6 +171,8 @@ impl Host {
                 epoch_starts: Vec::new(),
                 agent_running: false,
                 compacting: false,
+                unanswered: HashSet::new(),
+                aborting: false,
                 restart_after_stop: false,
                 next_ticket: 0,
                 now_serving: 0,
@@ -194,6 +212,10 @@ impl Host {
         {
             let host = self.clone();
             thread::spawn(move || host.supervise());
+        }
+        {
+            let host = self.clone();
+            thread::spawn(move || host.watch_dialogs());
         }
         if self.config.idle_timeout.is_some() {
             let host = self.clone();
@@ -276,6 +298,8 @@ impl Host {
             st.pi_child = None;
             st.agent_running = false;
             st.compacting = false;
+            st.unanswered.clear();
+            st.aborting = false;
             if st.stopping {
                 st.stopping = false;
                 self.set_status(&mut st, Status::Stopped);
@@ -408,10 +432,15 @@ impl Host {
                 .to_owned();
             let (seq, line) = self.emit(&mut st, ("dialog", Value::Object(dialog)));
             let epoch = st.epoch;
+            let timeout = record.get("timeout").and_then(Value::as_u64);
+            let times_out = timeout
+                .filter(|ms| *ms > 0)
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
             st.dialogs.push((
-                id,
+                id.clone(),
                 OpenDialog {
                     pi_id,
+                    times_out,
                     method: method.to_owned(),
                     options: record
                         .get("options")
@@ -427,7 +456,29 @@ impl Host {
                     seq,
                 },
             ));
+            if st.aborting {
+                self.cancel_dialogs(&mut st, |_| Some("cancelled"));
+            }
             return;
+        }
+        if method == "setStatus" && record["statusKey"] == DIALOGS_KEY {
+            // Pi's report and the timer below come together when a dialog
+            // times out.
+            let soon = Instant::now() + TIMEOUT_SLACK;
+            self.cancel_dialogs(&mut st, |d| match d.times_out {
+                Some(at) if at <= soon => Some("timedOut"),
+                _ => Some("withdrawn"),
+            });
+            return;
+        }
+        if kind == "response"
+            && let Some(id) = record["id"].as_str()
+            && st.unanswered.remove(id)
+        {
+            st.last_activity = Instant::now();
+            if record["command"] == "abort" {
+                st.aborting = false;
+            }
         }
         match kind {
             "agent_start" => st.agent_running = true,
@@ -446,6 +497,34 @@ impl Host {
         st.last_activity = Instant::now();
         if !st.agent_running && !st.compacting {
             self.set_status(&mut st, Status::Idle);
+        }
+    }
+
+    /// Closes the open dialogs for which `reason` gives a reason, and tells
+    /// Pi, which ignores that for a dialog it has already dropped.
+    fn cancel_dialogs(&self, st: &mut State, reason: impl Fn(&OpenDialog) -> Option<&'static str>) {
+        for (id, dialog) in std::mem::take(&mut st.dialogs) {
+            let Some(reason) = reason(&dialog) else {
+                st.dialogs.push((id, dialog));
+                continue;
+            };
+            let response =
+                json!({"type": "extension_ui_response", "id": dialog.pi_id, "cancelled": true});
+            self.write_to_pi(st, &response);
+            st.last_activity = Instant::now();
+            self.emit(st, ("dialogClosed", json!({"id": id, "reason": reason})));
+        }
+    }
+
+    fn watch_dialogs(&self) {
+        loop {
+            thread::sleep(Duration::from_millis(25));
+            let now = Instant::now();
+            self.cancel_dialogs(&mut self.lock(), |d| {
+                d.times_out
+                    .is_some_and(|at| at <= now)
+                    .then_some("timedOut")
+            });
         }
     }
 
@@ -483,6 +562,7 @@ impl Host {
             let mut st = self.lock();
             if st.status == Status::Idle
                 && st.dialogs.is_empty()
+                && st.unanswered.is_empty()
                 && !st.stopping
                 && st.last_activity.elapsed() >= timeout
             {
@@ -605,11 +685,12 @@ impl Host {
         if epoch == 0 && seq == 0 {
             return (1, false); // A client with no cache.
         }
-        if seq > st.seq {
-            return from_scratch;
-        }
         if epoch == st.epoch {
-            return (seq + 1, false);
+            return if seq <= st.seq {
+                (seq + 1, false)
+            } else {
+                from_scratch
+            };
         }
         if !st.epoch_starts.iter().any(|(e, _)| *e == epoch) {
             return from_scratch;
@@ -621,8 +702,8 @@ impl Host {
             .epoch_starts
             .iter()
             .find(|(e, _)| *e > epoch)
-            .map_or(u64::MAX, |(_, s)| *s);
-        ((seq + 1).min(next_start), false)
+            .map_or(st.seq + 1, |(_, s)| *s);
+        (seq.saturating_add(1).min(next_start), false)
     }
 
     fn resume(&self, conn: u64, tx: &Sender<String>, journal: &str, epoch: u64, seq: u64) {
@@ -712,6 +793,8 @@ impl Host {
                 // it (or exit, which the client sees): acknowledge it rather
                 // than invite a retry that could run it twice.
                 if self.write_to_pi(&mut st, &value) {
+                    st.unanswered.insert(id);
+                    st.aborting |= kind == "abort";
                     ack
                 } else {
                     refuse("unavailable", "could not write to Pi".into())
@@ -728,6 +811,9 @@ impl Host {
             st.keys.insert(slot, (Some(line.clone()), now));
         }
         let _ = tx.send(line);
+        if st.aborting {
+            self.cancel_dialogs(&mut st, |_| Some("cancelled"));
+        }
     }
 
     /// Makes sure Pi is up for a command: starts it again if it was stopped

@@ -35,8 +35,36 @@ pub const RECORDINGS: &[(&str, &str)] = &[
         "dialog-select",
         include_str!("../../recordings/dialog-select.jsonl"),
     ),
+    (
+        "dialog-timeout",
+        include_str!("../../recordings/dialog-timeout.jsonl"),
+    ),
+    (
+        "dialog-withdraw",
+        include_str!("../../recordings/dialog-withdraw.jsonl"),
+    ),
+    (
+        "dialog-overlap",
+        include_str!("../../recordings/dialog-overlap.jsonl"),
+    ),
+    (
+        "dialog-abort",
+        include_str!("../../recordings/dialog-abort.jsonl"),
+    ),
+    (
+        "dialog-command",
+        include_str!("../../recordings/dialog-command.jsonl"),
+    ),
+    (
+        "user-bash",
+        include_str!("../../recordings/user-bash.jsonl"),
+    ),
     ("steer", include_str!("../../recordings/steer.jsonl")),
 ];
+
+/// The status key under which pi-host's guard extension reports that Pi has
+/// no open dialog any more.
+pub const DIALOGS_KEY: &str = "pi-host:dialogs";
 
 /// The exit code Fake Pi uses when a dialog answer does not match the
 /// recording: wrong id, an answer to no open dialog, or a different answer.

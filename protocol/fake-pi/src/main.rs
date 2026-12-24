@@ -24,17 +24,22 @@
 //! Answering a dialog: the answer must have the id of an open dialog request
 //! and the same `confirmed`, `value` and `cancelled` as the recorded answer.
 //! Otherwise Fake Pi writes why to stderr and exits with code 3
-//! (`EXIT_WRONG_ANSWER`), which a host sees as a crash. A command the recording has no
+//! (`EXIT_WRONG_ANSWER`), which a host sees as a crash. Like real Pi, it
+//! ignores a `cancelled` answer to a dialog that has timed out or that the
+//! guard extension's report has closed. A command the recording has no
 //! answer for gets `success: false`, except `get_state`, which gets a
 //! minimal idle state.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use fake_pi::{EXIT_WRONG_ANSWER, Output, Recording, Segment, answer_mismatch, rewrite_id};
+use fake_pi::{
+    DIALOGS_KEY, EXIT_WRONG_ANSWER, Output, Recording, Segment, answer_mismatch, rewrite_id,
+};
 use serde_json::{Map, Value, json};
 
 struct Options {
@@ -135,8 +140,13 @@ struct Player {
     options: Options,
     written: u64,
     bad_line_done: bool,
-    /// Ids of dialog requests written and not answered yet.
-    open_dialogs: Vec<String>,
+    /// Dialog requests written and not answered yet, and when each times out.
+    open_dialogs: Vec<(String, Option<Instant>)>,
+    /// Ids of dialogs that closed without an answer.
+    gone_dialogs: Vec<String>,
+    /// The live id for each recorded command id. An answer can come later,
+    /// after other commands.
+    ids: HashMap<String, Option<String>>,
     stdout: std::io::Stdout,
 }
 
@@ -149,7 +159,13 @@ impl Player {
             )
             && let Some(id) = record["id"].as_str()
         {
-            self.open_dialogs.push(id.to_owned());
+            let timeout = record["timeout"].as_u64().map(Duration::from_millis);
+            self.open_dialogs
+                .push((id.to_owned(), timeout.map(|t| Instant::now() + t)));
+        }
+        if record["statusKey"] == DIALOGS_KEY {
+            let closed = self.open_dialogs.drain(..).map(|(id, _)| id);
+            self.gone_dialogs.extend(closed);
         }
         let mut out = self.stdout.lock();
         let _ = writeln!(out, "{}", serde_json::to_string(record).unwrap());
@@ -216,6 +232,9 @@ impl Player {
             .get("id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if let Some(id) = recorded_id {
+            self.ids.insert(id, live_id.map(str::to_owned));
+        }
         for (delay, output) in segment.output {
             if self.options.speed > 0.0 && delay > 0 {
                 thread::sleep(Duration::from_secs_f64(
@@ -224,10 +243,10 @@ impl Player {
             }
             match output {
                 Output::Record(record) => {
-                    let record = if segment.command["type"] == "extension_ui_response" {
-                        record
-                    } else {
-                        rewrite_id(record, recorded_id.as_deref(), live_id)
+                    let recorded = record["id"].as_str().map(str::to_owned);
+                    let record = match recorded.as_ref().and_then(|id| self.ids.get(id)) {
+                        Some(live) => rewrite_id(record, recorded.as_deref(), live.as_deref()),
+                        None => record,
                     };
                     self.write_record(&record);
                 }
@@ -244,16 +263,25 @@ impl Player {
             .to_owned();
         let live_id = command.get("id").and_then(Value::as_str).map(str::to_owned);
         if kind == "extension_ui_response" {
+            let now = Instant::now();
+            let timed_out = |d: &mut (String, Option<Instant>)| d.1.is_some_and(|at| at <= now);
+            let timed_out = self.open_dialogs.extract_if(.., timed_out);
+            self.gone_dialogs.extend(timed_out.map(|(id, _)| id));
+            let id = live_id.as_deref().unwrap_or_default();
+            if command.get("cancelled") == Some(&json!(true))
+                && self.gone_dialogs.iter().any(|d| d == id)
+            {
+                return;
+            }
+            let open: Vec<String> = self.open_dialogs.iter().map(|d| d.0.clone()).collect();
             let segment = self.find(&kind);
-            if let Some(why) = answer_mismatch(
-                &command,
-                segment.as_ref().map(|s| &s.command),
-                &self.open_dialogs,
-            ) {
+            if let Some(why) =
+                answer_mismatch(&command, segment.as_ref().map(|s| &s.command), &open)
+            {
                 eprintln!("fake-pi: wrong dialog answer: {why}");
                 std::process::exit(EXIT_WRONG_ANSWER);
             }
-            self.open_dialogs.retain(|d| Some(d) != live_id.as_ref());
+            self.open_dialogs.retain(|d| d.0 != id);
             self.play(segment.expect("checked above"), None);
             return;
         }
@@ -303,6 +331,8 @@ fn main() {
         written: 0,
         bad_line_done: false,
         open_dialogs: Vec::new(),
+        gone_dialogs: Vec::new(),
+        ids: HashMap::new(),
         stdout: std::io::stdout(),
     };
     player.maybe_crash(); // --crash-after 0 crashes at start.

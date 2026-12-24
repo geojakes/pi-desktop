@@ -15,7 +15,7 @@ cargo run --release -p pi-desktop -- ~/some/project
 
 The folder argument is where Pi runs. Without it, the app uses the current folder.
 
-**Or build the app bundle:** `./scripts/macos-app.sh` makes `target/macos/Pi Desktop.app`. Every CI run on a pull request also uploads it as the `pi-desktop-macos` artifact (a zip). The app is signed ad hoc, not notarized, so the first time, right-click it and choose **Open**. Started from Finder, it opens in your home folder; use **Change folder** to pick a project.
+**Or build the app bundle:** `./scripts/macos-app.sh` makes `target/macos/Pi Desktop.app`. Every CI run on a pull request also uploads it as the `pi-desktop-macos` artifact (a zip). The app is signed ad hoc, not notarized, so macOS blocks it the first time. Open it once, then go to **System Settings > Privacy & Security** and choose **Open Anyway**. Started from Finder, it opens in your home folder; use **Change folder** to pick a project.
 
 **What to check:**
 
@@ -30,7 +30,7 @@ The folder argument is where Pi runs. Without it, the app uses the current folde
 
 If Pi is not found, the app says so. It looks at `PI_BIN`, then `pi` on the `PATH` your interactive login shell sets up (`$SHELL -i -l`), then `~/.pi/agent/bin/pi`.
 
-What it does not do yet: keep sessions, show a sidebar, answer extension dialogs (it cancels them and says so), or keep running when the window closes. Those come in L1 with pi-host.
+What it does not do yet: keep sessions, show a sidebar, answer extension dialogs (it cancels them and says so), or keep running when the window closes. Those come later in L1, when the app moves to pi-host.
 
 This is how the app looked in a Linux check (Xvfb) with real Pi 1.10.0 and a mock model, mid-reply and done. Steps 4 and 6 were checked the same way.
 
@@ -44,12 +44,13 @@ This is how the app looked in a Linux check (Xvfb) with real Pi 1.10.0 and a moc
 cargo test --workspace
 ```
 
-This runs, in about ten seconds after the first build:
+This runs, in under a minute after the first build:
 
 - the protocol schema checks and the generated Rust types;
-- Fake Pi playing the eleven recordings of real Pi sessions;
+- Fake Pi playing the seventeen recordings of real Pi sessions;
 - `pi-rpc` and the app's chat model against Fake Pi: "list the files here" with its tool call, an extension dialog, a model error, a Pi crash, a Pi that ignores a closed stdin, and a U+2028 character inside a record;
-- the host conformance suite (35 cases) against the reference host.
+- the host conformance suite (44 cases) against the reference host and against pi-host;
+- what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 
