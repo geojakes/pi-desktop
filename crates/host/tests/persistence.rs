@@ -56,6 +56,14 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Reads a file that a test script writes under another name and then
+/// renames. The host reports idle once Pi's process exists, which can be
+/// before that process has run its first line.
+fn read_written(path: &Path) -> String {
+    wait_until("the script writes its file", || path.exists());
+    std::fs::read_to_string(path).unwrap()
+}
+
 fn alive(pid: &str) -> bool {
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p", pid])
@@ -73,7 +81,7 @@ fn traced_pi(dir: &Path) -> PathBuf {
         dir,
         "pi",
         &format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] || echo $$ > '{}/pi.pid'\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n[ \"$1\" = --version ] || {{ echo $$ > '{0}/pid.new'; mv '{0}/pid.new' '{0}/pi.pid'; }}\nexec '{1}' \"$@\"\n",
             dir.display(),
             fake.display()
         ),
@@ -210,7 +218,7 @@ fn a_pi_left_behind_by_a_dead_host_is_stopped_first() {
         &Launch::recording("chat").fake("EXIT_DELAY_MS", "60000"),
     );
     join_idle(&host, "a");
-    let old = std::fs::read_to_string(dir.join("pi.pid")).unwrap();
+    let old = read_written(&dir.join("pi.pid"));
     let dir = host.crash();
     assert!(alive(old.trim()));
     let host = h.start_in(dir, &Launch::recording("chat"));
@@ -225,7 +233,7 @@ fn sigterm_stops_pi_and_tells_clients() {
     h.fake_pi = traced_pi(&dir);
     let mut host = h.start_in(dir.clone(), &Launch::recording("chat"));
     let (mut a, _) = join_idle(&host, "a");
-    let pi = std::fs::read_to_string(dir.join("pi.pid")).unwrap();
+    let pi = read_written(&dir.join("pi.pid"));
     let pid = host.pid().to_string();
     assert!(Command::new("kill").arg(pid).status().unwrap().success());
     a.until_status("stopped");
@@ -290,7 +298,7 @@ fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
         &dir,
         "pi",
         &format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] || {{ printf '%s\\n' \"$@\" > args; env > env; }}\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n[ \"$1\" = --version ] || {{ env > env; printf '%s\\n' \"$@\" > args.new; mv args.new args; }}\nexec '{}' \"$@\"\n",
             fake.display()
         ),
     );
@@ -308,8 +316,7 @@ fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
     };
     let host = start(dir.clone());
     join_idle(&host, "a");
-    wait_until("Pi starts", || dir.join("env").exists());
-    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    let args = read_written(&dir.join("args"));
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(args[..3], ["--mode", "rpc", "-e"]);
     let guard = std::fs::read_to_string(args[3]).unwrap();
@@ -327,7 +334,7 @@ fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
     std::fs::remove_file(dir.join("args")).unwrap();
     let host = start(host.crash());
     join_idle(&host, "a");
-    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    let args = read_written(&dir.join("args"));
     assert_eq!(args.lines().nth(7), Some(session.as_str()));
 }
 
