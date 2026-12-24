@@ -132,6 +132,30 @@ fn dotted(v: [u64; 3]) -> String {
     v.map(|n| n.to_string()).join(".")
 }
 
+/// Finds `pi`: the `PI_BIN` variable, then `pi` on the `PATH`, then the
+/// official installer's launcher.
+pub fn find_pi(env: &Env) -> Result<PathBuf, String> {
+    let set = |name: &str| env.get(name).filter(|v| !v.is_empty());
+    let on_path = set("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(path))
+        .map(|dir| dir.join("pi"));
+    let installed = set("HOME").map(|home| Path::new(home).join(".pi/agent/bin/pi"));
+    set("PI_BIN")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(on_path)
+        .chain(installed)
+        .find(|p| is_executable(p))
+        .ok_or_else(|| "Pi is not installed. Get it from https://pi.dev.".into())
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// The Pi that would run, and the environment it gets.
 pub struct Found {
     pub env: Env,
@@ -148,9 +172,7 @@ impl Found {
         let env = environment(login_env);
         let pi = match pi_bin {
             Some(pi) => Ok(pi.to_owned()),
-            None => {
-                pi_rpc::find_pi_in(|name| env.get(name).map(Into::into)).map_err(|e| e.to_string())
-            }
+            None => find_pi(&env),
         };
         let file = pi.as_deref().ok().and_then(file_id);
         let version = pi.clone().and_then(|pi| pi_version(&pi, &env));

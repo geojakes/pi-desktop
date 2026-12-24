@@ -18,6 +18,7 @@ fn main() {
 
 #[cfg(unix)]
 mod unix {
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -32,7 +33,7 @@ mod unix {
     use signal_hook::iterator::Signals;
 
     const USAGE: &str = "\
-usage: pi-host start --home DIR [--launch-agent LABEL] [-- SERVE_OPTIONS...]
+usage: pi-host start --home DIR [--launch-agent LABEL] [--any-build] [-- SERVE_OPTIONS...]
        pi-host serve --home DIR [options] [-- PI_ARGS...]
        pi-host session --journal FILE --socket PATH [options] [-- PI_ARGS...]
        pi-host check [--login-env]
@@ -41,6 +42,7 @@ start: makes sure that `pi-host serve` runs in the background, and prints, as
 JSON, where it listens.
   --home DIR            where the sessions are kept
   --launch-agent LABEL  on macOS, run it as this launch agent
+  --any-build           do not replace a running pi-host of another build
 
 serve: runs all of a user's sessions and serves the session API on a Unix
 socket (default: host.sock in the home folder).
@@ -69,6 +71,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
     struct Options {
         home: Option<PathBuf>,
         launch_agent: Option<String>,
+        any_build: bool,
         journal: Option<PathBuf>,
         socket: Option<PathBuf>,
         pi_bin: Option<PathBuf>,
@@ -99,6 +102,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 let options = start::Options {
                     home: o.home.unwrap_or_else(|| usage("--home is required")),
                     launch_agent: o.launch_agent,
+                    any_build: o.any_build,
                     serve_args: o.rest,
                 };
                 match start::start(&options) {
@@ -143,6 +147,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
             match arg.as_str() {
                 "--home" => o.home = Some(value().into()),
                 "--launch-agent" => o.launch_agent = Some(value()),
+                "--any-build" => o.any_build = true,
                 "--journal" => o.journal = Some(value().into()),
                 "--socket" => o.socket = Some(value().into()),
                 "--pi-bin" => o.pi_bin = Some(value().into()),
@@ -175,7 +180,11 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         let mut signals = Signals::new([SIGTERM, SIGINT])?;
 
         // One host per folder. A retiring one takes a moment to go.
-        let lock = std::fs::File::create(home.join("host.lock"))?;
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.join("host.lock"))?;
         let deadline = std::time::Instant::now() + TAKEOVER_WAIT;
         while let Err(e) = lock.try_lock() {
             if std::time::Instant::now() > deadline {
@@ -183,6 +192,9 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        // For people who look for the process.
+        lock.set_len(0)?;
+        writeln!(&lock, "{}", std::process::id())?;
         let listener = serve::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
         let manager = Manager::new(manager::Options {
             home,

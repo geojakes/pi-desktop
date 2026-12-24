@@ -31,6 +31,10 @@ pub struct Options {
     /// On macOS, the label of the launch agent that runs the host. Without
     /// one, the host is started as an ordinary background process.
     pub launch_agent: Option<String>,
+    /// Leave a host of another build alone. For an app that finds its host
+    /// gone: if two versions of the app were open, each would replace the
+    /// other's host for ever.
+    pub any_build: bool,
     /// Options for `pi-host serve`.
     pub serve_args: Vec<String>,
 }
@@ -71,7 +75,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
     let program = fs::read(&me).map_err(|e| at(&me, e))?;
     let build = build_id(&program);
     if let Some(running) = ask::<HostInfo>(&socket, "GET", "/host") {
-        if running.build == build {
+        if running.build == build || o.any_build {
             return Ok(json!({"socket": socket, "outdated": false}));
         }
         let retired = ask::<Retired>(&socket, "POST", "/host/retire").is_some_and(|r| r.retired);
@@ -106,7 +110,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
     }
 
     let deadline = Instant::now() + START_WAIT;
-    while ask::<HostInfo>(&socket, "GET", "/host").is_none_or(|h| h.build != build) {
+    while ask::<HostInfo>(&socket, "GET", "/host").is_none() {
         if Instant::now() > deadline {
             return Err(format!(
                 "pi-host did not start. The end of {}:\n{}",

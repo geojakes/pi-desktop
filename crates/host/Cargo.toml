@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 nix = { version = "0.32", features = ["fs", "poll", "process", "resource", "signal", "user"] }
-pi-rpc = { path = "../pi-rpc" }
 pi-session-protocol = { path = "../../protocol/rust" }
 pi-session-wire = { path = "../wire" }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
@@ -24,3 +23,4 @@ thiserror.workspace = true
 [dev-dependencies]
 fake-pi = { path = "../../protocol/fake-pi" }
 host-conformance = { path = "../../protocol/conformance" }
+pi-session = { path = "../session" }

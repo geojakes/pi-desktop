@@ -5304,7 +5304,9 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "gpui-kit",
- "pi-rpc",
+ "pi-session",
+ "pi-session-protocol",
+ "serde_json",
 ]
 
 [[package]]
@@ -5314,7 +5316,7 @@ dependencies = [
  "fake-pi",
  "host-conformance",
  "nix",
- "pi-rpc",
+ "pi-session",
  "pi-session-protocol",
  "pi-session-wire",
  "rusqlite",
@@ -5325,20 +5327,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-rpc"
-version = "0.1.0"
-dependencies = [
- "fake-pi",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "pi-session"
 version = "0.1.0"
 dependencies = [
- "pi-rpc",
  "pi-session-protocol",
  "pi-session-wire",
  "serde",

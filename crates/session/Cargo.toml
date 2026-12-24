@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-pi-rpc = { path = "../pi-rpc" }
 pi-session-protocol = { path = "../../protocol/rust" }
 pi-session-wire = { path = "../wire" }
 serde.workspace = true

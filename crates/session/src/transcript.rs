@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::protocol::{AssistantEvent, Event};
+use crate::events::{AssistantEvent, Event};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssistantBlock {
@@ -25,6 +25,8 @@ pub enum ToolStatus {
     Running,
     Done,
     Failed,
+    /// Pi went away before the tool was done.
+    CutOff,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +42,14 @@ pub enum TranscriptItem {
         summary: String,
         output: String,
         status: ToolStatus,
+    },
+    /// Something an extension asked the user.
+    Question {
+        id: String,
+        title: String,
+        message: String,
+        /// How it ended; `None` while it waits for an answer.
+        outcome: Option<String>,
     },
     /// A status line, such as a retry or an error.
     Notice(String),
@@ -268,6 +278,40 @@ impl Transcript {
         true
     }
 
+    /// Pi went away: nothing that was in progress will be finished. Returns
+    /// whether a turn was running.
+    pub fn cut_off(&mut self) -> bool {
+        self.finish_streaming();
+        for item in &mut self.items {
+            if let TranscriptItem::Tool { status, .. } = item
+                && *status == ToolStatus::Running
+            {
+                *status = ToolStatus::CutOff;
+            }
+        }
+        std::mem::take(&mut self.running)
+    }
+
+    pub fn ask(&mut self, id: &str, title: &str, message: &str) {
+        self.items.push(TranscriptItem::Question {
+            id: id.into(),
+            title: title.into(),
+            message: message.into(),
+            outcome: None,
+        });
+    }
+
+    pub fn close_question(&mut self, id: &str, how: &str) {
+        for item in self.items.iter_mut().rev() {
+            if let TranscriptItem::Question { id: q, outcome, .. } = item
+                && q == id
+            {
+                *outcome = Some(how.into());
+                return;
+            }
+        }
+    }
+
     fn finish_streaming(&mut self) {
         for item in &mut self.items {
             if let TranscriptItem::Assistant { streaming, .. } = item {
@@ -392,16 +436,10 @@ fn summarize_args(tool: &str, args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Incoming, parse_record};
 
     fn apply_all(t: &mut Transcript, records: &[&str]) {
         for r in records {
-            match parse_record(r) {
-                Incoming::Event(e) => {
-                    t.apply(&e);
-                }
-                other => panic!("not an event: {other:?}"),
-            }
+            t.apply(&serde_json::from_str::<Value>(r).unwrap().into());
         }
     }
 

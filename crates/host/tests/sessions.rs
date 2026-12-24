@@ -1,0 +1,659 @@
+//! The app's way to its sessions: pi-host started in the background, many
+//! sessions behind the session API, and `SessionClient` on the other end.
+
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use host_conformance::scratch_dir;
+use pi_session::{
+    ApiFailure, Chat, Connection, Host, SessionClient, Starter, ToolStatus, TranscriptItem, Update,
+};
+use pi_session_protocol::{Answer, CreateSession, SessionInfo, Status};
+use serde_json::json;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A folder with everything one user has: a home for pi-host, projects, and
+/// a `pi` that plays recordings.
+struct Desk {
+    dir: PathBuf,
+    /// Checked with `Desk::host_pid`, and stopped in the end.
+    starter: Starter,
+}
+
+impl Desk {
+    /// `play` is the recording that each project's Pi plays, by the
+    /// project's name.
+    fn new(play: &[(&str, &str)]) -> Self {
+        let dir = scratch_dir().canonicalize().unwrap();
+        for (project, recording) in play {
+            std::fs::create_dir(dir.join(project)).unwrap();
+            std::fs::write(dir.join(project).join("recording"), recording).unwrap();
+        }
+        let fake = fake_pi::binary_path().unwrap();
+        // Writes its arguments and process id beside the project.
+        let script = format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = --version ] && {{ echo 1.10.0; exit; }}\n\
+             echo \"$$ $*\" >> \"$PWD.log\"\n\
+             read -r FAKE_PI_RECORDING FAKE_PI_SPEED < recording\n\
+             export FAKE_PI_RECORDING FAKE_PI_SPEED\n\
+             exec '{}' \"$@\"\n",
+            fake.display()
+        );
+        let pi = dir.join("pi");
+        std::fs::write(&pi, script).unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let starter = Starter {
+            pi_host: env!("CARGO_BIN_EXE_pi-host").into(),
+            home: dir.join("home"),
+            launch_agent: None,
+            serve_args: vec!["--pi-bin".into(), pi.display().to_string()],
+        };
+        Self { dir, starter }
+    }
+
+    fn host(&self) -> Host {
+        Host::start(self.starter.clone()).unwrap()
+    }
+
+    fn host_pid(&self) -> String {
+        let text = std::fs::read_to_string(self.starter.home.join("host.lock")).unwrap();
+        text.trim().to_owned()
+    }
+
+    fn kill_host(&self) -> String {
+        let pid = self.host_pid();
+        kill("-KILL", &pid);
+        wait_until("the host is gone", || !alive(&pid));
+        pid
+    }
+
+    /// The arguments of every Pi started in a project, with its process id
+    /// first.
+    fn pis(&self, project: &str) -> Vec<String> {
+        let log = self.dir.join(format!("{project}.log"));
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn request(&self, project: &str, key: &str, trust: Option<bool>) -> CreateSession {
+        let folder = self.dir.join(project);
+        CreateSession {
+            trust,
+            ..serde_json::from_value(json!({"key": key, "workspace": {"folder": folder}})).unwrap()
+        }
+    }
+
+    fn create(&self, host: &Host, project: &str) -> SessionInfo {
+        host.create(&self.request(project, project, None)).unwrap()
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.starter.home.join("host.lock")) {
+            kill("-TERM", pid.trim());
+            let deadline = Instant::now() + PATIENCE;
+            while alive(pid.trim()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.starter.home.join("host.log"));
+            eprintln!("--- host.log\n{}", log.unwrap_or_default());
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn kill(signal: &str, pid: &str) {
+    assert!(pid.parse::<i32>().is_ok_and(|p| p > 1), "{pid:?}");
+    let _ = Command::new("kill").args([signal, pid]).status();
+}
+
+fn alive(pid: &str) -> bool {
+    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let stat = String::from_utf8_lossy(&ps.unwrap().stdout)
+        .trim()
+        .to_owned();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// A window on a session, as the app has one.
+struct Window {
+    client: SessionClient,
+    updates: Receiver<Update>,
+    chat: Chat,
+    /// The numbered messages since the last reset, as JSON.
+    seen: Vec<serde_json::Value>,
+}
+
+impl Window {
+    fn open(host: &Host, session: &SessionInfo) -> Self {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let name = format!("w-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let (tx, updates) = channel();
+        let client = SessionClient::connect(host.clone(), &session.id, &name, move |u| {
+            let _ = tx.send(u);
+        });
+        Self {
+            client,
+            updates,
+            chat: Chat::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Chat) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(&self.chat) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let update = self
+                .updates
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("timed out waiting: {what}\n{:#?}", self.chat));
+            match &update {
+                Update::Reset => self.seen.clear(),
+                Update::Message(m) => self.seen.push(serde_json::to_value(m).unwrap()),
+                _ => {}
+            }
+            self.chat.apply(update);
+        }
+    }
+
+    fn prompt(&mut self, text: &str) {
+        let key = self.client.send(json!({"type": "prompt", "message": text}));
+        self.chat.prompt_sent(key, text.into());
+    }
+
+    /// Sends a prompt and waits until Pi is done.
+    fn ask(&mut self, text: &str) {
+        self.until("the session is loaded", |c| c.loaded);
+        self.prompt(text);
+        self.until("Pi is done", |c| {
+            !c.is_working() && c.status == Status::Idle
+        });
+    }
+
+    fn confirm(&mut self, yes: bool) {
+        let id = self.chat.questions[0].dialog.id.clone();
+        self.client.answer(Answer {
+            dialog: id.clone(),
+            confirmed: Some(yes),
+            value: None,
+            cancelled: None,
+        });
+        self.chat
+            .answered(&id, if yes { "Yes" } else { "No" }.into());
+    }
+
+    fn has(&self, f: impl Fn(&TranscriptItem) -> bool) -> bool {
+        self.chat.transcript.items.iter().any(f)
+    }
+}
+
+fn is_notice(item: &TranscriptItem, text: &str) -> bool {
+    matches!(item, TranscriptItem::Notice(n) if n.contains(text))
+}
+
+/// Every message but the deltas, which go once a turn is over.
+fn lasting(seen: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    host_conformance::lasting(seen)
+}
+
+#[test]
+fn quitting_the_app_leaves_the_session_running() {
+    let desk = Desk::new(&[("app", "tool-call 1")]);
+    let host = desk.host();
+    let pid = desk.host_pid();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("list the files here");
+    w.until("the turn starts", |c| c.transcript.running);
+    let journaled = w.seen.clone();
+    drop(w);
+
+    // The app starts again. It finds the same host, and the finished turn.
+    let host = desk.host();
+    assert_eq!(desk.host_pid(), pid);
+    wait_until("the turn ends without a client", || {
+        host.sessions().unwrap()[0].status == Status::Idle
+    });
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    assert_eq!(
+        lasting(&w.seen)[..lasting(&journaled).len()],
+        lasting(&journaled)
+    );
+    let items = &w.chat.transcript.items;
+    assert_eq!(items[0], TranscriptItem::User("list the files here".into()));
+    assert!(w.has(
+        |i| matches!(i, TranscriptItem::Tool { name, status: ToolStatus::Done, output, .. }
+            if name == "bash" && output.contains("README.md"))
+    ));
+    assert!(matches!(
+        items.last(),
+        Some(TranscriptItem::Assistant {
+            streaming: false,
+            ..
+        })
+    ));
+    assert_eq!(desk.pis("app").len(), 1, "the same Pi all along");
+    // No terminal session: Pi's file is in the app's own folder.
+    let args = &desk.pis("app")[0];
+    let own = format!("sessions/{}/pi", *session.id);
+    assert!(args.contains("--session-dir") && args.contains(&own));
+}
+
+#[test]
+fn a_window_survives_the_death_of_the_host() {
+    let desk = Desk::new(&[("app", "chat 6")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Say hello");
+    w.until("the reply streams", |c| {
+        matches!(c.transcript.items.last(), Some(TranscriptItem::Assistant { blocks, .. }) if !blocks.is_empty())
+    });
+    let dead = desk.kill_host();
+
+    // The client itself starts a new host.
+    w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
+    w.until("back", |c| {
+        c.connection == Connection::Live && c.status == Status::Stopped
+    });
+    assert_ne!(desk.host_pid(), dead);
+    assert!(!w.chat.is_working());
+    assert!(w.has(|i| is_notice(i, "interrupted")), "{:#?}", w.chat);
+    wait_until("the old Pi is gone", || {
+        !alive(desk.pis("app")[0].split(' ').next().unwrap())
+    });
+
+    w.ask("Say hello");
+    let seqs: Vec<u64> = w.seen.iter().map(|m| m["seq"].as_u64().unwrap()).collect();
+    let expected: Vec<u64> = (1..=seqs.len() as u64).collect();
+    assert_eq!(seqs, expected, "nothing is missing and nothing comes twice");
+    // A window that opens now sees the same.
+    let mut late = Window::open(&host, &session);
+    late.until("loaded", |c| c.loaded);
+    assert_eq!(lasting(&late.seen), lasting(&w.seen));
+}
+
+#[test]
+fn a_prompt_sent_while_the_host_is_away_arrives_once() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.ask("Say hello");
+    desk.kill_host();
+    w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
+    w.ask("Say hello");
+    let prompts = w
+        .seen
+        .iter()
+        .filter(|m| {
+            m["record"]["type"] == "message_start" && m["record"]["message"]["role"] == "user"
+        })
+        .count();
+    assert_eq!(prompts, 2);
+}
+
+#[test]
+fn a_question_waits_for_the_next_window() {
+    let desk = Desk::new(&[("app", "dialog 0")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    drop(w);
+    let waiting = &host.sessions().unwrap()[0];
+    assert!(waiting.needs_input);
+
+    let mut w = Window::open(&host, &session);
+    w.until("the question", |c| c.loaded && !c.questions.is_empty());
+    assert_eq!(w.chat.questions.len(), 1);
+    w.confirm(true);
+    w.until("Pi is done", |c| c.status == Status::Idle);
+    assert!(w.has(
+        |i| matches!(i, TranscriptItem::Question { outcome: Some(o), title, .. }
+            if o == "Yes" && title.contains("Run this command?"))
+    ));
+    assert!(!host.sessions().unwrap()[0].needs_input);
+}
+
+#[test]
+fn a_new_host_clears_up_before_anybody_looks() {
+    let desk = Desk::new(&[("app", "dialog 0")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    drop(w);
+    desk.kill_host();
+    let host = desk.host();
+    wait_until("the list is true again", || {
+        let s = &host.sessions().unwrap()[0];
+        !s.needs_input && s.status == Status::Stopped
+    });
+    let pi = desk.pis("app")[0].split(' ').next().unwrap().to_owned();
+    assert!(!alive(&pi));
+    assert_eq!(desk.pis("app").len(), 1, "looking does not start Pi");
+}
+
+#[test]
+fn sessions_in_different_folders_work_at_the_same_time() {
+    let desk = Desk::new(&[("one", "tool-call 1"), ("two", "chat 1")]);
+    let host = desk.host();
+    let (one, two) = (desk.create(&host, "one"), desk.create(&host, "two"));
+    let (mut a, mut b) = (Window::open(&host, &one), Window::open(&host, &two));
+    a.until("loaded", |c| c.loaded);
+    b.until("loaded", |c| c.loaded);
+    a.prompt("list the files here");
+    b.prompt("Say hello");
+    a.until("one runs", |c| c.transcript.running);
+    b.until("two runs", |c| c.transcript.running);
+    let busy = host.sessions().unwrap();
+    assert!(busy.iter().all(|s| s.status == Status::Working), "{busy:?}");
+    for w in [&mut a, &mut b] {
+        w.until("done", |c| c.status == Status::Idle && !c.is_working());
+    }
+    assert!(a.has(|i| matches!(i, TranscriptItem::Tool { .. })));
+    assert!(!b.has(|i| matches!(i, TranscriptItem::Tool { .. })));
+}
+
+#[test]
+fn stop_and_delete() {
+    let desk = Desk::new(&[("app", "chat 0"), ("other", "chat 8")]);
+    let host = desk.host();
+    let (app, other) = (desk.create(&host, "app"), desk.create(&host, "other"));
+    let mut w = Window::open(&host, &app);
+    w.ask("Say hello");
+    host.stop(&app.id).unwrap();
+    w.until("stopped", |c| c.status == Status::Stopped);
+    assert!(!w.has(|i| matches!(i, TranscriptItem::Notice(_))));
+    w.ask("Say hello");
+    assert_eq!(desk.pis("app").len(), 2, "the prompt started Pi again");
+
+    // Also in the middle of a turn.
+    let mut o = Window::open(&host, &other);
+    o.until("loaded", |c| c.loaded);
+    o.prompt("Say hello");
+    o.until("runs", |c| c.transcript.running);
+    let dir = desk.starter.home.join("sessions").join(&*other.id);
+    assert!(dir.join("journal.db").exists());
+    host.delete(&other.id).unwrap();
+    assert!(!dir.exists());
+    assert!(desk.dir.join("other/recording").exists());
+    let pi = desk.pis("other")[0].split(' ').next().unwrap().to_owned();
+    assert!(!alive(&pi));
+    o.until("gone", |c| matches!(c.connection, Connection::Gone(_)));
+    let left: Vec<String> = host
+        .sessions()
+        .unwrap()
+        .iter()
+        .map(|s| s.id.to_string())
+        .collect();
+    assert_eq!(left, [app.id.to_string()]);
+    let again = host.delete(&other.id).unwrap_err();
+    assert!(matches!(again, ApiFailure::Refused(p) if p.code == "notFound"));
+}
+
+#[test]
+fn making_a_session() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    let first = desk.create(&host, "app");
+    let again = desk.create(&host, "app");
+    assert_eq!(first.id, again.id, "the same key gives the same session");
+    let request = desk.request("app", "another key", None);
+    assert_ne!(host.create(&request).unwrap().id, first.id);
+    assert_eq!(host.sessions().unwrap().len(), 2);
+
+    for bad in ["nowhere", "app/recording"] {
+        let refused = host.create(&desk.request(bad, bad, None)).unwrap_err();
+        assert!(matches!(refused, ApiFailure::Refused(p) if p.code == "invalid"));
+    }
+    assert_eq!(host.sessions().unwrap().len(), 2);
+}
+
+#[test]
+fn a_folder_with_its_own_settings_needs_the_users_trust() {
+    let desk = Desk::new(&[("plain", "chat 0"), ("yes", "chat 0"), ("no", "chat 0")]);
+    for project in ["yes", "no"] {
+        std::fs::create_dir(desk.dir.join(project).join(".pi")).unwrap();
+        std::fs::write(desk.dir.join(project).join(".pi/settings.json"), "{}").unwrap();
+    }
+    let host = desk.host();
+    desk.create(&host, "plain");
+    let ApiFailure::Refused(asks) = host.create(&desk.request("yes", "y", None)).unwrap_err()
+    else {
+        panic!()
+    };
+    assert_eq!(asks.code, "trustNeeded");
+    let file = desk.dir.join("yes/.pi/settings.json");
+    assert_eq!(asks.resources, [file.display().to_string()]);
+    assert_eq!(host.sessions().unwrap().len(), 1, "nothing was made");
+
+    let yes = host.create(&desk.request("yes", "y", Some(true))).unwrap();
+    host.create(&desk.request("no", "n", Some(false))).unwrap();
+    // Asked once per folder.
+    host.create(&desk.request("yes", "y2", None)).unwrap();
+    // And remembered by a new host.
+    desk.kill_host();
+    let mut w = Window::open(&host, &yes);
+    w.ask("Say hello");
+
+    wait_until("every Pi has started", || desk.pis("yes").len() == 3);
+    let flags = |project: &str| -> Vec<&str> {
+        let pis = desk.pis(project);
+        let flag = |args: &String| {
+            let has = |f: &str| args.split(' ').any(|a| a == f);
+            match (has("--approve"), has("--no-approve")) {
+                (true, false) => "approve",
+                (false, true) => "no-approve",
+                (false, false) => "none",
+                _ => "both",
+            }
+        };
+        pis.iter().map(flag).collect()
+    };
+    assert_eq!(flags("yes"), ["approve"; 3]);
+    wait_until("the others have started", || {
+        desk.pis("no").len() == 1 && desk.pis("plain").len() == 1
+    });
+    assert_eq!(flags("no"), ["no-approve"]);
+    assert_eq!(flags("plain"), ["none"]);
+}
+
+#[test]
+fn a_session_says_why_pi_does_not_run() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.ask("Say hello");
+    host.stop(&session.id).unwrap();
+    w.until("stopped", |c| c.status == Status::Stopped);
+
+    std::fs::rename(desk.dir.join("app"), desk.dir.join("moved")).unwrap();
+    w.prompt("Say hello");
+    w.until("failed", |c| c.status == Status::Failed && !c.is_working());
+    assert!(w.has(|i| is_notice(i, "is not there any more")));
+
+    // Pi itself fails, and says something about it.
+    std::fs::rename(desk.dir.join("moved"), desk.dir.join("app")).unwrap();
+    let pi = desk.dir.join("pi");
+    let good = std::fs::read_to_string(&pi).unwrap();
+    let bad = "#!/bin/sh\necho 'Extension x is broken' >&2\nexit 7\n";
+    std::fs::write(&pi, bad).unwrap();
+    w.prompt("Say hello");
+    w.until("failed", |c| c.status == Status::Failed && !c.is_working());
+    assert!(
+        w.has(|i| is_notice(i, "Extension x is broken")),
+        "{:#?}",
+        w.chat
+    );
+    let check = host.pi(true).unwrap();
+    assert!(!check.ok && check.problem.is_some());
+
+    std::fs::write(&pi, good).unwrap();
+    w.ask("Say hello");
+    assert!(host.pi(false).unwrap().ok);
+}
+
+/// Another build of pi-host: the same program with other bytes.
+fn other_build(dir: &Path) -> PathBuf {
+    let path = dir.join("other-pi-host");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi-host"), &path).unwrap();
+    if cfg!(target_os = "macos") {
+        let sign = ["--force", "--sign", "-", "--identifier", "other"];
+        let done = Command::new("codesign").args(sign).arg(&path).status();
+        assert!(done.unwrap().success());
+    } else {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"other").unwrap();
+    }
+    path
+}
+
+#[test]
+fn an_update_replaces_an_idle_host_and_leaves_a_busy_one() {
+    let desk = Desk::new(&[("app", "chat 0"), ("busy", "dialog 0")]);
+    let old = desk.host();
+    let app = desk.create(&old, "app");
+    let mut w = Window::open(&old, &app);
+    w.ask("Say hello");
+    let first = desk.host_pid();
+
+    let mut updated = desk.starter.clone();
+    updated.pi_host = other_build(&desk.dir);
+    let host = Host::start(updated.clone()).unwrap();
+    let second = desk.host_pid();
+    assert!(second != first && !alive(&first));
+    // The window comes back by itself. Its next prompt starts Pi.
+    w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
+    w.until("back", |c| c.connection == Connection::Live);
+    w.ask("Say hello");
+
+    let busy = desk.create(&host, "busy");
+    let mut b = Window::open(&host, &busy);
+    b.until("loaded", |c| c.loaded);
+    b.prompt("Clean the build");
+    b.until("the question", |c| !c.questions.is_empty());
+    let host = desk.host();
+    assert_eq!(desk.host_pid(), second, "it is not interrupted");
+    // The older host still does everything.
+    assert_eq!(host.sessions().unwrap().len(), 2);
+    b.confirm(true);
+    b.until("done", |c| c.status == Status::Idle);
+    wait_until("the update goes in", || {
+        desk.host();
+        desk.host_pid() != second
+    });
+}
+
+#[test]
+fn two_apps_starting_together_get_one_host() {
+    let desk = Desk::new(&[]);
+    let hosts: Vec<_> = (0..4)
+        .map(|_| {
+            let starter = desk.starter.clone();
+            std::thread::spawn(move || Host::start(starter).unwrap())
+        })
+        .collect();
+    for h in hosts {
+        assert!(h.join().unwrap().sessions().unwrap().is_empty());
+    }
+    let ps = Command::new("ps")
+        .args(["-axo", "args="])
+        .output()
+        .unwrap()
+        .stdout;
+    let home = desk.starter.home.display().to_string();
+    let serving = String::from_utf8_lossy(&ps)
+        .lines()
+        .filter(|l| l.contains(&home) && l.contains(" serve "))
+        .count();
+    assert_eq!(serving, 1);
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&desk.starter.home), 0o700);
+    assert_eq!(mode(&desk.starter.home.join("host.sock")), 0o600);
+    assert_eq!(mode(&desk.starter.home.join("host.db")), 0o600);
+}
+
+/// launchd runs the host, and starts it again after a crash.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_launch_agent() {
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let label = format!("dev.pi-desktop.test-{}", std::process::id());
+    desk.starter.launch_agent = Some(label.clone());
+    struct Remove(String);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let uid = Command::new("id").arg("-u").output().unwrap().stdout;
+            let uid = String::from_utf8_lossy(&uid).trim().to_owned();
+            let service = format!("gui/{uid}/{}", self.0);
+            let _ = Command::new("launchctl")
+                .args(["bootout", &service])
+                .status();
+            let home = std::env::home_dir().unwrap();
+            let plist = home.join(format!("Library/LaunchAgents/{}.plist", self.0));
+            let _ = std::fs::remove_file(plist);
+        }
+    }
+    let _remove = Remove(label.clone());
+
+    let host = desk.host();
+    let first = desk.host_pid();
+    let listed = Command::new("launchctl")
+        .args(["list", &label])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        listed.contains(&format!("\"PID\" = {first};")),
+        "launchd runs the host: {listed}"
+    );
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.ask("Say hello");
+
+    kill("-KILL", &first);
+    // Nobody asks for it here: launchd brings it back.
+    wait_until("launchd starts it again", || {
+        let pid = desk.host_pid();
+        pid != first && alive(&pid)
+    });
+    w.ask("Say hello");
+    // An update goes through launchd too.
+    let mut updated = desk.starter.clone();
+    updated.pi_host = other_build(&desk.dir);
+    Host::start(updated).unwrap();
+    w.ask("Say hello");
+}
