@@ -1,0 +1,1087 @@
+//! The conformance cases. Each one starts its own host.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::{Client, Harness, Launch, record_type, scratch_dir};
+
+type Case = fn(&Harness);
+
+pub const CASES: &[(&str, Case)] = &[
+    ("handshake_welcome", handshake_welcome),
+    (
+        "handshake_refuses_unknown_versions",
+        handshake_refuses_unknown_versions,
+    ),
+    ("first_message_must_be_hello", first_message_must_be_hello),
+    (
+        "invalid_message_gets_an_error",
+        invalid_message_gets_an_error,
+    ),
+    (
+        "numbered_messages_wait_for_resume",
+        numbered_messages_wait_for_resume,
+    ),
+    (
+        "prompt_streams_numbered_records_in_order",
+        prompt_streams_numbered_records_in_order,
+    ),
+    (
+        "replay_matches_what_live_clients_saw",
+        replay_matches_what_live_clients_saw,
+    ),
+    (
+        "resume_from_an_unknown_position_replays_everything",
+        resume_from_an_unknown_position_replays_everything,
+    ),
+    (
+        "resume_with_another_journal_id_resets",
+        resume_with_another_journal_id_resets,
+    ),
+    (
+        "resume_from_an_older_epoch_stops_at_the_next_epoch",
+        resume_from_an_older_epoch_stops_at_the_next_epoch,
+    ),
+    (
+        "replay_and_caught_up_come_even_with_nothing_to_replay",
+        replay_and_caught_up_come_even_with_nothing_to_replay,
+    ),
+    (
+        "two_clients_see_the_same_stream",
+        two_clients_see_the_same_stream,
+    ),
+    (
+        "duplicate_key_runs_the_command_once",
+        duplicate_key_runs_the_command_once,
+    ),
+    (
+        "a_retry_while_the_first_try_waits_runs_once",
+        a_retry_while_the_first_try_waits_runs_once,
+    ),
+    (
+        "ack_comes_before_the_commands_output",
+        ack_comes_before_the_commands_output,
+    ),
+    (
+        "keys_are_scoped_to_the_client",
+        keys_are_scoped_to_the_client,
+    ),
+    (
+        "session_replacement_is_refused",
+        session_replacement_is_refused,
+    ),
+    (
+        "command_with_an_id_is_rejected",
+        command_with_an_id_is_rejected,
+    ),
+    (
+        "pi_crash_restarts_in_a_new_epoch",
+        pi_crash_restarts_in_a_new_epoch,
+    ),
+    ("crash_loop_gives_up", crash_loop_gives_up),
+    (
+        "a_command_after_failed_starts_pi",
+        a_command_after_failed_starts_pi,
+    ),
+    (
+        "an_unavailable_refusal_is_not_remembered",
+        an_unavailable_refusal_is_not_remembered,
+    ),
+    (
+        "dialog_is_resent_and_first_answer_wins",
+        dialog_is_resent_and_first_answer_wins,
+    ),
+    ("dialogs_close_when_pi_exits", dialogs_close_when_pi_exits),
+    (
+        "dialog_confirm_false_reaches_pi",
+        dialog_confirm_false_reaches_pi,
+    ),
+    ("dialog_cancel_reaches_pi", dialog_cancel_reaches_pi),
+    (
+        "dialog_select_value_reaches_pi",
+        dialog_select_value_reaches_pi,
+    ),
+    ("invalid_answers_are_refused", invalid_answers_are_refused),
+    (
+        "fire_and_forget_ui_is_a_plain_record",
+        fire_and_forget_ui_is_a_plain_record,
+    ),
+    (
+        "idle_timeout_stops_pi_and_a_command_starts_it",
+        idle_timeout_stops_pi_and_a_command_starts_it,
+    ),
+    (
+        "a_command_during_the_idle_stop_is_delivered",
+        a_command_during_the_idle_stop_is_delivered,
+    ),
+    ("compaction_counts_as_working", compaction_counts_as_working),
+    (
+        "host_survives_bad_lines_from_pi",
+        host_survives_bad_lines_from_pi,
+    ),
+    ("session_outlives_its_clients", session_outlives_its_clients),
+];
+
+const QUIET: Duration = Duration::from_millis(300);
+
+fn numbered(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|m| m.get("seq").is_some())
+        .cloned()
+        .collect()
+}
+
+fn last_status(messages: &[Value]) -> Option<&str> {
+    messages.iter().rev().find_map(|m| m["status"].as_str())
+}
+
+/// Waits until Pi is idle, given what the client has seen so far.
+fn ready(c: &mut Client, seen: &[Value]) -> Vec<Value> {
+    if last_status(seen) == Some("idle") {
+        Vec::new()
+    } else {
+        c.until_status("idle")
+    }
+}
+
+/// Runs a prompt to the end; returns the ack and every message after it,
+/// up to and including the `idle` status after `agent_settled`.
+fn run_prompt(c: &mut Client, key: &str, text: &str) -> (Value, Vec<Value>) {
+    let mut seen = Vec::new();
+    let ack = c.command(key, json!({"type": "prompt", "message": text}), &mut seen);
+    assert!(ack["id"].is_string(), "prompt was not accepted: {ack}");
+    let mut settled = seen.iter().any(|m| record_type(m) == "agent_settled");
+    let rest = c.until(|m| {
+        if record_type(m) == "agent_settled" {
+            settled = true;
+        }
+        settled && m["status"] == "idle"
+    });
+    seen.extend(rest);
+    (ack, seen)
+}
+
+fn assert_consecutive(messages: &[Value]) {
+    for pair in messages.windows(2) {
+        let (a, b) = (
+            pair[0]["seq"].as_u64().unwrap(),
+            pair[1]["seq"].as_u64().unwrap(),
+        );
+        assert_eq!(
+            b,
+            a + 1,
+            "sequence numbers must go up by one: {} then {}",
+            pair[0],
+            pair[1]
+        );
+        assert!(
+            pair[1]["epoch"].as_u64() >= pair[0]["epoch"].as_u64(),
+            "epochs never go down"
+        );
+    }
+}
+
+fn handshake_welcome(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (_c, w) = Client::hello(&host.socket, "conformance");
+    assert_eq!(w["protocol"], 1);
+    assert!(w["host"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(w["openDialogs"].as_array().is_some_and(|a| a.is_empty()));
+    assert!(w["seq"].is_u64() && w["epoch"].is_u64());
+    assert!(w["journal"].as_str().is_some_and(|j| !j.is_empty()));
+    // The id belongs to the journal, not the connection.
+    let (_d, w2) = Client::hello(&host.socket, "conformance-2");
+    assert_eq!(w["journal"], w2["journal"]);
+    // Another session has another journal.
+    let other = h.start(&Launch::recording("chat"));
+    let (_e, w3) = Client::hello(&other.socket, "conformance");
+    assert_ne!(w["journal"], w3["journal"], "a new journal gets a new id");
+}
+
+fn handshake_refuses_unknown_versions(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let mut c = Client::connect(&host.socket);
+    c.send(&json!({"hello": {"protocol": [7, 9], "client": "future"}}));
+    let m = c.recv();
+    assert!(m.get("refused").is_some(), "expected refused, got {m}");
+    assert!(
+        c.is_closed_within(Duration::from_secs(2)),
+        "the host must close after refusing"
+    );
+}
+
+fn first_message_must_be_hello(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let mut c = Client::connect(&host.socket);
+    c.send(&json!({"resumeFrom": {"journal": "j-1", "epoch": 0, "seq": 0}}));
+    let m = c.recv();
+    assert!(m.get("error").is_some(), "expected an error, got {m}");
+    assert!(
+        c.is_closed_within(Duration::from_secs(2)),
+        "the host must close after a missing hello"
+    );
+}
+
+fn invalid_message_gets_an_error(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut c, _) = Client::hello(&host.socket, "conformance");
+    c.send_raw("this is not json\n");
+    assert!(c.recv().get("error").is_some());
+    c.send(&json!({"answer": {"dialog": 4}}));
+    assert!(c.recv().get("error").is_some());
+    // The connection is still usable.
+    let replay = c.resume(0, 0);
+    assert!(!replay.is_empty());
+}
+
+fn numbered_messages_wait_for_resume(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    // Let Pi start, so its status messages exist.
+    let (mut watcher, seen) = Client::join(&host.socket, "watcher");
+    ready(&mut watcher, &seen);
+
+    let (mut c, _) = Client::hello(&host.socket, "late");
+    let mut before = Vec::new();
+    let ack = c.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Say hello"}),
+        &mut before,
+    );
+    assert!(ack["id"].is_string());
+    assert!(
+        before.is_empty(),
+        "no numbered messages before resumeFrom: {before:?}"
+    );
+    watcher.until(|m| record_type(m) == "agent_settled");
+    assert_eq!(
+        c.recv_within(QUIET),
+        None,
+        "no numbered messages before resumeFrom"
+    );
+    let replay = c.resume(0, 0);
+    assert!(replay.iter().any(|m| record_type(m) == "agent_settled"));
+}
+
+fn prompt_streams_numbered_records_in_order(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut c, mut seen) = Client::join(&host.socket, "conformance");
+    seen.extend(ready(&mut c, &seen));
+    let (ack, after) = run_prompt(&mut c, "k-1", "Say hello");
+    let id = ack["id"].as_str().unwrap();
+
+    let all = numbered(&[seen, after.clone()].concat());
+    assert_eq!(all[0]["seq"], 1, "the journal starts at seq 1");
+    assert_consecutive(&all);
+    let epoch = after[0]["epoch"].clone();
+    assert!(
+        after.iter().all(|m| m["epoch"] == epoch),
+        "one Pi process, one epoch"
+    );
+
+    let response = after
+        .iter()
+        .position(|m| record_type(m) == "response" && m["record"]["id"] == id);
+    let response = response.expect("Pi's response carries the host's command id");
+    assert_eq!(after[response]["record"]["command"], "prompt");
+    let start = after
+        .iter()
+        .position(|m| record_type(m) == "agent_start")
+        .expect("agent_start");
+    let deltas = after
+        .iter()
+        .filter(|m| m["record"]["assistantMessageEvent"]["type"] == "text_delta")
+        .count();
+    assert!(deltas >= 2, "the reply streams as several deltas");
+    let working = after
+        .iter()
+        .position(|m| m["status"] == "working")
+        .expect("status working");
+    assert!(
+        working <= start + 1,
+        "status turns working when Pi starts the run"
+    );
+    assert_eq!(last_status(&after), Some("idle"));
+}
+
+fn replay_matches_what_live_clients_saw(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut a, mut seen) = Client::join(&host.socket, "a");
+    seen.extend(ready(&mut a, &seen));
+    let (_, after) = run_prompt(&mut a, "k-1", "Say hello");
+    let live = numbered(&[seen, after].concat());
+
+    let (_b, replay) = Client::join(&host.socket, "b");
+    assert_eq!(
+        replay, live,
+        "a full replay is exactly what a live client saw"
+    );
+
+    let mid = &live[live.len() / 2];
+    let (mut c, _) = Client::hello(&host.socket, "c");
+    let tail = c.resume(mid["epoch"].as_u64().unwrap(), mid["seq"].as_u64().unwrap());
+    assert_eq!(
+        tail,
+        live[live.len() / 2 + 1..].to_vec(),
+        "resumeFrom sends only what comes after"
+    );
+}
+
+fn resume_from_an_unknown_position_replays_everything(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut a, seen) = Client::join(&host.socket, "a");
+    ready(&mut a, &seen);
+    let (mut b, w) = Client::hello(&host.socket, "b");
+    let journal = b.journal.clone();
+    // A seq the host never reached.
+    let r = b.resume_in(
+        &journal,
+        w["epoch"].as_u64().unwrap(),
+        w["seq"].as_u64().unwrap() + 1000,
+    );
+    assert!(
+        r.reset,
+        "a position past the journal's end resets the client"
+    );
+    assert_eq!(r.from, 1);
+    assert_eq!(r.messages.first().map(|m| m["seq"].clone()), Some(json!(1)));
+    // An epoch the host never had.
+    let (mut c, w) = Client::hello(&host.socket, "c");
+    let r = c.resume_in(&journal, w["epoch"].as_u64().unwrap() + 5, 1);
+    assert!(r.reset && r.from == 1, "an unknown epoch resets the client");
+}
+
+fn resume_with_another_journal_id_resets(h: &Harness) {
+    // A client's cache from one host...
+    let first = h.start(&Launch::recording("chat"));
+    let (mut a, seen) = Client::join(&first.socket, "a");
+    let seen = [seen.clone(), ready(&mut a, &seen)].concat();
+    let (_, after) = run_prompt(&mut a, "k-1", "Say hello");
+    let cached = numbered(&[seen, after].concat());
+    let last = cached.last().unwrap().clone();
+    let old_journal = a.journal.clone();
+    drop(a);
+    drop(first);
+    // ...resumed on a new host whose journal has gone further.
+    let second = h.start(&Launch::recording("chat").fake("LOOP", "1"));
+    let (mut b, seen) = Client::join(&second.socket, "b");
+    ready(&mut b, &seen);
+    run_prompt(&mut b, "k-1", "Say hello");
+    run_prompt(&mut b, "k-2", "Say hello");
+    let (mut c, w) = Client::hello(&second.socket, "a");
+    assert_ne!(w["journal"].as_str(), Some(old_journal.as_str()));
+    assert!(w["seq"].as_u64() > last["seq"].as_u64());
+    let r = c.resume_in(
+        &old_journal,
+        last["epoch"].as_u64().unwrap(),
+        last["seq"].as_u64().unwrap(),
+    );
+    assert!(r.reset, "another journal's position must reset the client");
+    assert_eq!(r.from, 1);
+    assert_eq!(r.messages.first().map(|m| m["seq"].clone()), Some(json!(1)));
+    assert_eq!(
+        r.messages.last().map(|m| m["seq"].clone()),
+        Some(r.caught_up["seq"].clone()),
+        "the whole journal is replayed"
+    );
+}
+
+fn resume_from_an_older_epoch_stops_at_the_next_epoch(h: &Harness) {
+    let marker = scratch_dir().join("crashed");
+    let launch = Launch::recording("chat")
+        .fake("CRASH_AFTER", "4")
+        .fake("CRASH_ONCE", marker.to_str().unwrap());
+    let host = h.start(&launch);
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    seen.extend(ready(&mut c, &seen));
+    let mut msgs = Vec::new();
+    c.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Say hello"}),
+        &mut msgs,
+    );
+    let mut restarted = false;
+    msgs.extend(c.until(|m| {
+        restarted |= m["status"] == "restarting";
+        restarted && m["status"] == "idle"
+    }));
+    let all = numbered(&[seen, msgs].concat());
+    let first_epoch = all[0]["epoch"].as_u64().unwrap();
+    let next_start = all
+        .iter()
+        .find(|m| m["epoch"].as_u64() > Some(first_epoch))
+        .expect("a second epoch")["seq"]
+        .as_u64()
+        .unwrap();
+    let journal = c.journal.clone();
+
+    // A client that stopped inside the first epoch resumes right after its
+    // position.
+    let (mut b, _) = Client::hello(&host.socket, "b");
+    let r = b.resume_in(&journal, first_epoch, next_start - 2);
+    assert!(!r.reset);
+    assert_eq!(r.from, next_start - 1);
+    assert_eq!(r.messages, all[(next_start - 2) as usize..].to_vec());
+
+    // A client that claims the first epoch went further than this journal
+    // has it gets everything from the next epoch's start again.
+    let (mut d, _) = Client::hello(&host.socket, "d");
+    let last_seq = all.last().unwrap()["seq"].as_u64().unwrap();
+    let r = d.resume_in(&journal, first_epoch, last_seq);
+    assert!(!r.reset);
+    assert_eq!(
+        r.from, next_start,
+        "replay starts at the next epoch's first seq"
+    );
+    assert_eq!(r.messages.first().unwrap()["seq"], next_start);
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+}
+
+fn replay_and_caught_up_come_even_with_nothing_to_replay(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut a, seen) = Client::join(&host.socket, "a");
+    ready(&mut a, &seen);
+    let (mut b, w) = Client::hello(&host.socket, "b");
+    let journal = b.journal.clone();
+    let (epoch, seq) = (w["epoch"].as_u64().unwrap(), w["seq"].as_u64().unwrap());
+    let r = b.resume_in(&journal, epoch, seq);
+    assert!(!r.reset);
+    assert_eq!(r.from, seq + 1);
+    assert!(r.messages.is_empty());
+    assert_eq!(r.caught_up["seq"], seq);
+}
+
+fn two_clients_see_the_same_stream(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut a, seen_a) = Client::join(&host.socket, "a");
+    ready(&mut a, &seen_a);
+    let (mut b, seen_b) = Client::join(&host.socket, "b");
+    ready(&mut b, &seen_b);
+    let (_, after_a) = run_prompt(&mut a, "k-1", "Say hello");
+    let mut settled = false;
+    let after_b = b.until(|m| {
+        settled |= record_type(m) == "agent_settled";
+        settled && m["status"] == "idle"
+    });
+    assert!(
+        after_b.iter().all(|m| m.get("ack").is_none()),
+        "acks go only to the client that sent the command"
+    );
+    assert_eq!(
+        numbered(&after_a),
+        after_b,
+        "both clients see the same numbered messages in the same order"
+    );
+}
+
+fn duplicate_key_runs_the_command_once(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    let (ack, mut after) = run_prompt(&mut c, "k-same", "Say hello");
+    let mut more = Vec::new();
+    let again = c.command(
+        "k-same",
+        json!({"type": "prompt", "message": "Say hello"}),
+        &mut more,
+    );
+    assert_eq!(again, ack, "a repeated key gets the first ack again");
+    while let Some(m) = c.recv_within(QUIET) {
+        more.push(m);
+    }
+    after.extend(more);
+    let responses = after
+        .iter()
+        .filter(|m| record_type(m) == "response" && m["record"]["command"] == "prompt")
+        .count();
+    assert_eq!(responses, 1, "Pi must see the command once");
+}
+
+fn a_retry_while_the_first_try_waits_runs_once(h: &Harness) {
+    // During an idle stop with a slow Pi, the first command waits for Pi.
+    // The same client retries the same key on a second connection.
+    let launch = Launch {
+        idle_timeout_ms: Some(200),
+        ..Launch::recording("chat").fake("EXIT_DELAY_MS", "1000")
+    };
+    let host = h.start(&launch);
+    let (mut watcher, seen) = Client::join(&host.socket, "watcher");
+    ready(&mut watcher, &seen);
+    std::thread::sleep(Duration::from_millis(450));
+    let (mut first, _) = Client::hello(&host.socket, "same");
+    let (mut second, _) = Client::hello(&host.socket, "same");
+    let command = json!({"command": {"type": "get_state"}, "key": "k-1"});
+    first.send(&command);
+    std::thread::sleep(Duration::from_millis(50));
+    second.send(&command);
+    let a = first.recv();
+    let b = second.recv();
+    assert!(a["ack"]["id"].is_string(), "{a}");
+    assert_eq!(a, b, "the retry gets the first ack");
+    let id = a["ack"]["id"].clone();
+    let mut msgs = watcher.until(|m| m["record"]["type"] == "response" && m["record"]["id"] == id);
+    while let Some(m) = watcher.recv_within(QUIET) {
+        msgs.push(m);
+    }
+    let responses = msgs
+        .iter()
+        .filter(|m| m["record"]["type"] == "response")
+        .count();
+    assert_eq!(responses, 1, "Pi ran get_state once: {msgs:?}");
+}
+
+fn ack_comes_before_the_commands_output(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    for i in 0..30 {
+        let mut before = Vec::new();
+        let ack = c.command(&format!("k-{i}"), json!({"type": "get_state"}), &mut before);
+        let id = ack["id"].as_str().expect("get_state is accepted");
+        assert!(
+            !before.iter().any(|m| m["record"]["id"] == id),
+            "Pi's response came before the ack: {before:?}"
+        );
+        c.until(|m| m["record"]["type"] == "response" && m["record"]["id"] == id);
+    }
+}
+
+fn keys_are_scoped_to_the_client(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut a, seen) = Client::join(&host.socket, "a");
+    ready(&mut a, &seen);
+    let (mut b, _) = Client::join(&host.socket, "b");
+    let ack_a = a.command("k-1", json!({"type": "get_state"}), &mut Vec::new());
+    let ack_b = b.command("k-1", json!({"type": "get_state"}), &mut Vec::new());
+    assert!(ack_a["id"].is_string() && ack_b["id"].is_string());
+    assert_ne!(
+        ack_a["id"], ack_b["id"],
+        "the same key from two clients is two commands"
+    );
+}
+
+fn session_replacement_is_refused(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    for (i, kind) in ["new_session", "switch_session", "fork", "clone"]
+        .iter()
+        .enumerate()
+    {
+        let mut between = Vec::new();
+        let ack = c.command(&format!("k-{i}"), json!({"type": kind}), &mut between);
+        assert!(
+            ack["error"].is_string() && ack.get("id").is_none(),
+            "{kind} must be refused: {ack}"
+        );
+        assert!(between.is_empty());
+    }
+    assert_eq!(
+        c.recv_within(QUIET),
+        None,
+        "refused commands never reach Pi"
+    );
+}
+
+fn command_with_an_id_is_rejected(h: &Harness) {
+    let host = h.start(&Launch::recording("chat"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    c.send(&json!({"command": {"type": "get_state", "id": "mine"}, "key": "k-1"}));
+    let m = c.recv();
+    assert!(
+        m.get("error").is_some(),
+        "a command carrying its own id is invalid: {m}"
+    );
+}
+
+fn pi_crash_restarts_in_a_new_epoch(h: &Harness) {
+    let marker = scratch_dir().join("crashed");
+    let launch = Launch::recording("chat")
+        .fake("CRASH_AFTER", "4")
+        .fake("CRASH_ONCE", marker.to_str().unwrap());
+    let host = h.start(&launch);
+    let (mut c, mut seen) = Client::join(&host.socket, "conformance");
+    seen.extend(ready(&mut c, &seen));
+    let first_epoch = seen.last().unwrap()["epoch"].as_u64().unwrap();
+    let mut msgs = Vec::new();
+    let ack = c.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Say hello"}),
+        &mut msgs,
+    );
+    assert!(ack["id"].is_string());
+    let mut restarted = false;
+    msgs.extend(c.until(|m| {
+        restarted |= m["status"] == "restarting";
+        restarted && m["status"] == "idle"
+    }));
+    let all = numbered(&[seen, msgs.clone()].concat());
+    assert_consecutive(&all);
+    let last = all.last().unwrap();
+    assert_eq!(
+        last["epoch"].as_u64().unwrap(),
+        first_epoch + 1,
+        "a restarted Pi runs in the next epoch"
+    );
+    assert!(
+        !msgs.iter().any(|m| record_type(m) == "agent_settled"),
+        "the crash cut the run short"
+    );
+
+    // The new Pi works.
+    let (_, after) = run_prompt(&mut c, "k-2", "Say hello");
+    assert!(
+        after
+            .iter()
+            .any(|m| record_type(m) == "agent_settled" && m["epoch"] == first_epoch + 1)
+    );
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+}
+
+fn crash_loop_gives_up(h: &Harness) {
+    let launch = Launch {
+        max_restarts: Some(2),
+        ..Launch::recording("chat").fake("CRASH_AFTER", "0")
+    };
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    if last_status(&seen) != Some("failed") {
+        c.until_status("failed");
+    }
+    // A command starts Pi once more. Whether it reaches the crashing Pi
+    // first (an id) or not (unavailable) is a race; either way the host
+    // tries again, and gives up again.
+    let mut seen = Vec::new();
+    let ack = c.command("k-1", json!({"type": "prompt", "message": "hi"}), &mut seen);
+    assert!(
+        ack["id"].is_string() || ack["code"] == "unavailable",
+        "{ack}"
+    );
+    if last_status(&seen) != Some("failed") {
+        seen.extend(c.until_status("failed"));
+    }
+    assert!(
+        seen.iter().any(|m| m["status"] == "starting"),
+        "the command started Pi again: {seen:?}"
+    );
+}
+
+fn a_command_after_failed_starts_pi(h: &Harness) {
+    let dir = scratch_dir();
+    let broken = dir.join("broken");
+    std::fs::write(&broken, b"").unwrap();
+    let launch = Launch {
+        max_restarts: Some(1),
+        ..Launch::recording("chat")
+            .fake("CRASH_AFTER", "0")
+            .fake("CRASH_WHILE", broken.to_str().unwrap())
+    };
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    if last_status(&seen) != Some("failed") {
+        c.until_status("failed");
+    }
+    // Pi is fixed; the next command starts it and runs.
+    std::fs::remove_file(&broken).unwrap();
+    let (ack, after) = run_prompt(&mut c, "k-1", "Say hello");
+    assert!(ack["id"].is_string(), "{ack}");
+    assert!(after.iter().any(|m| record_type(m) == "agent_settled"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn an_unavailable_refusal_is_not_remembered(h: &Harness) {
+    let dir = scratch_dir();
+    let deaf = dir.join("deaf");
+    std::fs::write(&deaf, b"").unwrap();
+    // While the file exists, each Fake Pi closes its stdin, so the host
+    // cannot write to it, and exits after 2 s.
+    let host = h.start(&Launch::recording("chat").fake("DEAF_WHILE", deaf.to_str().unwrap()));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    // Wait until Fake Pi has closed its stdin (it writes deaf.closed).
+    let closed = dir.join("deaf.closed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !closed.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Fake Pi never went deaf"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = json!({"type": "prompt", "message": "Say hello"});
+    let mut seen = Vec::new();
+    let ack = c.command("k-1", prompt.clone(), &mut seen);
+    assert_eq!(ack["code"], "unavailable", "{ack}");
+    // Pi is fixed. Once the deaf Pi exits and a new one is up, the same key
+    // is tried again and now runs.
+    std::fs::remove_file(&deaf).unwrap();
+    seen.extend(c.until_status("restarting"));
+    seen.extend(c.until_status("idle"));
+    let ack = c.command("k-1", prompt, &mut seen);
+    assert!(
+        ack["id"].is_string(),
+        "an unavailable refusal must not be remembered under the key: {ack}"
+    );
+    c.until(|m| record_type(m) == "agent_settled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn dialog_is_resent_and_first_answer_wins(h: &Harness) {
+    let host = h.start(&Launch::recording("dialog"));
+    let (mut a, seen) = Client::join(&host.socket, "a");
+    ready(&mut a, &seen);
+    let mut msgs = Vec::new();
+    a.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Where am I?"}),
+        &mut msgs,
+    );
+    let msgs = a.until(|m| m.get("dialog").is_some());
+    let dialog = msgs.last().unwrap().clone();
+    let d = &dialog["dialog"];
+    assert_eq!(d["method"], "confirm");
+    assert_eq!(d["title"], "Run this command?");
+    assert_eq!(d["message"], "pwd");
+    let id = d["id"].as_str().unwrap().to_owned();
+
+    // A client that connects now learns about the open dialog, and gets it
+    // again even though it resumes after it.
+    let (mut b, w) = Client::hello(&host.socket, "b");
+    assert_eq!(w["openDialogs"], json!([id]));
+    let resent = b.resume(w["epoch"].as_u64().unwrap(), w["seq"].as_u64().unwrap());
+    assert_eq!(
+        resent,
+        vec![dialog.clone()],
+        "open dialogs are sent again after resumeFrom"
+    );
+
+    b.send(&json!({"answer": {"dialog": id, "confirmed": true}}));
+    let closed = json!({"id": id, "reason": "answered"});
+    assert_eq!(
+        b.until(|m| m.get("dialogClosed").is_some()).last().unwrap()["dialogClosed"],
+        closed
+    );
+    assert_eq!(
+        a.until(|m| m.get("dialogClosed").is_some()).last().unwrap()["dialogClosed"],
+        closed
+    );
+
+    a.send(&json!({"answer": {"dialog": id, "confirmed": false}}));
+    // The refusal may come after the rest of the run, so wait for it alone.
+    let late = a.until(|m| m.get("error").is_some());
+    assert!(
+        late.last().unwrap()["error"]["message"].is_string(),
+        "a second answer is refused"
+    );
+
+    let mut rest = late;
+    if !rest.iter().any(|m| record_type(m) == "agent_settled") {
+        rest.extend(a.until(|m| record_type(m) == "agent_settled"));
+    }
+    let end = rest
+        .iter()
+        .find(|m| record_type(m) == "tool_execution_end")
+        .expect("the tool ran");
+    assert_eq!(end["record"]["isError"], false);
+}
+
+/// How many records the dialog recording writes up to and including its
+/// dialog request.
+fn records_through_dialog() -> usize {
+    let text = include_str!("../../recordings/dialog.jsonl");
+    let mut n = 0;
+    for line in text.lines().skip(1) {
+        let v: Value = serde_json::from_str(line).unwrap();
+        if let Some(out) = v.get("out") {
+            n += 1;
+            if out["type"] == "extension_ui_request" {
+                return n;
+            }
+        }
+    }
+    panic!("the dialog recording has no dialog");
+}
+
+fn dialogs_close_when_pi_exits(h: &Harness) {
+    let marker = scratch_dir().join("crashed");
+    let launch = Launch::recording("dialog")
+        .fake("CRASH_AFTER", &records_through_dialog().to_string())
+        .fake("CRASH_ONCE", marker.to_str().unwrap());
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    c.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Where am I?"}),
+        &mut Vec::new(),
+    );
+    let msgs = c.until(|m| m.get("dialogClosed").is_some());
+    let id = msgs
+        .iter()
+        .find_map(|m| m["dialog"]["id"].as_str())
+        .expect("a dialog opened")
+        .to_owned();
+    assert_eq!(
+        msgs.last().unwrap()["dialogClosed"],
+        json!({"id": id, "reason": "piExited"})
+    );
+    let rest = c.until_status("idle");
+    assert!(rest.iter().any(|m| m["status"] == "restarting"));
+    let (_, w) = Client::hello(&host.socket, "late");
+    assert_eq!(w["openDialogs"], json!([]));
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+}
+
+fn fire_and_forget_ui_is_a_plain_record(h: &Harness) {
+    let host = h.start(&Launch::recording("dialog-cancel"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    c.command(
+        "k-1",
+        json!({"type": "prompt", "message": "Clean the build"}),
+        &mut Vec::new(),
+    );
+    let msgs = c.until(|m| m.get("dialog").is_some());
+    let id = msgs.last().unwrap()["dialog"]["id"].clone();
+    c.send(&json!({"answer": {"dialog": id, "cancelled": true}}));
+    let rest = c.until(|m| record_type(m) == "agent_settled");
+    let notify = rest
+        .iter()
+        .find(|m| record_type(m) == "extension_ui_request")
+        .expect("notify is forwarded");
+    assert_eq!(notify["record"]["method"], "notify");
+    let end = rest
+        .iter()
+        .find(|m| record_type(m) == "tool_execution_end")
+        .unwrap();
+    assert_eq!(
+        end["record"]["isError"], true,
+        "the cancelled tool call was blocked"
+    );
+}
+
+/// Runs the recording's prompt, answers its dialog with `answer`, and
+/// returns everything up to the run's end. Fake Pi exits (and the host
+/// reports `restarting`) if the host does not pass the answer on as given.
+fn answer_dialog(recording: &str, prompt: &str, answer: Value, h: &Harness) -> Vec<Value> {
+    let host = h.start(&Launch::recording(recording));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    c.command(
+        "k-1",
+        json!({"type": "prompt", "message": prompt}),
+        &mut Vec::new(),
+    );
+    let msgs = c.until(|m| m.get("dialog").is_some());
+    let id = msgs.last().unwrap()["dialog"]["id"].clone();
+    let mut answer = answer;
+    answer["dialog"] = id;
+    c.send(&json!({ "answer": answer }));
+    let rest = c.until(|m| record_type(m) == "agent_settled" || m["status"] == "restarting");
+    assert_ne!(
+        rest.last().unwrap()["status"],
+        "restarting",
+        "Pi did not get the answer that was sent (Fake Pi exits on a wrong id or answer)"
+    );
+    rest
+}
+
+fn tool_blocked(rest: &[Value]) -> bool {
+    rest.iter()
+        .find(|m| record_type(m) == "tool_execution_end")
+        .is_some_and(|m| m["record"]["isError"] == true)
+}
+
+fn dialog_confirm_false_reaches_pi(h: &Harness) {
+    let rest = answer_dialog(
+        "dialog-deny",
+        "Remove the temp files",
+        json!({"confirmed": false}),
+        h,
+    );
+    assert!(tool_blocked(&rest), "the denied tool call was blocked");
+}
+
+fn dialog_cancel_reaches_pi(h: &Harness) {
+    let rest = answer_dialog(
+        "dialog-cancel",
+        "Clean the build",
+        json!({"cancelled": true}),
+        h,
+    );
+    assert!(tool_blocked(&rest), "the cancelled tool call was blocked");
+}
+
+fn dialog_select_value_reaches_pi(h: &Harness) {
+    let rest = answer_dialog(
+        "dialog-select",
+        "How many files are here?",
+        json!({"value": "Run it"}),
+        h,
+    );
+    assert!(!tool_blocked(&rest), "the chosen option ran the tool");
+}
+
+fn invalid_answers_are_refused(h: &Harness) {
+    for (recording, prompt, bad, good) in [
+        (
+            "dialog",
+            "Where am I?",
+            vec![json!({}), json!({"value": "yes"})],
+            json!({"confirmed": true}),
+        ),
+        (
+            "dialog-select",
+            "How many files are here?",
+            vec![
+                json!({}),
+                json!({"value": "Maybe"}),
+                json!({"confirmed": true}),
+            ],
+            json!({"value": "Run it"}),
+        ),
+    ] {
+        let host = h.start(&Launch::recording(recording));
+        let (mut c, seen) = Client::join(&host.socket, "conformance");
+        ready(&mut c, &seen);
+        c.command(
+            "k-1",
+            json!({"type": "prompt", "message": prompt}),
+            &mut Vec::new(),
+        );
+        let msgs = c.until(|m| m.get("dialog").is_some());
+        let id = msgs.last().unwrap()["dialog"]["id"].clone();
+        for mut answer in bad {
+            answer["dialog"] = id.clone();
+            c.send(&json!({ "answer": answer }));
+            let m = c.recv();
+            assert!(
+                m.get("error").is_some(),
+                "{recording}: {answer} must be refused, got {m}"
+            );
+        }
+        let (_d, w) = Client::hello(&host.socket, "check");
+        assert_eq!(w["openDialogs"], json!([id]), "the dialog is still open");
+        let mut answer = good;
+        answer["dialog"] = id;
+        c.send(&json!({ "answer": answer }));
+        let rest = c.until(|m| record_type(m) == "agent_settled" || m["status"] == "restarting");
+        assert_eq!(record_type(rest.last().unwrap()), "agent_settled");
+    }
+}
+
+fn idle_timeout_stops_pi_and_a_command_starts_it(h: &Harness) {
+    let launch = Launch {
+        idle_timeout_ms: Some(300),
+        ..Launch::recording("chat")
+    };
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    let epoch = if last_status(&seen) == Some("stopped") {
+        seen.last().unwrap()["epoch"].as_u64().unwrap()
+    } else {
+        c.until_status("stopped").last().unwrap()["epoch"]
+            .as_u64()
+            .unwrap()
+    };
+    let (_, after) = run_prompt(&mut c, "k-1", "Say hello");
+    let settled = after
+        .iter()
+        .find(|m| record_type(m) == "agent_settled")
+        .unwrap();
+    assert_eq!(
+        settled["epoch"].as_u64().unwrap(),
+        epoch + 1,
+        "Pi starts again in a new epoch"
+    );
+}
+
+fn a_command_during_the_idle_stop_is_delivered(h: &Harness) {
+    // Pi takes a second to exit, like real Node Pi, so the command arrives
+    // while the host is still stopping it.
+    let launch = Launch {
+        idle_timeout_ms: Some(200),
+        ..Launch::recording("chat").fake("EXIT_DELAY_MS", "1000")
+    };
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    // The idle stop starts about 200 ms after Pi is idle; Pi exits about a
+    // second later.
+    std::thread::sleep(Duration::from_millis(450));
+    let (ack, after) = run_prompt(&mut c, "k-1", "Say hello");
+    assert!(ack["id"].is_string(), "{ack}");
+    assert!(
+        after.iter().any(|m| m["status"] == "stopped"),
+        "the command really did arrive during the stop: {after:?}"
+    );
+}
+
+fn compaction_counts_as_working(h: &Harness) {
+    let host = h.start(&Launch::recording("compaction"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    run_prompt(&mut c, "k-1", "What is ownership in Rust?");
+    run_prompt(&mut c, "k-2", "Explain it in one sentence");
+    let mut msgs = Vec::new();
+    let ack = c.command("k-3", json!({"type": "compact"}), &mut msgs);
+    assert!(ack["id"].is_string());
+    msgs.extend(c.until(|m| m["status"] == "idle"));
+    let start = msgs
+        .iter()
+        .position(|m| record_type(m) == "compaction_start")
+        .expect("compaction started");
+    let working = msgs.iter().position(|m| m["status"] == "working");
+    assert!(
+        working.is_some_and(|w| w < start),
+        "status is working before compaction_start: {msgs:?}"
+    );
+    let end = msgs
+        .iter()
+        .position(|m| record_type(m) == "compaction_end")
+        .expect("compaction ended");
+    assert!(
+        msgs.iter().rposition(|m| m["status"] == "idle").unwrap() > end,
+        "status goes back to idle after compaction_end"
+    );
+}
+
+fn host_survives_bad_lines_from_pi(h: &Harness) {
+    let host = h.start(&Launch::recording("chat").fake("BAD_LINE_AFTER", "3"));
+    let (mut c, seen) = Client::join(&host.socket, "conformance");
+    ready(&mut c, &seen);
+    let (_, after) = run_prompt(&mut c, "k-1", "Say hello");
+    assert!(!after.iter().any(|m| m["status"] == "restarting"));
+}
+
+fn session_outlives_its_clients(h: &Harness) {
+    let host = h.start(&Launch::recording("chat").fake("SPEED", "1"));
+    {
+        let (mut a, seen) = Client::join(&host.socket, "a");
+        ready(&mut a, &seen);
+        let ack = a.command(
+            "k-1",
+            json!({"type": "prompt", "message": "Say hello"}),
+            &mut Vec::new(),
+        );
+        assert!(ack["id"].is_string());
+    } // a disconnects while Pi works
+    // Look in now and then, without staying connected, until the run is
+    // done (the recording plays at real speed; CI machines can be slow).
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let (b, replay) = Client::join(&host.socket, "b");
+        drop(b);
+        if replay.iter().any(|m| record_type(m) == "agent_settled") {
+            assert_eq!(last_status(&replay), Some("idle"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Pi did not finish without a client"
+        );
+    }
+}

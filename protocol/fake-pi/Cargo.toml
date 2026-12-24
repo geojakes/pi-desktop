@@ -1,0 +1,14 @@
+[package]
+name = "fake-pi"
+version = "0.1.0"
+description = "Plays a recorded Pi session back as `pi --mode rpc`, with delays, crashes and bad lines on request"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fake-pi"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true

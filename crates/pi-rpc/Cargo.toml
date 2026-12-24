@@ -1,0 +1,16 @@
+[package]
+name = "pi-rpc"
+version = "0.1.0"
+description = "Client for Pi's RPC mode (`pi --mode rpc`): process management, JSONL framing, typed records"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fake-pi = { path = "../../protocol/fake-pi" }
+serde_json.workspace = true
