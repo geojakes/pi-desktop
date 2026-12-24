@@ -40,7 +40,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(10);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 /// The guard extension's status key: Pi has no open dialog any more. The
 /// same key is in `assets/guard.ts`.
-const DIALOGS_KEY: &str = "pi-host:dialogs";
+pub(crate) const DIALOGS_KEY: &str = "pi-host:dialogs";
 /// When a dialog's own timeout passes, Pi's report and this host's timer
 /// come at almost the same time. A report this close to it means a timeout.
 const TIMEOUT_SLACK: Duration = Duration::from_millis(250);

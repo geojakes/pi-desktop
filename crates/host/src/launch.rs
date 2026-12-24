@@ -170,6 +170,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_guard_reports_dialogs_under_the_hosts_key() {
+        let key = format!("setStatus(\"{}\", ", crate::session::DIALOGS_KEY);
+        assert!(GUARD.contains(&key));
+    }
+
+    #[test]
     fn versions() {
         for ok in [
             "1.10.0",

@@ -470,6 +470,8 @@ macro_rules! conformance_tests {
             compaction_counts_as_working,
             host_survives_bad_lines_from_pi,
             session_outlives_its_clients,
+            an_abort_that_pi_never_answered_ends_with_that_pi,
+            a_command_that_pi_never_answered_ends_with_that_pi,
             a_dialog_closes_when_its_timeout_passes,
             a_dialog_closes_when_pi_withdraws_it,
             a_dialog_times_out_while_another_stays_open,

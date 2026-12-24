@@ -122,6 +122,14 @@ pub const CASES: &[(&str, Case)] = &[
     ),
     ("session_outlives_its_clients", session_outlives_its_clients),
     (
+        "an_abort_that_pi_never_answered_ends_with_that_pi",
+        an_abort_that_pi_never_answered_ends_with_that_pi,
+    ),
+    (
+        "a_command_that_pi_never_answered_ends_with_that_pi",
+        a_command_that_pi_never_answered_ends_with_that_pi,
+    ),
+    (
         "a_dialog_closes_when_its_timeout_passes",
         a_dialog_closes_when_its_timeout_passes,
     ),
@@ -820,27 +828,32 @@ fn dialog_is_resent_and_first_answer_wins(h: &Harness) {
     assert_eq!(end["record"]["isError"], false);
 }
 
-/// How many records the dialog recording writes up to and including its
-/// dialog request.
-fn records_through_dialog() -> usize {
-    let text = include_str!("../../recordings/dialog.jsonl");
-    let mut n = 0;
-    for line in text.lines().skip(1) {
-        let v: Value = serde_json::from_str(line).unwrap();
-        if let Some(out) = v.get("out") {
-            n += 1;
-            if out["type"] == "extension_ui_request" {
-                return n;
+/// How many records a recording writes up to and including the `nth` one
+/// that matches.
+fn records_through(recording: &str, nth: usize, matches: impl Fn(&Value) -> bool) -> String {
+    let recording = fake_pi::Recording::load(recording).unwrap();
+    let mut found = 0;
+    let mut records = 0;
+    for entry in &recording.entries {
+        if let fake_pi::Entry::Out { record, .. } = entry {
+            records += 1;
+            found += usize::from(matches(record));
+            if found == nth {
+                return records.to_string();
             }
         }
     }
-    panic!("the dialog recording has no dialog");
+    panic!("the recording has no such record");
+}
+
+fn is_confirm(record: &Value) -> bool {
+    record["method"] == "confirm"
 }
 
 fn dialogs_close_when_pi_exits(h: &Harness) {
     let marker = scratch_dir().join("crashed");
     let launch = Launch::recording("dialog")
-        .fake("CRASH_AFTER", &records_through_dialog().to_string())
+        .fake("CRASH_AFTER", &records_through("dialog", 1, is_confirm))
         .fake("CRASH_ONCE", marker.to_str().unwrap());
     let host = h.start(&launch);
     let (mut c, seen) = Client::join(&host.socket, "conformance");
@@ -1275,4 +1288,61 @@ fn a_client_that_joins_mid_turn_gets_the_turn_so_far(h: &Harness) {
         "the turn was over too soon for this test"
     );
     assert_eq!(replay[..live.len()], live, "deltas of a running turn stay");
+}
+
+fn an_abort_that_pi_never_answered_ends_with_that_pi(h: &Harness) {
+    // Pi crashes right after the second question, before it answers the
+    // abort.
+    let marker = scratch_dir().join("crashed");
+    let launch = Launch::recording("dialog-abort")
+        .fake(
+            "CRASH_AFTER",
+            &records_through("dialog-abort", 2, is_confirm),
+        )
+        .fake("CRASH_ONCE", marker.to_str().unwrap());
+    let (host, mut c, mut seen) = ask(h, &launch);
+    c.command("k-2", json!({"type": "abort"}), &mut seen);
+    seen.extend(c.until(|m| m["status"] == "restarting"));
+    assert!(!seen.iter().any(|m| m["record"]["command"] == "abort"));
+    c.until_status("idle");
+    // The new Pi was not told to stop, so its question stays open.
+    let prompt = json!({"type": "prompt", "message": "Where am I?"});
+    let mut seen = Vec::new();
+    c.command("k-3", prompt, &mut seen);
+    seen.extend(c.until(|m| m.get("dialog").is_some()));
+    let id = dialog_ids(&seen).remove(0);
+    while let Some(m) = c.recv_within(QUIET) {
+        seen.push(m);
+    }
+    assert_eq!(closed(&seen), []);
+    let (_, w) = Client::hello(&host.socket, "check");
+    assert_eq!(w["openDialogs"], json!([id]));
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+}
+
+fn a_command_that_pi_never_answered_ends_with_that_pi(h: &Harness) {
+    // Pi crashes while its bash command runs.
+    let marker = scratch_dir().join("crashed");
+    let running = |r: &Value| r["type"] == "bash_execution_update";
+    let launch = Launch {
+        idle_timeout_ms: Some(300),
+        ..Launch::recording("user-bash")
+            .fake("CRASH_AFTER", &records_through("user-bash", 1, running))
+            .fake("CRASH_ONCE", marker.to_str().unwrap())
+    };
+    let host = h.start(&launch);
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    let hello = json!({"type": "prompt", "message": "Say hello"});
+    c.command("k-1", hello, &mut seen);
+    c.command(
+        "k-2",
+        json!({"type": "bash", "command": "sleep 1"}),
+        &mut seen,
+    );
+    if !seen.iter().any(|m| m["status"] == "restarting") {
+        c.until_status("restarting");
+    }
+    // The new Pi has nothing to do, so the idle stop works.
+    c.until_status("stopped");
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
 }
