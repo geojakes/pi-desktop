@@ -15,13 +15,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use pi_session_protocol::{ApiProblem, CreateSession, SessionInfo, Status};
+use pi_session_protocol::{
+    ApiProblem, ChangeFolder, ChangeSession, CreateSession, Folder, SessionInfo, SessionList,
+    Status,
+};
+use serde_json::json;
 
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
 use crate::launch::{self, PiFinder};
 use crate::process::stop_leftover_pi;
-use crate::session::{Config, PiLaunch, Session};
+use crate::session::{Config, News, PiLaunch, Session};
 use crate::trust;
 
 pub struct Options {
@@ -136,8 +140,24 @@ impl Manager {
         Ok(())
     }
 
-    pub fn list(&self) -> Result<Vec<SessionInfo>, Problem> {
-        Ok(self.index.sessions()?)
+    pub fn list(&self) -> Result<SessionList, Problem> {
+        Ok(SessionList {
+            sessions: self.index.sessions()?,
+            folders: self.folders()?,
+        })
+    }
+
+    pub fn folders(&self) -> Result<Vec<Folder>, Problem> {
+        let mut folders = self.index.folders()?;
+        for folder in &mut folders {
+            folder.missing = !Path::new(folder.path.as_str()).is_dir();
+        }
+        Ok(folders)
+    }
+
+    /// See [`Index::wait_for_change`].
+    pub fn wait_for_change(&self, seen: u64, time: Duration) -> u64 {
+        self.index.wait_for_change(seen, time)
     }
 
     fn info(&self, id: &str) -> Result<SessionInfo, Problem> {
@@ -151,38 +171,9 @@ impl Manager {
         if let Some(made) = self.index.session_by_key(&request.key)? {
             return Ok(made);
         }
-        let invalid = |message: String| Problem::new(400, "invalid", message);
-        let asked = Path::new(request.workspace.folder.as_str());
-        if !asked.is_absolute() {
-            return Err(invalid(format!("{} is not a full path", asked.display())));
-        }
-        let path = asked
-            .canonicalize()
-            .map_err(|e| invalid(format!("{}: {e}", asked.display())))?;
-        if !path.is_dir() {
-            return Err(invalid(format!("{} is not a folder", path.display())));
-        }
-        let folder = path
-            .to_str()
-            .ok_or_else(|| invalid(format!("{} is not UTF-8", path.display())))?;
-
-        if let Some(trusted) = request.trust {
-            self.index.set_trust(folder, trusted)?;
-        } else if self.index.trust(folder)?.is_none() {
-            let env = &self.pi.get(false).env;
-            let gated = trust::gated(&path, env);
-            if !gated.is_empty() && !trust::pi_decides(&path, env) {
-                let mut p = Problem::new(
-                    409,
-                    "trustNeeded",
-                    format!("{folder} has its own Pi settings, which may run programs"),
-                );
-                p.body.resources = gated.iter().map(|f| f.display().to_string()).collect();
-                return Err(p);
-            }
-        }
-
-        let session = self.index.add(&request.key, folder)?;
+        let folder = canonical(request.workspace.folder.as_str())?;
+        self.settle_trust(&folder, request.trust)?;
+        let session = self.index.add(&request.key, &folder)?;
         // The user is about to type, so Pi starts now.
         if let Err(p) = self.load(&session.id, true) {
             self.index.start_deleting(&session.id)?;
@@ -190,6 +181,115 @@ impl Manager {
             return Err(p);
         }
         self.info(&session.id)
+    }
+
+    /// Notes the user's answer about a folder's own settings. Without one, it
+    /// is an error if the user has to be asked.
+    fn settle_trust(&self, folder: &str, answer: Option<bool>) -> Result<(), Problem> {
+        if let Some(trusted) = answer {
+            return Ok(self.index.set_trust(folder, trusted)?);
+        }
+        if self.index.trust(folder)?.is_some() {
+            return Ok(());
+        }
+        let path = Path::new(folder);
+        let env = &self.pi.get(false).env;
+        let gated = trust::gated(path, env);
+        if gated.is_empty() || trust::pi_decides(path, env) {
+            return Ok(());
+        }
+        let mut p = Problem::new(
+            409,
+            "trustNeeded",
+            format!("{folder} has its own Pi settings, which may run programs"),
+        );
+        p.body.resources = gated.iter().map(|f| f.display().to_string()).collect();
+        Err(p)
+    }
+
+    pub fn change(&self, id: &str, change: &ChangeSession) -> Result<SessionInfo, Problem> {
+        let info = self.info(id)?;
+        let slot = self.slot(id);
+        // Not while it is loaded or deleted.
+        let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.info(id)?;
+        match change.archived {
+            Some(false) if info.archived => {
+                let folder = info.workspace.folder.as_str();
+                // A missing folder has no settings to ask about.
+                self.settle_trust(folder, change.trust)?;
+                self.index.set_archived(id, false)?;
+            }
+            Some(true) => {
+                self.index.set_archived(id, true)?;
+                if let Some(session) = &*slot {
+                    session.stop();
+                }
+            }
+            _ => {}
+        }
+        if let Some(title) = &change.title {
+            self.index.rename(id, title)?;
+            if let Some(session) = &*slot {
+                // Else Pi is told when it starts.
+                session.tell_pi(|| match self.index.take_untold_name(id) {
+                    Ok(name) => Some(json!({"type": "set_session_name", "name": name?})),
+                    Err(e) => {
+                        eprintln!("pi-host: {e}");
+                        None
+                    }
+                });
+            }
+        }
+        self.info(id)
+    }
+
+    pub fn add_folder(&self, request: &ChangeFolder) -> Result<Folder, Problem> {
+        let path = canonical(request.path.as_str())?;
+        self.index.add_folder(&path)?;
+        self.folder(&path)
+    }
+
+    fn folder(&self, path: &str) -> Result<Folder, Problem> {
+        let mut folder = self
+            .index
+            .folder(path)?
+            .ok_or_else(|| Problem::new(404, "notFound", format!("{path} is not in the list")))?;
+        folder.missing = !Path::new(path).is_dir();
+        Ok(folder)
+    }
+
+    /// Changes the user's answer about the folder's own settings.
+    pub fn change_folder(&self, request: &ChangeFolder) -> Result<Folder, Problem> {
+        let path = request.path.as_str();
+        self.folder(path)?;
+        if let Some(trusted) = request.trust {
+            self.index.set_trust(path, trusted)?;
+            for s in self.index.sessions()? {
+                if s.workspace.folder.as_str() == path {
+                    self.if_loaded(&s.id, Session::stop_if_idle);
+                }
+            }
+        }
+        self.folder(path)
+    }
+
+    /// Takes a folder off the list. Its sessions are archived, and its files
+    /// not touched.
+    pub fn remove_folder(&self, request: &ChangeFolder) -> Result<(), Problem> {
+        let path = request.path.as_str();
+        self.folder(path)?;
+        for id in self.index.remove_folder(path)? {
+            self.if_loaded(&id, Session::stop);
+        }
+        Ok(())
+    }
+
+    fn if_loaded(&self, id: &str, act: impl FnOnce(&Session)) {
+        let slot = self.slot(id);
+        if let Some(session) = &*slot.lock().unwrap_or_else(|e| e.into_inner()) {
+            act(session);
+        }
     }
 
     /// The session, for a client that wants to talk to it.
@@ -232,10 +332,26 @@ impl Manager {
                 start_now,
                 observer: Some({
                     let (index, id) = (self.index.clone(), id.to_owned());
-                    Box::new(move |status, needs_input| {
-                        if let Err(e) = index.set_state(&id, status, needs_input) {
+                    Box::new(move |news| {
+                        let saved = match news {
+                            News::State(status, asks) => index.set_state(&id, status, asks),
+                            News::Prompt(text) => index.prompted(&id, text),
+                            News::Name(name) => index.named_in_pi(&id, name),
+                        };
+                        if let Err(e) = saved {
                             eprintln!("pi-host: {e}");
                         }
+                    })
+                }),
+                refuse: Some({
+                    let (index, id) = (self.index.clone(), id.to_owned());
+                    Box::new(move || match index.session(&id) {
+                        Ok(Some(s)) if s.archived => {
+                            Some("This session is archived. Restore it to go on.".into())
+                        }
+                        Ok(Some(s)) => folder_problem(s.workspace.folder.as_str()),
+                        Ok(None) => None,
+                        Err(e) => Some(e.to_string()),
                     })
                 }),
                 idle_timeout: self.options.idle_timeout,
@@ -254,11 +370,12 @@ impl Manager {
         pi_session: String,
     ) -> crate::session::LaunchPi {
         let folder = info.workspace.folder.to_string();
+        let id = info.id.to_string();
         let (index, pi, guard) = (self.index.clone(), self.pi.clone(), self.guard.clone());
         let extra = self.options.pi_args.clone();
         Box::new(move || {
-            if !Path::new(&folder).is_dir() {
-                return Err(format!("The folder {folder} is not there any more."));
+            if let Some(problem) = folder_problem(&folder) {
+                return Err(problem);
             }
             let found = pi.get(false);
             let mut args = launch::pi_args(&guard, Some((&session_dir, &pi_session)))?;
@@ -268,6 +385,9 @@ impl Manager {
                 Some(true) => args.push("--approve".into()),
                 Some(false) => args.push("--no-approve".into()),
                 None => {}
+            }
+            if let Some(name) = index.take_untold_name(&id).map_err(|e| e.to_string())? {
+                args.extend(["--name".into(), name]);
             }
             args.extend(extra.iter().cloned());
             Ok(PiLaunch {
@@ -284,10 +404,7 @@ impl Manager {
     /// Stops the session's Pi. The next command starts it again.
     pub fn stop(&self, id: &str) -> Result<SessionInfo, Problem> {
         self.info(id)?;
-        let slot = self.slot(id);
-        if let Some(session) = &*slot.lock().unwrap_or_else(|e| e.into_inner()) {
-            session.stop();
-        }
+        self.if_loaded(id, Session::stop);
         self.info(id)
     }
 
@@ -371,6 +488,29 @@ impl Manager {
             }
         });
     }
+}
+
+fn folder_problem(folder: &str) -> Option<String> {
+    let there = Path::new(folder).is_dir();
+    (!there).then(|| format!("The folder {folder} is not there any more."))
+}
+
+/// The one name of a folder, however the client writes it.
+fn canonical(folder: &str) -> Result<String, Problem> {
+    let invalid = |message: String| Problem::new(400, "invalid", message);
+    let asked = Path::new(folder);
+    if !asked.is_absolute() {
+        return Err(invalid(format!("{folder} is not a full path")));
+    }
+    let path = asked
+        .canonicalize()
+        .map_err(|e| invalid(format!("{folder}: {e}")))?;
+    if !path.is_dir() {
+        return Err(invalid(format!("{} is not a folder", path.display())));
+    }
+    path.into_os_string()
+        .into_string()
+        .map_err(|path| invalid(format!("{} is not UTF-8", path.display())))
 }
 
 /// Opens a journal that a session of this process may be about to let go.

@@ -868,21 +868,25 @@ impl Host {
         }
         let (id, dialog) = st.dialogs.remove(pos);
         let mut response = json!({"type": "extension_ui_response", "id": dialog.pi_id});
+        let mut closed = json!({"id": id, "reason": "answered"});
         if let Some(v) = answer.value {
             response["value"] = json!(v);
+            // Typed text can be a secret, and is not passed on.
+            if dialog.method == "select" {
+                closed["answer"] = json!({"value": v});
+            }
         }
         if let Some(c) = answer.confirmed {
             response["confirmed"] = json!(c);
+            closed["answer"] = json!({"confirmed": c});
         }
         if answer.cancelled == Some(true) {
             response["cancelled"] = json!(true);
+            closed["answer"] = json!({"cancelled": true});
         }
         self.write_to_pi(&mut st, &response);
         st.last_activity = Instant::now();
-        self.emit(
-            &mut st,
-            ("dialogClosed", json!({"id": id, "reason": "answered"})),
-        );
+        self.emit(&mut st, ("dialogClosed", closed));
         None
     }
 }

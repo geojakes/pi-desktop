@@ -3,11 +3,12 @@
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use pi_session_protocol::{
-    self as proto, ApiError, CreateSession, HostInfo, Retired, SessionList, VersionRange,
+    self as proto, ApiError, ChangeFolder, CreateSession, HostInfo, Retired, VersionRange,
 };
 use pi_session_wire::{self as wire, Receiver, Request, Sender, is_same_user};
 use serde::Serialize;
@@ -30,6 +31,11 @@ impl Output for Sender {
         Sender::close(self)
     }
 }
+
+/// The least time between two lists for a client.
+const LIST_PAUSE: Duration = Duration::from_secs(1);
+/// How often to look whether a folder has gone, or come back.
+const FOLDER_CHECK: Duration = Duration::from_secs(5);
 
 pub struct Api {
     pub manager: Arc<Manager>,
@@ -71,7 +77,41 @@ fn ok(status: u16, body: &impl Serialize) -> Answer {
     Ok((status, body))
 }
 
+fn parse<T: serde::de::DeserializeOwned>(request: &Request) -> Result<T, Problem> {
+    serde_json::from_slice(&request.body).map_err(|e| Problem::new(400, "invalid", e.to_string()))
+}
+
 impl Api {
+    /// Sends the list now and after each change, until the client is gone.
+    fn watch_list(&self, mut receiver: Receiver, mut sender: Sender) -> std::io::Result<()> {
+        let gone = Arc::new(AtomicBool::new(false));
+        let reader = gone.clone();
+        thread::spawn(move || {
+            // There is nothing to say to this path. This answers pings.
+            while let Ok(Some(_)) = receiver.receive() {}
+            reader.store(true, Ordering::SeqCst);
+        });
+        let mut sent = String::new();
+        let mut seen = 0;
+        while !gone.load(Ordering::SeqCst) {
+            // Before the list is read, so that no change is missed.
+            seen = self.manager.wait_for_change(seen, Duration::ZERO);
+            let list = match self.manager.list() {
+                Ok(list) => list,
+                Err(_) => break,
+            };
+            let list = serde_json::to_string(&list)?;
+            if list != sent {
+                sender.send([&*list])?;
+                sent = list;
+                thread::sleep(LIST_PAUSE);
+            }
+            seen = self.manager.wait_for_change(seen, FOLDER_CHECK);
+        }
+        sender.close();
+        Ok(())
+    }
+
     fn connection(&self, stream: UnixStream) -> std::io::Result<()> {
         let request = match wire::read_request(&stream) {
             Ok(Some(request)) => request,
@@ -83,6 +123,14 @@ impl Api {
         };
         let path = request.path.clone();
         let path: Vec<&str> = path.split('/').skip(1).collect();
+        if let ("GET", ["sessions", "live"]) = (request.method.as_str(), &path[..]) {
+            if !request.wants_websocket() {
+                let problem = Problem::new(400, "invalid", "this path needs a WebSocket");
+                return refuse(&stream, problem);
+            }
+            let (receiver, sender) = request.accept(stream)?;
+            return self.watch_list(receiver, sender);
+        }
         if let ("GET", ["sessions", id, "live"]) = (request.method.as_str(), &path[..]) {
             if !request.wants_websocket() {
                 let problem = Problem::new(400, "invalid", "this path needs a WebSocket");
@@ -115,14 +163,19 @@ impl Api {
     fn answer(&self, request: &Request, path: &[&str]) -> Answer {
         let manager = &self.manager;
         match (request.method.as_str(), path) {
-            ("GET", ["sessions"]) => {
-                let sessions = manager.list()?;
-                ok(200, &SessionList { sessions })
-            }
+            ("GET", ["sessions"]) => ok(200, &manager.list()?),
             ("POST", ["sessions"]) => {
-                let body: CreateSession = serde_json::from_slice(&request.body)
-                    .map_err(|e| Problem::new(400, "invalid", e.to_string()))?;
+                let body: CreateSession = parse(request)?;
                 ok(201, &manager.create(&body)?)
+            }
+            ("PATCH", ["sessions", id]) => ok(200, &manager.change(id, &parse(request)?)?),
+            ("GET", ["folders"]) => ok(200, &manager.folders()?),
+            ("POST", ["folders"]) => ok(201, &manager.add_folder(&parse(request)?)?),
+            ("PATCH", ["folders"]) => ok(200, &manager.change_folder(&parse(request)?)?),
+            ("DELETE", ["folders"]) => {
+                let body: ChangeFolder = parse(request)?;
+                manager.remove_folder(&body)?;
+                ok(200, &serde_json::json!({}))
             }
             ("POST", ["sessions", id, "stop"]) => ok(200, &manager.stop(id)?),
             ("DELETE", ["sessions", id]) => {

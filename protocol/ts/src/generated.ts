@@ -69,6 +69,9 @@ export interface PiSessionProtocol {
   hostInfo?: HostInfo;
   piCheck?: PiCheck;
   retired?: Retired;
+  changeSession?: ChangeSession;
+  folder?: Folder;
+  changeFolder?: ChangeFolder;
 }
 /**
  * The first message on every connection. The host answers with `welcome` or `refused`.
@@ -409,6 +412,27 @@ export interface DialogClosed {
    * `answered`: a client answered. `timedOut`: the dialog's own timeout passed. `withdrawn`: Pi closed it without an answer. `cancelled`: the host cancelled it, for example because a client sent `abort`. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.
    */
   reason: "answered" | "timedOut" | "withdrawn" | "cancelled" | "piExited" | "stopped";
+  /**
+   * For `answered`: what the client chose. Text typed into an input or editor dialog is left out, because it can be a password or a key and the journal is kept on disk.
+   */
+  answer?: GivenAnswer;
+}
+/**
+ * One of the three is set.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "GivenAnswer".
+ */
+export interface GivenAnswer {
+  /**
+   * The answer to a confirm dialog.
+   */
+  confirmed?: boolean;
+  /**
+   * The chosen option of a select dialog.
+   */
+  value?: string;
+  cancelled?: boolean;
 }
 /**
  * One session in the session API. Clients ignore fields they do not know, here and in every other answer of the API.
@@ -435,6 +459,14 @@ export interface SessionInfo {
    * A dialog waits for an answer.
    */
   needsInput: boolean;
+  /**
+   * The name the user gave the session, else the one an extension gave it, else the first line of the first prompt. Not there before the first prompt.
+   */
+  title?: string;
+  /**
+   * Set aside: its commands are refused with `unavailable` until it is restored.
+   */
+  archived?: boolean;
 }
 /**
  * Where a session works. On a device: a folder. (A gateway will use an environment and its repositories instead.)
@@ -449,13 +481,34 @@ export interface Workspace {
   folder: string;
 }
 /**
- * The answer to `GET /sessions`: the most recently changed session first.
+ * The answer to `GET /sessions`, and each message of the WebSocket at `GET /sessions/live`: all sessions, also archived ones, the most recently changed first. The WebSocket sends it on connecting and after changes, at most once a second. Each message is complete.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "SessionList".
  */
 export interface SessionList {
   sessions: SessionInfo[];
+  /**
+   * Local hosts only: the folders in the sidebar, by path.
+   */
+  folders?: Folder[];
+}
+/**
+ * A folder in the sidebar of a local host.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "Folder".
+ */
+export interface Folder {
+  path: string;
+  /**
+   * It is not there any more. Its sessions can be read, but their commands are refused.
+   */
+  missing?: boolean;
+  /**
+   * The user's answer to the trust question, if they gave one in the app.
+   */
+  trust?: boolean;
 }
 /**
  * The body of `POST /sessions`, which starts a session and answers 201 with its SessionInfo.
@@ -560,4 +613,37 @@ export interface Retired {
    * False if a session is working or waits for an answer. The host then carries on.
    */
   retired: boolean;
+}
+/**
+ * The body of `PATCH /sessions/{id}`, which answers with the changed SessionInfo.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ChangeSession".
+ */
+export interface ChangeSession {
+  /**
+   * The user's name for the session. Empty: back to the automatic one.
+   */
+  title?: string;
+  /**
+   * True stops the session's Pi and sets the session aside. False restores it, and its folder to the list.
+   */
+  archived?: boolean;
+  /**
+   * With `archived: false`: as in CreateSession, for a folder that was removed from the list. Without it, the host can answer 409 `trustNeeded`.
+   */
+  trust?: boolean;
+}
+/**
+ * The body of `POST /folders` (list a folder), `PATCH /folders` (change the trust answer) and `DELETE /folders` (take it off the list, forget the trust answer and archive its sessions). Files in the folder are never touched. The first two answer with the Folder.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ChangeFolder".
+ */
+export interface ChangeFolder {
+  path: string;
+  /**
+   * For `PATCH`. An idle Pi is stopped, so that the answer counts from its next start; a busy one keeps going.
+   */
+  trust?: boolean;
 }

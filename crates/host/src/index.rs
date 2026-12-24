@@ -1,17 +1,17 @@
-//! The list of this device's sessions, and the folders the user has been
-//! asked about, in one SQLite file. What a session said is in its own
-//! journal.
+//! The list of this device's sessions and folders, in one SQLite file. What a
+//! session said is in its own journal.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pi_session_protocol::{SessionInfo, Status, Workspace};
+use pi_session_protocol::{Folder, SessionInfo, Status, Workspace};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
 
-const SCHEMA_VERSION: i64 = 1;
-const SCHEMA: &str = "
+/// Each brings the file from the version before to the next one.
+const STEPS: [&str; 2] = [
+    "
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
     -- The client's key for the request that made it.
@@ -25,7 +25,30 @@ CREATE TABLE sessions (
     deleting INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE folders (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL) WITHOUT ROWID;
-";
+",
+    "
+ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+-- Where a title can come from: the user, an extension, the first prompt.
+ALTER TABLE sessions ADD COLUMN user_name TEXT;
+ALTER TABLE sessions ADD COLUMN pi_name TEXT;
+ALTER TABLE sessions ADD COLUMN first_prompt TEXT;
+-- The name that Pi must still be told, and the last one it was told.
+ALTER TABLE sessions ADD COLUMN untold_name TEXT;
+ALTER TABLE sessions ADD COLUMN told_name TEXT;
+ALTER TABLE folders RENAME TO old_folders;
+CREATE TABLE folders (
+    path TEXT PRIMARY KEY,
+    -- The answer to the trust question; NULL if it was not asked.
+    trusted INTEGER
+) WITHOUT ROWID;
+INSERT INTO folders SELECT path, trusted FROM old_folders;
+DROP TABLE old_folders;
+INSERT OR IGNORE INTO folders SELECT folder, NULL FROM sessions;
+",
+];
+
+/// Titles are for a sidebar.
+const TITLE_CHARS: usize = 80;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
@@ -37,7 +60,12 @@ pub enum IndexError {
 
 type Result<T> = std::result::Result<T, IndexError>;
 
-pub struct Index(Mutex<Connection>);
+pub struct Index {
+    db: Mutex<Connection>,
+    /// Counts the changes that a sidebar must know of.
+    changes: Mutex<u64>,
+    changed: Condvar,
+}
 
 impl Index {
     pub fn open(path: &Path) -> Result<Self> {
@@ -45,21 +73,51 @@ impl Index {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > SCHEMA_VERSION {
+        let version: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let Some(steps) = STEPS.get(version..) else {
             return Err(IndexError::TooNew);
+        };
+        let tx = db.transaction()?;
+        for step in steps {
+            tx.execute_batch(step)?;
         }
-        if version == 0 {
-            let tx = db.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+        tx.pragma_update(None, "user_version", STEPS.len())?;
+        tx.commit()?;
+        Ok(Self {
+            db: Mutex::new(db),
+            changes: Mutex::new(0),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Runs one statement. Returns whether it changed a row.
+    fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
+        let changed = self.db().prepare_cached(sql)?.execute(params)? > 0;
+        if changed {
+            self.touch();
         }
-        Ok(Self(Mutex::new(db)))
+        Ok(changed)
+    }
+
+    /// Wakes everybody in `wait_for_change`.
+    fn touch(&self) {
+        *self.changes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits for a change after the `seen`th, at most this long. Returns the
+    /// number of the latest change.
+    pub fn wait_for_change(&self, seen: u64, time: Duration) -> u64 {
+        let changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let (changes, _) = self
+            .changed
+            .wait_timeout_while(changes, time, |now| *now == seen)
+            .unwrap_or_else(|e| e.into_inner());
+        *changes
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The most recently changed first.
@@ -92,44 +150,126 @@ impl Index {
             .optional()?)
     }
 
+    /// Adds a session, and its folder if it is not listed.
     pub fn add(&self, key: &str, folder: &str) -> Result<SessionInfo> {
-        let now = now_ms();
-        Ok(self.db().query_row(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(ADD_FOLDER, [folder])?;
+        let id: String = tx.query_row(
             "INSERT INTO sessions
+               (id, key, folder, created_ms, updated_ms, status, needs_input, deleting)
              VALUES (lower(hex(randomblob(8))), ?1, ?2, ?3, ?3, 'stopped', 0, 0)
-             RETURNING id, folder, created_ms, updated_ms, status, needs_input",
-            params![key, folder, now],
-            info,
-        )?)
+             RETURNING id",
+            params![key, folder, now_ms()],
+            |r| r.get(0),
+        )?;
+        let made = tx.query_row(&format!("{SELECT} WHERE id = ?1"), [id], info)?;
+        tx.commit()?;
+        drop(db);
+        self.touch();
+        Ok(made)
     }
 
     /// Saves a session's state. It counts as an update when Pi starts or
     /// ends work, or asks something; not when an idle Pi is stopped.
     pub fn set_state(&self, id: &str, status: Status, needs_input: bool) -> Result<()> {
-        self.db()
-            .prepare_cached(
-                "UPDATE sessions SET
-                   updated_ms = CASE
-                     WHEN (status = 'working') != (?2 = 'working') OR needs_input != ?3
-                     THEN max(updated_ms, ?4) ELSE updated_ms END,
-                   status = ?2, needs_input = ?3
-                 WHERE id = ?1",
-            )?
-            .execute(params![id, json!(status).as_str(), needs_input, now_ms()])?;
+        self.execute(
+            "UPDATE sessions SET
+               updated_ms = CASE
+                 WHEN (status = 'working') != (?2 = 'working') OR needs_input != ?3
+                 THEN max(updated_ms, ?4) ELSE updated_ms END,
+               status = ?2, needs_input = ?3
+             WHERE id = ?1 AND (status != ?2 OR needs_input != ?3)",
+            params![id, json!(status).as_str(), needs_input, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Pi began to work on a prompt. The first one names the session.
+    pub fn prompted(&self, id: &str, text: &str) -> Result<()> {
+        if let Some(title) = title(text) {
+            self.execute(
+                "UPDATE sessions SET first_prompt = ?2 WHERE id = ?1 AND first_prompt IS NULL",
+                params![id, title],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The session has this name in Pi now. Unless it is the one that Pi was
+    /// told, an extension chose it.
+    pub fn named_in_pi(&self, id: &str, name: &str) -> Result<()> {
+        self.execute(
+            "UPDATE sessions SET pi_name = ?2, told_name = NULL
+             WHERE id = ?1 AND told_name IS NOT ?3 AND pi_name IS NOT ?2",
+            params![id, title(name), name],
+        )?;
+        Ok(())
+    }
+
+    /// The user names the session. Without a name, it goes back to the
+    /// automatic title.
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        self.execute(
+            "UPDATE sessions SET user_name = ?2,
+               -- Pi has no way to remove a name.
+               untold_name = coalesce(?2, pi_name, first_prompt)
+             WHERE id = ?1",
+            params![id, title(name)],
+        )?;
+        Ok(())
+    }
+
+    /// The name that Pi must be told, once: the caller tells it.
+    pub fn take_untold_name(&self, id: &str) -> Result<Option<String>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let name: Option<String> = tx
+            .query_row(
+                "SELECT untold_name FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if name.is_some() {
+            tx.execute(
+                "UPDATE sessions SET told_name = untold_name, untold_name = NULL WHERE id = ?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(name)
+    }
+
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE sessions SET archived = ?2 WHERE id = ?1",
+            params![id, archived],
+        )?;
+        if !archived {
+            tx.execute(
+                "INSERT OR IGNORE INTO folders SELECT folder, NULL FROM sessions WHERE id = ?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        drop(db);
+        self.touch();
         Ok(())
     }
 
     /// The first step of deleting a session.
     pub fn start_deleting(&self, id: &str) -> Result<()> {
-        self.db()
-            .execute("UPDATE sessions SET deleting = 1 WHERE id = ?1", [id])?;
+        self.execute("UPDATE sessions SET deleting = 1 WHERE id = ?1", [id])?;
         Ok(())
     }
 
     /// The last step, once the session's files are gone.
     pub fn remove(&self, id: &str) -> Result<()> {
-        self.db()
-            .execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        self.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -141,20 +281,55 @@ impl Index {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The user's answer for this folder, if they gave one in the app.
-    pub fn trust(&self, folder: &str) -> Result<Option<bool>> {
+    /// By path. Does not say which are missing.
+    pub fn folders(&self) -> Result<Vec<Folder>> {
+        let db = self.db();
+        let mut q = db.prepare_cached("SELECT path, trusted FROM folders ORDER BY path")?;
+        let rows = q.query_map([], folder)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn folder(&self, path: &str) -> Result<Option<Folder>> {
         Ok(self
             .db()
             .query_row(
-                "SELECT trusted FROM folders WHERE path = ?1",
-                [folder],
-                |r| r.get(0),
+                "SELECT path, trusted FROM folders WHERE path = ?1",
+                [path],
+                folder,
             )
             .optional()?)
     }
 
+    pub fn add_folder(&self, path: &str) -> Result<()> {
+        self.execute(ADD_FOLDER, [path])?;
+        Ok(())
+    }
+
+    /// Takes the folder off the list, forgets the user's answer about it,
+    /// and archives its sessions. Returns those that were not archived.
+    pub fn remove_folder(&self, path: &str) -> Result<Vec<String>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let archived = tx
+            .prepare(
+                "UPDATE sessions SET archived = 1 WHERE folder = ?1 AND archived = 0 RETURNING id",
+            )?
+            .query_map([path], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM folders WHERE path = ?1", [path])?;
+        tx.commit()?;
+        drop(db);
+        self.touch();
+        Ok(archived)
+    }
+
+    /// The user's answer for this folder, if they gave one in the app.
+    pub fn trust(&self, folder: &str) -> Result<Option<bool>> {
+        Ok(self.folder(folder)?.and_then(|f| f.trust))
+    }
+
     pub fn set_trust(&self, folder: &str, trusted: bool) -> Result<()> {
-        self.db().execute(
+        self.execute(
             "INSERT OR REPLACE INTO folders VALUES (?1, ?2)",
             params![folder, trusted],
         )?;
@@ -162,30 +337,48 @@ impl Index {
     }
 }
 
-const SELECT: &str = "SELECT id, folder, created_ms, updated_ms, status, needs_input FROM sessions";
+/// The first line that says something, shortened.
+fn title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut chars = line.chars();
+    let mut title: String = chars.by_ref().take(TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        title.pop();
+        title.truncate(title.trim_end().len());
+        title.push('…');
+    }
+    Some(title)
+}
+
+const ADD_FOLDER: &str = "INSERT OR IGNORE INTO folders VALUES (?1, NULL)";
+
+fn folder(r: &Row) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        path: r.get::<_, String>(0)?.try_into().map_err(|e| bad(0, e))?,
+        missing: false,
+        trust: r.get(1)?,
+    })
+}
+
+fn bad(column: usize, e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
+}
+
+const SELECT: &str = "SELECT id, folder, created_ms, updated_ms, status, needs_input, archived,
+    coalesce(user_name, pi_name, first_prompt) FROM sessions";
 
 fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
-    let bad = |i: usize| {
-        move |e: Box<dyn std::error::Error + Send + Sync>| {
-            rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, e)
-        }
-    };
     Ok(SessionInfo {
-        id: r
-            .get::<_, String>(0)?
-            .try_into()
-            .map_err(|e| bad(0)(Box::new(e)))?,
+        id: r.get::<_, String>(0)?.try_into().map_err(|e| bad(0, e))?,
         workspace: Workspace {
-            folder: r
-                .get::<_, String>(1)?
-                .try_into()
-                .map_err(|e| bad(1)(Box::new(e)))?,
+            folder: r.get::<_, String>(1)?.try_into().map_err(|e| bad(1, e))?,
         },
         created_at: r.get(2)?,
         updated_at: r.get(3)?,
-        status: serde_json::from_value(json!(r.get::<_, String>(4)?))
-            .map_err(|e| bad(4)(Box::new(e)))?,
+        status: serde_json::from_value(json!(r.get::<_, String>(4)?)).map_err(|e| bad(4, e))?,
         needs_input: r.get(5)?,
+        archived: r.get(6)?,
+        title: r.get(7)?,
     })
 }
 
@@ -198,6 +391,92 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_names_a_session() {
+        let i = Index::open(Path::new(":memory:")).unwrap();
+        let id = i.add("k", "/a").unwrap().id.to_string();
+        let title = || i.session(&id).unwrap().unwrap().title;
+        assert_eq!(title(), None);
+        i.prompted(&id, "\n  Fix the bug  \nin add.js").unwrap();
+        i.prompted(&id, "Something else").unwrap();
+        assert_eq!(title().as_deref(), Some("Fix the bug"));
+        i.named_in_pi(&id, "bugfix").unwrap();
+        assert_eq!(title().as_deref(), Some("bugfix"));
+
+        i.rename(&id, "My bug").unwrap();
+        assert_eq!(title().as_deref(), Some("My bug"));
+        assert_eq!(i.take_untold_name(&id).unwrap().as_deref(), Some("My bug"));
+        assert_eq!(i.take_untold_name(&id).unwrap(), None, "told once");
+        // Pi repeats what it was told. That is not an extension's choice.
+        i.named_in_pi(&id, "My bug").unwrap();
+        i.rename(&id, " ").unwrap();
+        assert_eq!(title().as_deref(), Some("bugfix"));
+        assert_eq!(i.take_untold_name(&id).unwrap().as_deref(), Some("bugfix"));
+        // An extension's name waits behind the user's.
+        i.rename(&id, "Mine").unwrap();
+        i.named_in_pi(&id, "theirs").unwrap();
+        assert_eq!(title().as_deref(), Some("Mine"));
+
+        let long = "ä".repeat(TITLE_CHARS + 1);
+        i.rename(&id, &long).unwrap();
+        assert_eq!(title().unwrap().chars().count(), TITLE_CHARS);
+    }
+
+    #[test]
+    fn folders_come_and_go_with_their_sessions() {
+        let i = Index::open(Path::new(":memory:")).unwrap();
+        let a = i.add("k-a", "/a").unwrap().id;
+        let b = i.add("k-b", "/b").unwrap().id;
+        i.set_trust("/a", true).unwrap();
+        let paths = || -> Vec<String> {
+            let all = i.folders().unwrap();
+            all.iter().map(|f| f.path.to_string()).collect()
+        };
+        assert_eq!(paths(), ["/a", "/b"]);
+        let seen = i.wait_for_change(0, Duration::ZERO);
+        assert_eq!(i.remove_folder("/a").unwrap(), [a.to_string()]);
+        assert!(i.wait_for_change(seen, Duration::ZERO) > seen);
+        assert_eq!(paths(), ["/b"]);
+        let archived = |id: &str| i.session(id).unwrap().unwrap().archived;
+        assert!(archived(&a) && !archived(&b));
+        i.set_archived(&a, false).unwrap();
+        assert_eq!(paths(), ["/a", "/b"]);
+        assert!(!archived(&a));
+        assert_eq!(i.trust("/a").unwrap(), None, "the answer is forgotten");
+    }
+
+    #[test]
+    fn a_list_of_the_first_version_is_kept() {
+        let dir = std::env::temp_dir().join(format!("pi-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("host.db");
+        let _ = std::fs::remove_file(&file);
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(STEPS[0]).unwrap();
+        db.execute_batch(
+            "INSERT INTO sessions VALUES ('s1', 'k1', '/a', 5, 6, 'idle', 0, 0);
+             INSERT INTO sessions VALUES ('s2', 'k2', '/b', 5, 7, 'idle', 0, 0);
+             INSERT INTO folders VALUES ('/a', 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(db);
+        let i = Index::open(&file).unwrap();
+        let ids: Vec<_> = i
+            .sessions()
+            .unwrap()
+            .iter()
+            .map(|s| s.id.to_string())
+            .collect();
+        assert_eq!(ids, ["s2", "s1"]);
+        assert_eq!(i.trust("/a").unwrap(), Some(false));
+        assert_eq!(i.trust("/b").unwrap(), None);
+        assert_eq!(i.folders().unwrap().len(), 2);
+        drop(i);
+        Index::open(&file).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_session_moves_up_only_when_something_happened() {

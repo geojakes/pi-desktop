@@ -1,7 +1,7 @@
 //! Pi Desktop: a window on the Pi sessions of this device.
 //!
 //! The sessions belong to pi-host, which runs in the background. The app
-//! starts it, and shows one session at a time. Quitting the app leaves the
+//! starts it, lists them, and shows one session at a time. Quitting the app leaves the
 //! sessions running.
 //!
 //! Usage: `pi-desktop [FOLDER]`. Opens the latest session, or the latest one
@@ -11,6 +11,7 @@
 //! and starts a separate host for them, without a launch agent.
 
 mod card;
+mod sidebar;
 mod transcript;
 mod view;
 
@@ -37,7 +38,7 @@ fn main() {
             })
             .detach();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(720.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1080.), px(720.)), cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Pi Desktop".into()),
                     ..Default::default()

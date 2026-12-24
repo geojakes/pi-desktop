@@ -70,9 +70,22 @@ pub struct PiLaunch {
 /// attempt: it says why Pi cannot run, for the user to read.
 pub type LaunchPi = Box<dyn Fn() -> Result<PiLaunch, String> + Send + Sync>;
 
-/// Told the session's status, and whether a dialog is open, when either
-/// changes. Called with the session locked, so it must not call back.
-pub type Observer = Box<dyn Fn(Status, bool) + Send + Sync>;
+/// What a list of sessions wants to know.
+pub enum News<'a> {
+    /// The status, and whether a dialog is open. One of them has changed.
+    State(Status, bool),
+    /// Pi began to work on this prompt.
+    Prompt(&'a str),
+    /// The session's name in Pi has changed.
+    Name(&'a str),
+}
+
+/// Called with the session locked, so it must not call back.
+pub type Observer = Box<dyn Fn(News) + Send + Sync>;
+
+/// Asked before each command: why the session takes none now. Called with the
+/// session locked, so it must not call back.
+pub type Refuse = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct Config {
     pub launch: LaunchPi,
@@ -81,6 +94,7 @@ pub struct Config {
     /// Start Pi now. Otherwise the first command does.
     pub start_now: bool,
     pub observer: Option<Observer>,
+    pub refuse: Option<Refuse>,
     /// Stop Pi after this long idle. `None` keeps it running.
     pub idle_timeout: Option<Duration>,
     /// Give up after this many unexpected exits within a minute.
@@ -136,6 +150,8 @@ struct State {
     epoch_unused: bool,
     status: Status,
     observer: Option<Observer>,
+    /// The last prompt that was given to Pi.
+    prompt: Option<String>,
     pi_version: Option<String>,
     /// The end of what Pi wrote to stderr since it was started.
     stderr: String,
@@ -180,6 +196,7 @@ struct State {
 
 pub struct Session {
     launch: LaunchPi,
+    refuse: Option<Refuse>,
     idle_timeout: Option<Duration>,
     max_restarts: u32,
     state: Mutex<State>,
@@ -200,6 +217,7 @@ impl Session {
         };
         let session = Arc::new(Self {
             launch: config.launch,
+            refuse: config.refuse,
             idle_timeout: config.idle_timeout,
             max_restarts: config.max_restarts,
             state: Mutex::new(State {
@@ -208,6 +226,7 @@ impl Session {
                 epoch_unused: true,
                 status: first,
                 observer: config.observer,
+                prompt: None,
                 pi_version: config.pi_version,
                 stderr: String::new(),
                 clients: HashMap::new(),
@@ -238,7 +257,7 @@ impl Session {
             let mut st = session.lock();
             // The Pi that asked these died with the previous host.
             for id in left_open {
-                st.close_dialog(&id, "piExited");
+                st.close_dialog(&id, "piExited", None);
             }
             // The epoch is in the journal, and on disk, before any client
             // can hear of it.
@@ -306,16 +325,33 @@ impl Session {
         self.changed.notify_all();
     }
 
+    /// Stops Pi unless it has something to do or waits for an answer.
+    pub fn stop_if_idle(&self) {
+        let mut st = self.lock();
+        if !st.is_busy() {
+            st.want_running = false;
+            self.ask_pi_to_stop(&mut st);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Sends Pi a command of the host's own, if Pi runs: `command` is called
+    /// only then.
+    pub fn tell_pi(&self, command: impl FnOnce() -> Option<Value>) {
+        let mut st = self.lock();
+        if st.pi_ready()
+            && let Some(command) = command()
+        {
+            st.write_to_pi(&command);
+        }
+    }
+
     /// Takes no more commands from now on. False, and nothing changes, if Pi
     /// has something to do or waits for an answer.
     pub fn retire(&self) -> bool {
         let mut st = self.lock();
-        let busy = !matches!(st.status, Status::Idle | Status::Stopped | Status::Failed)
-            || !st.dialogs.is_empty()
-            || !st.unanswered.is_empty()
-            || !st.in_flight.is_empty();
-        st.retiring = !busy;
-        !busy
+        st.retiring = !st.is_busy();
+        st.retiring
     }
 
     /// Takes commands again after [`Session::retire`].
@@ -386,7 +422,7 @@ impl Session {
             st.pi = None;
             for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
                 let reason = if st.stopping { "stopped" } else { "piExited" };
-                st.close_dialog(&id, reason);
+                st.close_dialog(&id, reason, None);
             }
             st.turn_start = None;
             st.compacting = false;
@@ -735,6 +771,8 @@ impl Session {
                 "blocked",
                 format!("{kind} is not allowed: it would replace the session under the host"),
             )))
+        } else if let Some(why) = self.why_not(&st, &kind) {
+            Ok(Some(refuse("unavailable", why)))
         } else {
             st = self.wait_for_pi(st);
             if st.pi_ready() {
@@ -764,6 +802,15 @@ impl Session {
         self.changed.notify_all();
     }
 
+    /// Why this command must not go to Pi. A Pi that runs can always be told
+    /// to stop what it does.
+    fn why_not(&self, st: &State, kind: &str) -> Option<String> {
+        if kind == "abort" && st.pi_ready() {
+            return None;
+        }
+        self.refuse.as_ref()?()
+    }
+
     /// Closes a client's connection in place of an ack. The client connects
     /// to the next host and sends its command there.
     fn send_away(&self, st: &mut State, conn: u64) {
@@ -790,8 +837,15 @@ impl Session {
             .save_ack(client, key, &proto::encode(&ack), proto::COMMAND_KEY_TTL)?;
         st.last_activity = Instant::now();
         let aborts = command.kind() == "abort";
+        let prompt = match (command.kind(), command.fields().get("message")) {
+            ("prompt", Some(Value::String(text))) => Some(text.clone()),
+            _ => None,
+        };
         if st.write_to_pi(&Value::Object(command.with_id(&id))) {
             st.unanswered.insert(id);
+            if prompt.is_some() {
+                st.prompt = prompt;
+            }
             if aborts {
                 st.aborting = true;
                 for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
@@ -846,6 +900,14 @@ impl Session {
 }
 
 impl State {
+    /// Pi has something to do, or waits for an answer.
+    fn is_busy(&self) -> bool {
+        !matches!(self.status, Status::Idle | Status::Stopped | Status::Failed)
+            || !self.dialogs.is_empty()
+            || !self.unanswered.is_empty()
+            || !self.in_flight.is_empty()
+    }
+
     fn pi_ready(&self) -> bool {
         self.pi.as_ref().is_some_and(|pi| pi.stdin.is_some())
     }
@@ -927,8 +989,12 @@ impl State {
     }
 
     fn tell_observer(&self) {
+        self.tell(News::State(self.status, !self.dialogs.is_empty()));
+    }
+
+    fn tell(&self, news: News) {
         if let Some(observer) = &self.observer {
-            observer(self.status, !self.dialogs.is_empty());
+            observer(news);
         }
     }
 
@@ -949,13 +1015,14 @@ impl State {
         }
     }
 
-    fn close_dialog(&mut self, id: &str, reason: &str) {
+    /// `answer` is what the client chose, never what the user typed.
+    fn close_dialog(&mut self, id: &str, reason: &str, answer: Option<Value>) {
         self.dialogs.retain(|d| d.id != id);
-        self.emit(
-            "dialogClosed",
-            json!({"id": id, "reason": reason}),
-            Change::DialogClosed(id),
-        );
+        let mut closed = json!({"id": id, "reason": reason});
+        if let Some(answer) = answer {
+            closed["answer"] = answer;
+        }
+        self.emit("dialogClosed", closed, Change::DialogClosed(id));
         self.tell_observer();
     }
 
@@ -970,7 +1037,7 @@ impl State {
             json!({"type": "extension_ui_response", "id": dialog.pi_id, "cancelled": true});
         self.write_to_pi(&response);
         self.last_activity = Instant::now();
-        self.close_dialog(id, reason);
+        self.close_dialog(id, reason, None);
     }
 
     /// Returns how long until the next dialog times out.
@@ -1028,6 +1095,16 @@ impl State {
                 self.turn_start = Some(self.journal.last_seq() + 1);
             }
             "compaction_start" => self.compacting = true,
+            "message_start" if record["message"]["role"] == "user" => {
+                // The prompt as the user wrote it: Pi replaces a `/skill`
+                // or a template with its text.
+                if let Some(prompt) = self.prompt.take() {
+                    self.tell(News::Prompt(&prompt));
+                }
+            }
+            "session_info_changed" => {
+                self.tell(News::Name(record["name"].as_str().unwrap_or_default()));
+            }
             _ => {}
         }
         if self.turn_start.is_some() || self.compacting {
@@ -1101,13 +1178,16 @@ impl State {
             .find(|d| d.id == answer.dialog)
             .ok_or("it is not open")?;
         let mut response = json!({"type": "extension_ui_response", "id": dialog.pi_id});
+        let mut given = None;
         if answer.cancelled == Some(true) {
             response["cancelled"] = json!(true);
+            given = Some(json!({"cancelled": true}));
         } else if dialog.method == "confirm" {
             let yes = answer
                 .confirmed
                 .ok_or("a confirm dialog needs confirmed or cancelled")?;
             response["confirmed"] = json!(yes);
+            given = Some(json!({"confirmed": yes}));
         } else {
             let value = answer
                 .value
@@ -1120,12 +1200,17 @@ impl State {
                 ));
             }
             response["value"] = json!(value);
+            // What the user typed may be a password. It must not get into
+            // the journal.
+            if dialog.method == "select" {
+                given = Some(json!({"value": value}));
+            }
         }
         if !self.write_to_pi(&response) {
             return Err("Pi is not running".into());
         }
         self.last_activity = Instant::now();
-        self.close_dialog(&answer.dialog, "answered");
+        self.close_dialog(&answer.dialog, "answered", given);
         Ok(())
     }
 

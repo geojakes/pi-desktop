@@ -1,7 +1,9 @@
 //! What a window shows of a session: the transcript, open questions, and
 //! what Pi is doing.
 
-use pi_session_protocol::{Answer, Dialog, DialogClosedReason, HostMessage, Status, StatusMessage};
+use pi_session_protocol::{
+    Answer, Dialog, DialogClosedReason, GivenAnswer, HostMessage, Status, StatusMessage,
+};
 use serde_json::Value;
 
 use crate::client::Update;
@@ -52,6 +54,18 @@ impl Reply {
             Self::Cancel => answer.cancelled = Some(true),
         }
         answer
+    }
+
+    /// What another window answered, or this one before it was closed. The
+    /// host does not tell what was typed.
+    fn of(answer: &GivenAnswer) -> Option<Self> {
+        match (answer.confirmed, &answer.value, answer.cancelled) {
+            (Some(true), ..) => Some(Self::Yes),
+            (Some(false), ..) => Some(Self::No),
+            (_, Some(value), _) => Some(Self::Value(value.clone())),
+            (.., Some(true)) => Some(Self::Cancel),
+            _ => None,
+        }
     }
 
     /// What the transcript says of it.
@@ -270,10 +284,9 @@ impl Chat {
                 let i = self.questions.iter().position(|q| q.dialog.id == *id);
                 let answer = i.and_then(|i| self.questions.remove(i).answer);
                 let how = match m.dialog_closed.reason {
-                    DialogClosedReason::Answered => match answer {
-                        Some(answer) => answer,
-                        None => "Answered".into(),
-                    },
+                    DialogClosedReason::Answered => answer
+                        .or_else(|| Some(Reply::of(m.dialog_closed.answer.as_ref()?)?.shown()))
+                        .unwrap_or_else(|| "Answered".into()),
                     DialogClosedReason::TimedOut => "No answer in time".into(),
                     DialogClosedReason::Withdrawn => "Not needed any more".into(),
                     DialogClosedReason::Cancelled => "Cancelled".into(),
