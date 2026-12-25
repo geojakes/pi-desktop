@@ -60,7 +60,7 @@ struct Pi {
     projects: Projects,
 }
 
-type Projects = Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+type Projects = Box<dyn Fn() -> Option<Vec<PathBuf>> + Send + Sync>;
 
 /// What the threads of one client share.
 struct Shared {
@@ -91,7 +91,7 @@ impl Mcp {
         mut client: Receiver,
         mut to_client: Sender,
         trusted: impl Fn(&Path) -> Option<bool> + Send + 'static,
-        projects: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static,
+        projects: impl Fn() -> Option<Vec<PathBuf>> + Send + Sync + 'static,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<()> {
         let pi = match (

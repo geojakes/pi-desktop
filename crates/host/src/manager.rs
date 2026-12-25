@@ -464,12 +464,11 @@ impl Manager {
         }
     }
 
-    pub fn folder_paths(&self) -> Vec<PathBuf> {
-        let folders = self.index.folders().unwrap_or_default();
-        folders
-            .iter()
-            .map(|f| PathBuf::from(f.path.as_str()))
-            .collect()
+    /// `None` if they cannot be read now.
+    pub fn folder_paths(&self) -> Option<Vec<PathBuf>> {
+        let folders = self.index.folders().ok()?;
+        let paths = folders.iter().map(|f| PathBuf::from(f.path.as_str()));
+        Some(paths.collect())
     }
 
     /// The user's answer in the app about what the folder brings along.

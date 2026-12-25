@@ -174,8 +174,9 @@ impl Keychain {
     /// Deletes the items for `config` that nothing uses any more, also because
     /// Pi in the terminal has removed their server. What cannot be deleted is
     /// tried again the next time. This can wait for the user to unlock the
-    /// Keychain. `projects` tells the folders whose servers may use them, too.
-    pub fn sweep(&self, config: &Path, projects: &dyn Fn() -> Vec<PathBuf>) {
+    /// Keychain. `projects` tells the folders whose servers may use them, too,
+    /// or `None` if they are not known now.
+    pub fn sweep(&self, config: &Path, projects: &dyn Fn() -> Option<Vec<PathBuf>>) {
         // Another one that waits would only ask the user once more.
         {
             let mut sweeping = locked(&self.sweeping);
@@ -208,7 +209,7 @@ impl Keychain {
         &self,
         accounts: Vec<String>,
         config: &Path,
-        projects: &dyn Fn() -> Vec<PathBuf>,
+        projects: &dyn Fn() -> Option<Vec<PathBuf>>,
         stop: &AtomicBool,
     ) -> Deleted {
         let Some(tool) = &self.tool else {
@@ -217,7 +218,10 @@ impl Keychain {
         let uses = |text: &str, account: &str| text.contains(&format!("'{account}'"));
         // People move servers there.
         let in_projects = |account: &str| {
-            projects().iter().any(|folder| {
+            let Some(projects) = projects() else {
+                return true;
+            };
+            projects.iter().any(|folder| {
                 match std::fs::read_to_string(folder.join(".pi/mcp.json")) {
                     Ok(text) => uses(&text, account),
                     Err(e) => e.kind() != ErrorKind::NotFound,
@@ -348,8 +352,16 @@ mod tests {
         }
         std::fs::write(&config, "{}").unwrap();
         let stop = AtomicBool::new(false);
-        let deleted = keychain.delete_unused(both.to_vec(), &config, &Vec::new, &stop);
+        let deleted = keychain.delete_unused(both.to_vec(), &config, &|| Some(Vec::new()), &stop);
         assert_eq!(deleted, Deleted::NoAnswer);
+        // Also not if somebody else has asked for a sweep in the meantime.
+        locked(&keychain.sweeping).again = true;
+        let looks = std::cell::Cell::new(0);
+        keychain.sweep(&config, &|| {
+            looks.set(looks.get() + 1);
+            Some(Vec::new())
+        });
+        assert_eq!(looks.get(), 1);
         // The note says that the first one was tried.
         let notes = both.map(|a| std::fs::read_to_string(dir.join("notes").join(a)).unwrap());
         assert_eq!(notes, [Note::Used, Note::Doubtful].map(|n| n.text(&config)));
@@ -375,7 +387,7 @@ mod tests {
             keychain.note(account, Note::Used, &config).unwrap();
         }
         let folders = Mutex::new(Vec::new());
-        let projects = || locked(&folders).clone();
+        let projects = || Some(locked(&folders).clone());
         std::thread::scope(|scope| {
             let first = scope.spawn(|| keychain.sweep(&config, &projects));
             while asked().is_empty() {
@@ -423,7 +435,7 @@ mod tests {
         let keychain = Keychain::new(Some("true".into()), dir.join("notes"));
         let (config, other) = (dir.join("mcp.json"), dir.join("other.json"));
         let sweep = |config| {
-            keychain.sweep(config, &|| vec![project.clone()]);
+            keychain.sweep(config, &|| Some(vec![project.clone()]));
             dir.join("notes/mcp.a.1").exists()
         };
         keychain.note("mcp.a.1", Note::Doubtful, &config).unwrap();
@@ -447,8 +459,10 @@ mod tests {
         std::fs::write(&config, "{}").unwrap();
         std::fs::write(project.join(".pi/mcp.json"), using).unwrap();
         assert!(sweep(&config));
-        // Pi in the terminal has removed it.
+        // Pi in the terminal has removed it, but the folders can't be read.
         std::fs::remove_file(project.join(".pi/mcp.json")).unwrap();
+        keychain.sweep(&config, &|| None);
+        assert!(dir.join("notes/mcp.a.1").exists());
         assert!(!sweep(&config));
 
         // The file could not be made.
