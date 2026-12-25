@@ -187,35 +187,7 @@ fn answer(mut stream: &TcpStream, status: u16, kind: &str, body: &str) -> std::i
 
 /// Does what macOS's `security` does for the commands used here. Notes its
 /// arguments, as another program could see them.
-const SECURITY: &str = r#"#!/usr/bin/env python3
-import json, os, shlex, sys, time
-here = os.path.dirname(os.path.abspath(__file__))
-args = sys.argv[1:]
-with open(here + "/security.log", "a") as log: log.write(json.dumps(args) + "\n")
-if os.path.exists(here + "/locked"): sys.exit(36)
-auth = here + "/agent/auth.json"
-store = here + "/keychain.json"
-items = json.load(open(store)) if os.path.exists(store) else {}
-def run(args):
-    options = dict(zip(args[1::2], args[2::2]))
-    item = options.get("-s", "") + "/" + options.get("-a", "")
-    if args[0] == "add-generic-password":
-        if os.path.exists(here + "/slow"): time.sleep(2)
-        items[item] = bytes.fromhex(options["-X"]).decode()
-    elif item not in items: return 44
-    elif args[0] == "delete-generic-password":
-        used = os.path.exists(auth) and options["-a"] in open(auth).read()
-        if used: open(here + "/deleted-in-use", "w").close()
-        del items[item]
-    elif args[0] == "find-generic-password" and args[-1] == "-w": print(items[item])
-    else: return 2
-    with open(store, "w") as f: json.dump(items, f)
-    return 0
-if args == ["-i"]:
-    for line in sys.stdin: run(shlex.split(line))
-    sys.exit(0)
-sys.exit(run(args))
-"#;
+const SECURITY: &str = include_str!("common/security.py");
 
 /// A user with Pi, and nobody signed in.
 struct Desk {

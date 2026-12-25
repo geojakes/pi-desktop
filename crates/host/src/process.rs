@@ -206,7 +206,8 @@ pub fn start(cmd: &mut Command, busy: Busy) -> io::Result<(Child, Listed)> {
 }
 
 pub struct Finished {
-    pub success: bool,
+    /// `None` if a signal ended it.
+    pub code: Option<i32>,
     pub stdout: String,
 }
 
@@ -279,7 +280,7 @@ pub fn run_unless(
         stdout.extend(bytes);
     }
     Ok(Finished {
-        success: status.success(),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).trim().to_owned(),
     })
 }

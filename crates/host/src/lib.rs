@@ -11,6 +11,7 @@ pub mod api;
 pub mod files;
 pub mod index;
 pub mod journal;
+mod keychain;
 pub mod launch;
 pub mod manager;
 pub mod mcp;

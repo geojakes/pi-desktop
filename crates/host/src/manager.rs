@@ -24,6 +24,7 @@ use serde_json::json;
 use crate::files::Files;
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
+use crate::keychain::Keychain;
 use crate::launch::{self, PiFinder};
 use crate::mcp::Mcp;
 use crate::presence::{Presence, Present};
@@ -123,6 +124,11 @@ impl Manager {
             folder: folder.clone(),
             security_tool: options.security_tool.clone(),
         };
+        let keychain = Arc::new(Keychain {
+            tool: options.security_tool.clone(),
+            notes: options.home.join("mcp-items"),
+            changing: Mutex::new(()),
+        });
         let pi = Arc::new(PiFinder::new(options.pi_bin.clone(), options.login_env));
         Ok(Arc::new(Self {
             options,
@@ -130,7 +136,7 @@ impl Manager {
             pi,
             guard,
             providers,
-            mcp: Mcp { folder },
+            mcp: Mcp { folder, keychain },
             files: Files::default(),
             loaded: Mutex::default(),
             making: Mutex::new(()),

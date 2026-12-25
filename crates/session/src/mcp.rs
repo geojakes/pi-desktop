@@ -1,5 +1,7 @@
 //! What a window shows of the MCP servers that the user's Pi has.
 
+use std::collections::HashMap;
+
 use pi_session_protocol::{
     McpClientMessage, McpHostMessage, McpServer, McpServerState, NewMcpServer, SessionInfo, Status,
 };
@@ -13,7 +15,7 @@ pub type McpUpdate = Result<McpHostMessage, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpIntent {
-    Add(NewMcpServer),
+    Add(Box<NewMcpServer>),
     Remove,
     Turn(bool),
     SignIn,
@@ -226,8 +228,7 @@ pub fn server_confirmation(name: &str, intent: &McpIntent) -> Confirmation {
                     "Pi starts it in every session, also in the terminal. It can do on \
                      {THIS_COMPUTER} what you can do."
                 ),
-                "The command is saved as plain text, so don't put a password or a key in it."
-                    .into(),
+                about_variables(new),
             ],
             yes: "Add and run",
         },
@@ -244,9 +245,28 @@ pub fn server_confirmation(name: &str, intent: &McpIntent) -> Confirmation {
     }
 }
 
-/// What the user typed for a new server: a name, and a URL or a command.
-pub fn new_server(name: &str, target: &str) -> Result<NewMcpServer, String> {
-    let (name, target) = (name.trim().to_owned(), target.trim());
+/// What the user typed for a new server.
+#[derive(Default)]
+pub struct Typed {
+    pub name: String,
+    /// A URL or a command.
+    pub target: String,
+    /// For a URL.
+    pub token: String,
+    /// More headers of a URL, or the variables of a command. The values are
+    /// secrets.
+    pub more: Vec<(String, String)>,
+}
+
+/// Whether this will be an address, not a command. The form shows other
+/// fields then.
+pub fn is_address(target: &str) -> bool {
+    let target = target.trim();
+    target.contains("://") && !target.contains(char::is_whitespace)
+}
+
+pub fn new_server(typed: &Typed) -> Result<NewMcpServer, String> {
+    let (name, target) = (typed.name.trim().to_owned(), typed.target.trim());
     if name.is_empty() {
         return Err("Give the server a name.".into());
     }
@@ -257,35 +277,71 @@ pub fn new_server(name: &str, target: &str) -> Result<NewMcpServer, String> {
     if name.starts_with('-') {
         return Err("The name can't begin with -.".into());
     }
-    if target.contains("://") && !target.contains(char::is_whitespace) {
+    let mut new = NewMcpServer {
+        name,
+        url: None,
+        token: None,
+        headers: HashMap::new(),
+        command: None,
+        args: Vec::new(),
+        env: HashMap::new(),
+    };
+    let mut more = HashMap::new();
+    for (name, value) in &typed.more {
+        let (name, value) = (name.trim(), value.trim());
+        match (name.is_empty(), value.is_empty()) {
+            (true, true) => {}
+            (false, false) => drop(more.insert(name.to_owned(), value.to_owned())),
+            (true, false) => return Err("A value has no name.".into()),
+            (false, true) => return Err(format!("{name} has no value.")),
+        }
+    }
+    if is_address(target) {
         if !target.starts_with("https://") && !target.starts_with("http://") {
             return Err("The address must begin with https:// or http://.".into());
         }
-        return Ok(NewMcpServer {
-            name,
-            url: Some(target.to_owned()),
-            command: None,
-            args: Vec::new(),
-        });
+        // As people copy it from the documentation of a server.
+        let token = typed.token.trim();
+        let token = token.strip_prefix("Bearer ").unwrap_or(token).trim();
+        if (!token.is_empty() || !more.is_empty()) && !is_safe(target) {
+            return Err("A key is sent only to an address that begins with https://.".into());
+        }
+        new.url = Some(target.to_owned());
+        new.token = (!token.is_empty()).then(|| token.to_owned());
+        new.headers = more;
+        return Ok(new);
     }
-    let mut words = words(target)?.into_iter();
+    let mut words = words(target)?.into_iter().peekable();
+    // As in a shell. The values can be keys.
+    while let Some((variable, value)) = words.peek().and_then(|w| w.split_once('='))
+        && !variable.contains('/')
+    {
+        more.insert(variable.to_owned(), value.to_owned());
+        words.next();
+    }
     let Some(command) = words.next() else {
         return Err("Enter the address of the server, or the command that starts it.".into());
     };
-    if let Some((variable, _)) = command.split_once('=')
-        && !variable.contains('/')
-    {
-        return Err(format!(
-            "Variables such as {variable} cannot be set here yet. Use \"pi mcp add\" in a \
-             terminal, which saves them as plain text. The server shows up here too."
-        ));
-    }
-    Ok(NewMcpServer {
-        name,
-        url: None,
-        command: Some(command),
-        args: words.collect(),
-    })
+    new.command = Some(command);
+    new.args = words.collect();
+    new.env = more;
+    Ok(new)
+}
+
+/// Whether nobody on the way can read what is sent there.
+fn is_safe(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return true;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // "localhost:x@example.com" is a user name for another computer.
+    let is_port = |rest: &str| {
+        let port = rest.strip_prefix(':');
+        rest.is_empty() || port.is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()))
+    };
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|own| host.strip_prefix(own).is_some_and(is_port))
 }
 
 /// Splits a command as a shell does. What only a shell can do is refused,
@@ -349,6 +405,22 @@ fn words(text: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+fn about_variables(new: &NewMcpServer) -> String {
+    let mut names: Vec<_> = new.env.keys().map(String::as_str).collect();
+    if names.is_empty() {
+        return "The command is saved as plain text. A key belongs in a variable, not in it."
+            .into();
+    }
+    names.sort();
+    let names = names.join(", ");
+    let place = if cfg!(target_os = "macos") {
+        "in your Keychain"
+    } else {
+        "in Pi's settings, which only you can read"
+    };
+    format!("It gets {names}, kept {place}. The command itself is saved as plain text.")
+}
+
 /// The command, so that every argument can be told from the next.
 fn written(new: &NewMcpServer) -> String {
     let plain = |c: char| c.is_alphanumeric() || "-_./:=@%+,~".contains(c);
@@ -363,9 +435,57 @@ fn written(new: &NewMcpServer) -> String {
     all.map(word).collect::<Vec<_>>().join(" ")
 }
 
+/// What Pi tells the user, in the words of the app. Pi says how to put MCP
+/// servers right in the terminal, and names the whole command that could not
+/// read a key.
+pub(crate) fn pi_notice(text: &str) -> String {
+    let servers = text
+        .strip_prefix("MCP servers need attention:\n")
+        .and_then(|t| t.strip_suffix("\nRun /mcp to fix."));
+    let Some(servers) = servers else {
+        return text.to_owned();
+    };
+    let lines = servers.lines().map(|line| match line.split_once(": failed: ") {
+        Some((name, why))
+            if why.contains("from shell command: ") && why.contains(" find-generic-password ") =>
+        {
+            format!(
+                "{name}: The stored key could not be read. If your Keychain is locked, unlock it."
+            )
+        }
+        _ => line.to_owned(),
+    });
+    let lines: Vec<_> = lines.collect();
+    format!(
+        "MCP servers need attention:\n{}\nOpen \"MCP servers\" at the bottom left to put this right.",
+        lines.join("\n")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pis_advice_for_the_terminal_is_not_shown() {
+        let said = "MCP servers need attention:\n  a: needs sign-in\n  b: failed: No header from \
+                    shell command: /usr/bin/security find-generic-password -s 'x' -w\nRun /mcp to fix.";
+        let shown = pi_notice(said);
+        assert!(shown.contains("\n  a: needs sign-in\n  b: The stored key could not be read."));
+        assert!(
+            !shown.contains("/mcp") && !shown.contains("security"),
+            "{shown}"
+        );
+        assert_eq!(pi_notice("Run /mcp to fix."), "Run /mcp to fix.");
+    }
+
+    fn new_server(name: &str, target: &str) -> Result<NewMcpServer, String> {
+        super::new_server(&Typed {
+            name: name.into(),
+            target: target.into(),
+            ..Typed::default()
+        })
+    }
 
     fn said(servers: &mut McpServers, message: serde_json::Value) {
         servers.apply(Ok(serde_json::from_value(message).unwrap()));
@@ -424,7 +544,7 @@ mod tests {
             "a 'b",
             "a \\",
             "",
-            "KEY=x npx y",
+            "KEY=x",
         ] {
             assert!(parts(text).is_err(), "{text}");
         }
@@ -438,7 +558,10 @@ mod tests {
         ] {
             let new = new_server("a", text).unwrap();
             let mut servers = McpServers::default();
-            assert_eq!(servers.want("a", McpIntent::Add(new.clone())), None);
+            assert_eq!(
+                servers.want("a", McpIntent::Add(Box::new(new.clone()))),
+                None
+            );
             let Some((_, McpStep::Confirm(intent))) = &servers.step else {
                 panic!("no question");
             };
@@ -455,7 +578,7 @@ mod tests {
     fn an_address_needs_no_question() {
         let new = new_server(" docs ", " https://example.com/mcp ").unwrap();
         let mut servers = McpServers::default();
-        let sent = sent(servers.want("docs", McpIntent::Add(new)));
+        let sent = sent(servers.want("docs", McpIntent::Add(Box::new(new))));
         let expected = json!({"add": {"name": "docs", "url": "https://example.com/mcp"}});
         assert_eq!(sent["add"]["url"], expected["add"]["url"]);
         assert_eq!(sent["add"]["name"], expected["add"]["name"]);
@@ -463,6 +586,70 @@ mod tests {
         assert!(new_server("my docs", "https://example.com").is_err());
         assert!(new_server("", "https://example.com").is_err());
         assert!(new_server("-x", "https://example.com").is_err());
+    }
+
+    #[test]
+    fn keys_go_where_they_are_not_shown() {
+        let more = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
+        let new = super::new_server(&Typed {
+            name: "a".into(),
+            target: "A=secret-1 'B=secret 2' run --x=y".into(),
+            more: more(" C ", " secret-3 "),
+            ..Typed::default()
+        });
+        let new = new.unwrap();
+        assert_eq!(
+            (new.command.as_deref(), &new.args[..]),
+            (Some("run"), &["--x=y".to_owned()][..])
+        );
+        assert_eq!(
+            (&*new.env["A"], &*new.env["B"], &*new.env["C"]),
+            ("secret-1", "secret 2", "secret-3")
+        );
+        let shown = server_confirmation("a", &McpIntent::Add(Box::new(new)))
+            .why
+            .join("\n");
+        assert!(
+            shown.contains("It gets A, B, C") && !shown.contains("secret"),
+            "{shown}"
+        );
+
+        let web = |target: &str, token: &str| {
+            super::new_server(&Typed {
+                name: "a".into(),
+                target: target.into(),
+                token: token.into(),
+                more: more("X-Key", "k"),
+            })
+        };
+        let new = web("https://a/mcp", " Bearer t ").unwrap();
+        assert_eq!(new.token.as_deref(), Some("t"));
+        assert_eq!(new.headers["X-Key"], "k");
+        for local in [
+            "http://localhost:1/x",
+            "http://127.0.0.1/",
+            "http://[::1]:3",
+        ] {
+            assert!(web(local, "t").is_ok(), "{local}");
+        }
+        for open in [
+            "http://a/mcp",
+            "http://localhost.evil/x",
+            "http://127.0.0.1@evil/",
+            "http://localhost:x@evil/",
+            "http://localhost:1@evil/",
+        ] {
+            assert!(web(open, "").is_err(), "{open}");
+        }
+        let half = |name: &str, value: &str| {
+            super::new_server(&Typed {
+                name: "a".into(),
+                target: "run".into(),
+                more: more(name, value),
+                ..Typed::default()
+            })
+        };
+        assert!(half("A", "").is_err() && half("", "x").is_err() && half("", " ").is_ok());
     }
 
     #[test]

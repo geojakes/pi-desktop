@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use host_conformance::{scratch_dir, write_program};
 use pi_session::{
     Host, McpClient, McpIntent, McpServers, McpStep, McpUpdate, Room, SessionClient, Starter,
-    Update, When, new_server,
+    Typed, Update, When, new_server,
 };
 use pi_session_protocol::{
     CreateSession, McpClientMessage, McpServer, McpServerState as State, NewMcpServer,
@@ -40,6 +40,10 @@ fn stand_in() -> String {
 
 impl Desk {
     fn new() -> Self {
+        Self::with(false)
+    }
+
+    fn with(keychain: bool) -> Self {
         let dir = scratch_dir().canonicalize().unwrap();
         for folder in ["agent", "user", "project", "bin"] {
             std::fs::create_dir(dir.join(folder)).unwrap();
@@ -84,11 +88,18 @@ impl Desk {
         let pi_host = dir.join("pi-host");
         let program = env!("CARGO_BIN_EXE_pi-host");
         write_program(&pi_host, format!("#!/bin/sh\n{env} '{program}' \"$@\"\n"));
+        let mut serve_args = vec!["--pi-bin".into(), pi.display().to_string()];
+        // Not given, macOS would use the real one.
+        if keychain || cfg!(target_os = "macos") {
+            let tool = dir.join("security");
+            write_program(&tool, include_str!("common/security.py"));
+            serve_args.extend(["--security-tool".into(), tool.display().to_string()]);
+        }
         let starter = Starter {
             pi_host,
             home: dir.join("home"),
             launch_agent: None,
-            serve_args: vec!["--pi-bin".into(), pi.display().to_string()],
+            serve_args,
         };
         Self {
             dir,
@@ -109,6 +120,15 @@ impl Desk {
     fn read(&self, file: &str) -> Value {
         let text = std::fs::read(self.dir.join(file)).unwrap_or_default();
         serde_json::from_slice(&text).unwrap_or(Value::Null)
+    }
+
+    /// The keys in the Keychain.
+    fn kept(&self) -> Vec<String> {
+        let items = self.read("keychain.json");
+        let items = items.as_object().cloned().unwrap_or_default();
+        let mut kept: Vec<_> = items.values().map(|v| v.as_str().unwrap().into()).collect();
+        kept.sort();
+        kept
     }
 
     /// What Pi in the terminal says about its servers.
@@ -210,7 +230,7 @@ fn everything_written(dir: &Path) -> String {
         let path = entry.unwrap().path();
         if path.is_dir() {
             all += &everything_written(&path);
-        } else if !path.ends_with("mcp-auth.json") {
+        } else if !path.ends_with("mcp-auth.json") && !path.ends_with("keychain.json") {
             all += &String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default());
         }
     }
@@ -296,7 +316,7 @@ impl Screen {
 
     fn add(&mut self, new: NewMcpServer) {
         let name = new.name.clone();
-        let told = self.want(&name, McpIntent::Add(new));
+        let told = self.want(&name, McpIntent::Add(Box::new(new)));
         assert_eq!(told, (format!("Added {name}."), false));
     }
 
@@ -341,6 +361,15 @@ fn come_back(page: &str, answer: &str) {
     )
     .unwrap();
     let _ = stream.read_to_string(&mut String::new());
+}
+
+fn plain(name: &str, target: &str) -> NewMcpServer {
+    let typed = Typed {
+        name: name.into(),
+        target: target.into(),
+        ..Typed::default()
+    };
+    new_server(&typed).unwrap()
 }
 
 /// A session as a window shows it.
@@ -400,7 +429,7 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
         stand_in(),
         notes.display()
     );
-    screen.add(new_server("my-notes", &command).unwrap());
+    screen.add(plain("my-notes", &command));
     let server = screen.state("my-notes", State::Connected);
     assert_eq!(server.tools, ["greet"]);
     let saved = desk.read("agent/mcp.json");
@@ -419,8 +448,8 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     let hello = format!("Hello from two words||{}/user/x", desk.dir.display());
     assert!(items.contains(&hello), "{items}");
 
-    let again = new_server("my_notes", "true").unwrap();
-    let (text, problem) = screen.want("my_notes", McpIntent::Add(again));
+    let again = plain("my_notes", "true");
+    let (text, problem) = screen.want("my_notes", McpIntent::Add(Box::new(again)));
     assert!(problem && text.contains("already"), "{text}");
 
     let told = screen.want("my-notes", McpIntent::Turn(false));
@@ -452,7 +481,7 @@ fn a_server_that_needs_a_sign_in_can_be_used_after_it() {
     let mut talk = Talk::new(&desk, &host);
     let mut screen = Screen::open(&host, None);
     let url = format!("http://127.0.0.1:{}/mcp", desk.port);
-    screen.add(new_server("my-web", &url).unwrap());
+    screen.add(plain("my-web", &url));
     assert!(!screen.state("my-web", State::NeedsSignIn).signed_in);
 
     // The user gives up, says no, or closes the app.
@@ -512,13 +541,13 @@ fn a_server_that_never_answers_holds_nothing_up() {
     let mut screen = Screen::open(&host, None);
     let notes = desk.dir.join("stuck");
     let command = format!("sh -c 'echo $$ >> {}; exec sleep 1000'", notes.display());
-    screen.add(new_server("stuck", &command).unwrap());
+    screen.add(plain("stuck", &command));
     wait_until("it runs", || desk.started("stuck").1 == 1);
 
     // Pi gives it a minute.
     let begun = Instant::now();
     let url = format!("http://127.0.0.1:{}/mcp", desk.port);
-    screen.add(new_server("my-web", &url).unwrap());
+    screen.add(plain("my-web", &url));
     screen.state("my-web", State::Checking);
     wait_until("it runs again", || desk.started("stuck").0 == 2);
     assert_eq!(desk.started("stuck").1, 1, "the first one was stopped");
@@ -544,7 +573,7 @@ fn a_server_can_be_removed_whatever_its_sign_in_is() {
         saved.contains("secret-")
     };
     let sign_in = |screen: &mut Screen| {
-        screen.add(new_server("my-web", &url).unwrap());
+        screen.add(plain("my-web", &url));
         screen.state("my-web", State::NeedsSignIn);
         screen.sign_in("my-web");
         assert!(is_kept());
@@ -559,7 +588,7 @@ fn a_server_can_be_removed_whatever_its_sign_in_is() {
         stand_in(),
         desk.dir.join("started").display()
     );
-    screen.add(new_server("my-web", &command).unwrap());
+    screen.add(plain("my-web", &command));
     assert!(!screen.state("my-web", State::Connected).signed_in);
     let told = screen.want("my-web", McpIntent::Remove);
     assert_eq!(told, ("Removed my-web.".into(), false));
@@ -606,10 +635,10 @@ fn a_sign_in_that_is_being_renewed_is_not_lost() {
     let host = desk.host();
     let mut screen = Screen::open(&host, None);
     let url = format!("http://127.0.0.1:{}/mcp", desk.port);
-    screen.add(new_server("my-web", &url).unwrap());
+    screen.add(plain("my-web", &url));
     screen.state("my-web", State::NeedsSignIn);
     screen.sign_in("my-web");
-    screen.add(new_server("other", "true").unwrap());
+    screen.add(plain("other", "true"));
     screen.state("other", State::Failed);
 
     // The server has given a new one, and Pi does not have it yet.
@@ -653,7 +682,7 @@ fn a_host_that_stops_ends_a_sign_in() {
     let host = desk.host();
     let mut screen = Screen::open(&host, None);
     let url = format!("http://127.0.0.1:{}/mcp", desk.port);
-    screen.add(new_server("my-web", &url).unwrap());
+    screen.add(plain("my-web", &url));
     screen.state("my-web", State::NeedsSignIn);
     screen.begin("my-web", McpIntent::SignIn);
     screen.page();
@@ -688,7 +717,7 @@ fn one_thing_is_done_at_a_time() {
     let host = desk.host();
     let mut screen = Screen::open(&host, None);
     let url = format!("http://127.0.0.1:{}/mcp", desk.port);
-    screen.add(new_server("my-web", &url).unwrap());
+    screen.add(plain("my-web", &url));
     screen.state("my-web", State::NeedsSignIn);
     screen.begin("my-web", McpIntent::SignIn);
     let page = screen.page();
@@ -736,9 +765,111 @@ fn what_others_set_up_is_shown_as_it_is() {
     // Somebody's mistake is not made worse.
     let mistake = "{\"mcpServers\": {,}}";
     std::fs::write(desk.config(), mistake).unwrap();
-    let new = new_server("web", "https://example.com/mcp").unwrap();
-    let (text, problem) = screen.want("web", McpIntent::Add(new));
+    let new = plain("web", "https://example.com/mcp");
+    let (text, problem) = screen.want("web", McpIntent::Add(Box::new(new)));
     assert!(problem && text.contains("mistake"), "{text}");
     assert_eq!(std::fs::read_to_string(desk.config()).unwrap(), mistake);
     screen.wait("it is told", |s| !s.problems.is_empty());
+}
+
+#[test]
+fn keys_are_in_the_keychain_and_pi_reads_them_there() {
+    let desk = Desk::with(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let keyed = |name: &str, token: &str| {
+        let typed = Typed {
+            name: name.into(),
+            target: format!("http://127.0.0.1:{}/keyed", desk.port),
+            token: token.into(),
+            more: vec![("X-Team".into(), "secret-team".into())],
+        };
+        new_server(&typed).unwrap()
+    };
+    screen.add(keyed("keyed", "secret-$token"));
+    screen.state("keyed", State::Connected);
+    let notes = desk.dir.join("started");
+    let command = format!(
+        "NOTES_KEY=secret-notes node '{}' stdio {} x",
+        stand_in(),
+        notes.display()
+    );
+    screen.add(plain("notes", &command));
+    screen.state("notes", State::Connected);
+    let kept = ["Bearer secret-$token", "secret-notes", "secret-team"];
+    assert_eq!(desk.kept(), kept);
+    let mut talk = Talk::new(&desk, &host);
+    talk.says("greet with keyed", "Hello with a key");
+    talk.says("greet with notes", "Hello from x with the key");
+    let written = everything_written(&desk.dir);
+    assert!(!written.contains("secret-"));
+    let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02x}")).collect() };
+    assert!(!written.contains(&hex("secret-")));
+
+    // What fails leaves nothing behind.
+    let again = keyed("keyed", "secret-other");
+    assert!(screen.want("keyed", McpIntent::Add(Box::new(again))).1);
+    assert_eq!(desk.kept(), kept);
+    // The header is in the Keychain by the time the token is refused.
+    let half = keyed("half", "secret-\u{fc}");
+    assert!(screen.want("half", McpIntent::Add(Box::new(half))).1);
+    assert_eq!(desk.kept(), kept);
+
+    // Pi in the terminal does not need the app.
+    drop(screen);
+    desk.stop();
+    let all = ["keyed", "notes"].map(|n| (n.to_owned(), "connected".to_owned()));
+    assert_eq!(desk.terminal(), all);
+
+    let host = desk.host();
+    let locked = desk.dir.join("locked");
+    std::fs::write(&locked, "").unwrap();
+    let mut screen = Screen::open(&host, None);
+    let error = screen.state("keyed", State::Failed).error.unwrap();
+    assert!(error.contains("could not be read"), "{error}");
+    let more = keyed("more", "secret-more");
+    let (text, problem) = screen.want("more", McpIntent::Add(Box::new(more)));
+    assert!(problem && text.contains("Keychain"), "{text}");
+    assert!(desk.read("agent/mcp.json")["mcpServers"]["more"].is_null());
+    let (text, problem) = screen.want("notes", McpIntent::Remove);
+    assert!(problem && text.contains("still in your Keychain"), "{text}");
+    screen.wait("it is gone", |s| s.list.iter().flatten().count() == 1);
+    assert_eq!(desk.kept(), kept);
+
+    std::fs::remove_file(&locked).unwrap();
+    drop(screen);
+    let mut screen = Screen::open(&host, None);
+    screen.state("keyed", State::Connected);
+    assert_eq!(desk.kept(), ["Bearer secret-$token", "secret-team"]);
+    assert!(!screen.want("keyed", McpIntent::Remove).1);
+    assert!(desk.kept().is_empty());
+
+    // Removed in the terminal.
+    screen.add(keyed("keyed", "secret-$token"));
+    screen.state("keyed", State::Connected);
+    assert_eq!(desk.kept().len(), 2);
+    drop(screen);
+    desk.in_terminal(&["remove", "keyed"]);
+    let mut screen = Screen::open(&host, None);
+    screen.wait("it is gone", |s| s.list == Some(vec![]));
+    assert!(desk.kept().is_empty());
+    assert!(!desk.dir.join("deleted-in-use").exists());
+}
+
+/// Elsewhere than on a Mac, Pi's file has them.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn without_a_keychain_pi_reads_the_keys_in_its_file() {
+    let desk = Desk::new();
+    let mut screen = Screen::open(&desk.host(), None);
+    let typed = Typed {
+        name: "keyed".into(),
+        target: format!("http://127.0.0.1:{}/keyed", desk.port),
+        token: "secret-$token".into(),
+        more: vec![("X-Team".into(), "secret-team".into())],
+    };
+    screen.add(new_server(&typed).unwrap());
+    screen.state("keyed", State::Connected);
+    let mode = desk.config().metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

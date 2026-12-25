@@ -43,14 +43,14 @@ pub use host::{ApiFailure, Host, Starter};
 pub use list::{Group, ListClient, ListUpdate, ago, groups};
 pub use live::{Live, Topic};
 pub use mcp::{
-    McpClient, McpIntent, McpServers, McpStep, McpUpdate, describe_server, new_server,
-    server_actions, server_confirmation,
+    McpClient, McpIntent, McpServers, McpStep, McpUpdate, Typed, describe_server, is_address,
+    new_server, server_actions, server_confirmation,
 };
 pub use mentions::{Finder, Mention, mention};
 pub use message::{Message, Picture, When};
 pub use providers::{
     Confirmation, Effect, Intent, Note, Page, Providers, ProvidersClient, ProvidersUpdate, Purpose,
-    Step, about_key, actions, confirmation, describe, has_saved,
+    Step, about_key, actions, attention, confirmation, describe, has_saved,
 };
 pub use room::{Left, Outcome, Room};
 pub use sent::{Queue, Queued};

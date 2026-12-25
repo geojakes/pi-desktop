@@ -461,6 +461,15 @@ pub fn describe(provider: &Provider) -> String {
     }
 }
 
+/// Why Pi can't use a sign-in that is there. `trouble` is that of the chat in
+/// this window, if it has any.
+pub fn attention(provider: &Provider, trouble: Option<&Trouble>) -> Option<String> {
+    let trouble = trouble.filter(|t| t.provider == provider.id)?;
+    let is_there = provider.state == ProviderState::Connected;
+    (is_there && !trouble.is_mended(provider, now_ms()))
+        .then(|| format!("Needs attention. {}", trouble.text()))
+}
+
 /// The name of this computer in a sentence.
 pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
     "this Mac"
@@ -741,6 +750,24 @@ mod tests {
             assert_eq!(effect(&mut p, odd).open, None);
             assert_eq!(p.page, None);
         }
+    }
+
+    #[test]
+    fn a_refused_key_needs_attention_until_there_is_a_new_one() {
+        let Purpose::Mend(refused) = mend() else {
+            unreachable!()
+        };
+        let mut key = provider("openai", "connected", Some("key"));
+        key.changed_at = Some(99);
+        let said = attention(&key, Some(&refused)).unwrap();
+        assert!(said.starts_with("Needs attention. ") && said.ends_with(": no"));
+        assert_eq!(attention(&key, None), None);
+        let other = provider("groq", "connected", Some("key"));
+        assert_eq!(attention(&other, Some(&refused)), None);
+        let gone = provider("openai", "notConnected", None);
+        assert_eq!(attention(&gone, Some(&refused)), None);
+        key.changed_at = Some(101);
+        assert_eq!(attention(&key, Some(&refused)), None);
     }
 
     #[test]

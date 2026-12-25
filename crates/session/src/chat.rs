@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::client::{Position, Update};
 use crate::controls::Controls;
 use crate::events::Event;
+use crate::mcp::pi_notice;
 use crate::message::{Message, When};
 use crate::sent::{End, Fate, Queue, Queued, Response, Sent, What};
 use crate::transcript::{Transcript, TranscriptItem};
@@ -541,7 +542,7 @@ impl Chat {
             "extension_ui_request" => {
                 if record["method"] == "notify" {
                     let text = record["message"].as_str().unwrap_or_default();
-                    self.transcript.push_notice(text);
+                    self.transcript.push_notice(pi_notice(text));
                 }
                 return Vec::new();
             }

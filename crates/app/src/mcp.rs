@@ -8,13 +8,19 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    McpClient, McpIntent, McpServers, McpStep, McpUpdate, describe_server, new_server,
-    server_actions, server_confirmation,
+    McpClient, McpIntent, McpServers, McpStep, McpUpdate, Typed, describe_server, is_address,
+    new_server, server_actions, server_confirmation,
 };
 use pi_session_protocol::{McpClientMessage, McpServer, McpServerState};
 
 use crate::providers::STAY;
 use crate::view::AppView;
+
+const WHERE_KEYS_ARE: &str = if cfg!(target_os = "macos") {
+    "is kept in your Keychain."
+} else {
+    "is kept in Pi's settings, which only you can read, and is not shown."
+};
 
 /// Closing it cancels what is being done.
 pub struct McpScreen {
@@ -32,6 +38,10 @@ pub struct McpScreen {
 struct Form {
     name: Entity<InputState>,
     target: Entity<InputState>,
+    /// For an address.
+    token: Entity<InputState>,
+    /// The names and values of headers or variables.
+    more: Vec<(Entity<InputState>, Entity<InputState>)>,
     /// What is wrong with it.
     problem: Option<String>,
 }
@@ -181,27 +191,59 @@ impl AppView {
         cx.notify();
     }
 
-    fn open_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(screen) = &mut self.mcp else { return };
-        let mut input = |placeholder: &'static str| {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.add_mcp(window, cx);
-                }
-            })
-            .detach();
+    fn mcp_field(
+        &mut self,
+        placeholder: &'static str,
+        is_secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(placeholder);
+            input.set_masked(is_secret, window, cx);
             input
-        };
-        let name = input("Name, for example docs");
-        let target = input("https://… or a command such as npx -y some-server");
-        name.update(cx, |input, cx| input.focus(window, cx));
-        screen.servers.note = None;
-        screen.form = Some(Form {
-            name,
-            target,
-            problem: None,
         });
+        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => this.add_mcp(window, cx),
+                // An address has other fields than a command.
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }
+        })
+        .detach();
+        input
+    }
+
+    fn open_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form = Form {
+            name: self.mcp_field("Name, for example docs", false, window, cx),
+            target: self.mcp_field(
+                "https://… or a command such as npx -y some-server",
+                false,
+                window,
+                cx,
+            ),
+            token: self.mcp_field("Access token, if the server gave you one", true, window, cx),
+            more: Vec::new(),
+            problem: None,
+        };
+        form.name.update(cx, |input, cx| input.focus(window, cx));
+        if let Some(screen) = &mut self.mcp {
+            screen.servers.note = None;
+            screen.form = Some(form);
+        }
+        cx.notify();
+    }
+
+    /// One more header or variable.
+    fn add_mcp_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.mcp_field("Name", false, window, cx);
+        let value = self.mcp_field("Value", true, window, cx);
+        name.update(cx, |input, cx| input.focus(window, cx));
+        if let Some(form) = self.mcp.as_mut().and_then(|s| s.form.as_mut()) {
+            form.more.push((name, value));
+        }
         cx.notify();
     }
 
@@ -211,12 +253,88 @@ impl AppView {
         if screen.client.is_none() || screen.servers.step.is_some() {
             return;
         }
-        let new = new_server(&form.name.read(cx).value(), &form.target.read(cx).value());
+        let read = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let new = new_server(&Typed {
+            name: read(&form.name),
+            target: read(&form.target),
+            token: read(&form.token),
+            more: form.more.iter().map(|(n, v)| (read(n), read(v))).collect(),
+        });
         form.problem = new.as_ref().err().cloned();
         match new {
-            Ok(new) => self.want_mcp(&new.name.clone(), McpIntent::Add(new), window, cx),
+            Ok(new) => {
+                let name = new.name.clone();
+                self.want_mcp(&name, McpIntent::Add(Box::new(new)), window, cx);
+            }
             Err(_) => cx.notify(),
         }
+    }
+
+    fn render_mcp_form(&self, form: &Form, busy: bool, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let target = form.target.read(cx).value();
+        let is_address = is_address(&target);
+        let (one_more, hint) = if is_address {
+            let hint = "The address is saved and shown as plain text, so don't put a key in it. \
+                        An access token or a header";
+            ("Add a header", hint)
+        } else {
+            let hint = "The command is saved and shown as plain text, so don't put a key in it. \
+                        The value of a variable";
+            ("Add a variable", hint)
+        };
+        let hint = format!("{hint} {WHERE_KEYS_ARE}");
+        let rows = form.more.iter().map(|(name, value)| {
+            h_flex()
+                .gap_2()
+                .child(div().w_1_3().child(Input::new(name).disabled(busy)))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(value).mask_toggle().disabled(busy)),
+                )
+        });
+        v_flex()
+            .gap_2()
+            .py_3()
+            .child(Input::new(&form.name).disabled(busy))
+            .child(Input::new(&form.target).disabled(busy))
+            .when(is_address, |f| {
+                f.child(Input::new(&form.token).mask_toggle().disabled(busy))
+            })
+            .children(rows)
+            .when(!target.trim().is_empty(), |f| {
+                f.child(div().text_xs().text_color(muted).child(hint))
+            })
+            .children(
+                form.problem
+                    .clone()
+                    .map(|why| div().text_sm().text_color(danger).child(why)),
+            )
+            .when(!busy, |f| {
+                f.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("mcp-add").label("Add").primary().on_click(
+                                cx.listener(|this, _, window, cx| this.add_mcp(window, cx)),
+                            ),
+                        )
+                        .child(
+                            Button::new("mcp-add-cancel")
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.leave_mcp(window, cx);
+                                })),
+                        )
+                        .when(!target.trim().is_empty(), |row| {
+                            row.child(Button::new("mcp-value").label(one_more).ghost().on_click(
+                                cx.listener(|this, _, window, cx| this.add_mcp_value(window, cx)),
+                            ))
+                        }),
+                )
+            })
     }
 
     pub fn render_mcp(
@@ -345,39 +463,12 @@ impl AppView {
                             .when(note.is_problem, |d| d.text_color(danger))
                             .child(note.text.clone())
                     }))
-                    .children(screen.form.as_ref().map(|form| {
-                        let busy = servers.step.is_some();
-                        v_flex()
-                            .gap_2()
-                            .py_3()
-                            .child(Input::new(&form.name).disabled(busy))
-                            .child(Input::new(&form.target).disabled(busy))
-                            .children(
-                                form.problem
-                                    .clone()
-                                    .map(|why| div().text_sm().text_color(danger).child(why)),
-                            )
-                            .when(!busy, |form| {
-                                form.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("mcp-add").label("Add").primary().on_click(
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.add_mcp(window, cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            Button::new("mcp-add-cancel").label("Cancel").on_click(
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.leave_mcp(window, cx);
-                                                }),
-                                            ),
-                                        ),
-                                )
-                            })
-                    }))
+                    .children(
+                        screen
+                            .form
+                            .as_ref()
+                            .map(|form| self.render_mcp_form(form, servers.step.is_some(), cx)),
+                    )
                     .children(step.map(|(name, step)| self.render_mcp_step(name, step, screen, cx)))
                     .when(screen.form.is_none() && servers.list.is_some(), |list| {
                         list.child(

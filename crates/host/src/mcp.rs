@@ -25,6 +25,7 @@ use pi_session_wire::{Receiver, Sender};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::keychain::Keychain;
 use crate::launch::Found;
 use crate::{process, trust};
 
@@ -45,6 +46,7 @@ const LOCK_LEFT: Duration = Duration::from_secs(30);
 pub struct Mcp {
     /// An empty folder, so that no project's servers are started.
     pub folder: PathBuf,
+    pub keychain: Arc<Keychain>,
 }
 
 /// What `pi mcp` needs to run.
@@ -53,6 +55,7 @@ struct Pi {
     bin: PathBuf,
     agent: PathBuf,
     folder: PathBuf,
+    keychain: Arc<Keychain>,
 }
 
 /// What the threads of one client share.
@@ -95,6 +98,7 @@ impl Mcp {
                 bin,
                 agent,
                 folder: self.folder.clone(),
+                keychain: self.keychain.clone(),
             },
             (problem, ..) => {
                 let why = problem.unwrap_or_else(|| "Your home folder is not known.".into());
@@ -221,19 +225,41 @@ impl Shared {
         use McpClientMessage as Asks;
         let pi = &self.pi;
         match message {
-            Asks::AddMcpServerMessage(m) => add(&pi.config(), &m.add),
+            Asks::AddMcpServerMessage(m) => {
+                let _changing = pi.keychain.lock();
+                let result = add(&pi.config(), &m.add, &pi.keychain);
+                pi.keychain.sweep(&pi.config());
+                result
+            }
             Asks::RemoveMcpServerMessage(m) => {
                 let name = &m.remove.name;
+                let mut left = Vec::new();
                 let mut url = None;
-                edit(&pi.config(), |servers| {
-                    let gone = servers.shift_remove(&**name);
-                    let gone = gone.ok_or_else(|| no_such(name))?;
-                    url = address(&gone);
-                    Ok(())
-                })?;
-                pi.forget(name, url).map_err(|why| {
-                    format!("{name} is removed, but Pi still has its sign-in: {why}")
-                })
+                {
+                    let _changing = pi.keychain.lock();
+                    edit(&pi.config(), |servers| {
+                        let gone = servers.shift_remove(&**name);
+                        let gone = gone.ok_or_else(|| no_such(name))?;
+                        pi.keychain
+                            .doubt_all(&pi.config(), &values(&gone).join("\n"));
+                        url = address(&gone);
+                        Ok(())
+                    })?;
+                    if !pi.keychain.sweep(&pi.config()) {
+                        left.push(
+                            "its key is still in your Keychain: it could not be deleted. Pi \
+                             Desktop tries again when you open this screen."
+                                .to_owned(),
+                        );
+                    }
+                }
+                if let Err(why) = pi.forget(name, url) {
+                    left.push(format!("Pi still has its sign-in: {why}"));
+                }
+                if left.is_empty() {
+                    return Ok(());
+                }
+                Err(format!("{name} is removed, but {}", left.join(" Also, ")))
             }
             Asks::TurnMcpServerMessage(m) => edit(&pi.config(), |servers| {
                 let server = servers
@@ -269,6 +295,12 @@ impl Shared {
     fn keep_list(self: &Arc<Self>, trusted: &impl Fn(&Path) -> Option<bool>, changed: &impl Fn()) {
         let config = self.pi.config();
         let lists = Arc::new(());
+        {
+            // What could not be deleted the last time, and what belongs to a
+            // server that was removed in the terminal.
+            let _changing = self.pi.keychain.lock();
+            self.pi.keychain.sweep(&self.pi.config());
+        }
         let mut asked = false;
         let mut seen = file_state(&config);
         loop {
@@ -395,7 +427,7 @@ impl Pi {
                     _ => McpServerState::Failed,
                 },
                 tools: strings(&s["tools"]),
-                error: s["error"].as_str().map(str::to_owned),
+                error: s["error"].as_str().map(readable),
                 from_project: false,
                 signed_in: signed_in.contains(name),
             })
@@ -588,6 +620,23 @@ impl Drop for PiLock {
     }
 }
 
+/// Pi names the whole command that could not read a key.
+fn readable(error: &str) -> String {
+    if error.contains("from shell command: ") && error.contains(" find-generic-password ") {
+        return "The stored key could not be read. If your Keychain is locked, unlock it.".into();
+    }
+    error.to_owned()
+}
+
+/// The values that can be secrets, as they are in `mcp.json`.
+fn values(server: &Value) -> Vec<&str> {
+    let maps = [&server["headers"], &server["env"]];
+    let maps = maps.into_iter().filter_map(Value::as_object);
+    maps.flat_map(Map::values)
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 fn failed(name: Option<&str>, message: &str) -> String {
     let mut failed = json!({"message": message});
     if let Some(name) = name {
@@ -663,7 +712,7 @@ fn project_servers(folder: &Path) -> Vec<McpServer> {
     servers
 }
 
-fn add(config: &Path, new: &NewMcpServer) -> Result<(), String> {
+fn add(config: &Path, new: &NewMcpServer, keychain: &Keychain) -> Result<(), String> {
     let name = new.name.trim();
     let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     if name.is_empty() || !name.chars().all(allowed) {
@@ -672,7 +721,21 @@ fn add(config: &Path, new: &NewMcpServer) -> Result<(), String> {
     if name.starts_with('-') {
         return Err("A name can't begin with -.".into());
     }
-    let server = match (&new.url, &new.command) {
+    let mut headers: Vec<_> = new.headers.iter().collect();
+    headers.sort();
+    let mut env: Vec<_> = new.env.iter().collect();
+    env.sort();
+    let is_header = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    let is_variable = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let is_named =
+        |name: &str, allowed: &dyn Fn(char) -> bool| !name.is_empty() && name.chars().all(allowed);
+    if headers.iter().any(|(n, _)| !is_named(n, &is_header)) {
+        return Err("This is not the name of a header.".into());
+    }
+    if env.iter().any(|(n, _)| !is_named(n, &is_variable)) {
+        return Err("This is not the name of a variable.".into());
+    }
+    let mut server = match (&new.url, &new.command) {
         (Some(url), None) if url.starts_with("https://") || url.starts_with("http://") => {
             json!({ "url": url })
         }
@@ -686,11 +749,30 @@ fn add(config: &Path, new: &NewMcpServer) -> Result<(), String> {
         }
         _ => return Err("A server needs an address or a command.".into()),
     };
+    let bearer = new.token.as_ref().map(|t| format!("Bearer {t}"));
+    let authorization = "Authorization".to_owned();
+    if let Some(bearer) = &bearer {
+        if headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(&authorization))
+        {
+            return Err("The token and the header both set Authorization.".into());
+        }
+        headers.push((&authorization, bearer));
+    }
+    if new.url.is_some() && !env.is_empty() || new.command.is_some() && !headers.is_empty() {
+        return Err("Headers are for an address, and variables for a command.".into());
+    }
     edit(config, |servers| {
         // Pi takes these two for the same.
         let same = |other: &&String| other.replace('-', "_") == name.replace('-', "_");
         if let Some(other) = servers.keys().find(same) {
             return Err(format!("There is already a server \"{other}\"."));
+        }
+        for (what, secrets) in [("headers", &headers), ("env", &env)] {
+            for (key, secret) in secrets {
+                server[what][key.as_str()] = keychain.keep(config, name, secret)?.into();
+            }
         }
         servers.insert(name.to_owned(), server);
         Ok(())
@@ -789,6 +871,14 @@ mod tests {
         serde_json::from_value(json!({"name": name, "url": "https://example.com/mcp"})).unwrap()
     }
 
+    fn none() -> Keychain {
+        Keychain {
+            tool: None,
+            notes: "/no/such".into(),
+            changing: Mutex::new(()),
+        }
+    }
+
     #[test]
     fn an_edit_leaves_the_rest_of_the_file_as_it_is() {
         let dir = folder("edit");
@@ -799,7 +889,7 @@ mod tests {
         fs::set_permissions(&kept, fs::Permissions::from_mode(0o640)).unwrap();
         symlink(&kept, &config).unwrap();
 
-        add(&config, &new("a")).unwrap();
+        add(&config, &new("a"), &none()).unwrap();
         assert!(config.is_symlink());
         let added = fs::read_to_string(&kept).unwrap();
         assert!(added.contains("\"a\": {\n\t\t\t\"url\""), "{added}");
@@ -819,22 +909,22 @@ mod tests {
     fn what_pi_could_not_use_is_not_written() {
         let dir = folder("refuse");
         let config = dir.join("mcp.json");
-        add(&config, &new("my-docs")).unwrap();
+        add(&config, &new("my-docs"), &none()).unwrap();
         let before = fs::read_to_string(&config).unwrap();
         let no_scheme = json!({"name": "x", "url": "file:///etc/passwd"});
         let nothing = json!({"name": "x"});
         let both = json!({"name": "x", "url": "https://a", "command": "b"});
         for bad in [no_scheme, nothing, both] {
-            assert!(add(&config, &serde_json::from_value(bad).unwrap()).is_err());
+            assert!(add(&config, &serde_json::from_value(bad).unwrap(), &none()).is_err());
         }
         // Pi has one name for these two.
         for name in ["my_docs", "my-docs", "", "my docs", "a/b", "-x"] {
-            assert!(add(&config, &new(name)).is_err(), "{name}");
+            assert!(add(&config, &new(name), &none()).is_err(), "{name}");
         }
         assert_eq!(fs::read_to_string(&config).unwrap(), before);
         for odd in ["[]", "{\"mcpServers\": 3}", "", "{\"a\": 1,}"] {
             fs::write(&config, odd).unwrap();
-            assert!(add(&config, &new("a")).is_err());
+            assert!(add(&config, &new("a"), &none()).is_err());
             assert_eq!(fs::read_to_string(&config).unwrap(), odd);
         }
         fs::remove_dir_all(dir).unwrap();

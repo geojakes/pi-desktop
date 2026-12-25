@@ -1039,6 +1039,22 @@ export interface NewMcpServer {
    */
   command?: string;
   args?: string[];
+  /**
+   * With `url`: sent as `Authorization: Bearer …`. Like the values of `headers` and `env`, it is kept in the Keychain of a Mac, and the host never tells it again.
+   */
+  token?: string;
+  /**
+   * With `url`.
+   */
+  headers?: {
+    [k: string]: string;
+  };
+  /**
+   * With `command`: variables for it.
+   */
+  env?: {
+    [k: string]: string;
+  };
 }
 /**
  * Removes a server and its sign-in.

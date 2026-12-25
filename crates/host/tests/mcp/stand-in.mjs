@@ -36,7 +36,7 @@ if (mode === "stdio") {
   appendFileSync(file, `${process.pid}\n`);
   createInterface({ input: process.stdin })
     .on("line", (line) => {
-      const answer = mcp(JSON.parse(line), `Hello from ${words.join("|")}`);
+      const answer = mcp(JSON.parse(line), `Hello from ${words.join("|")}${process.env.NOTES_KEY ? " with the key" : ""}`);
       if (answer) console.log(JSON.stringify(answer));
     })
     .on("close", () => process.exit());
@@ -62,6 +62,13 @@ if (mode === "stdio") {
         }
         if (req.method !== "POST") return say(405, {});
         const answer = mcp(JSON.parse(body), "Hello from the web");
+        return answer ? say(200, answer) : say(202);
+      }
+      case "/keyed": {
+        const { authorization, "x-team": team } = req.headers;
+        if (authorization !== "Bearer secret-$token" || team !== "secret-team") return say(403, { error: "Who is it?" });
+        if (req.method !== "POST") return say(405, {});
+        const answer = mcp(JSON.parse(body), "Hello with a key");
         return answer ? say(200, answer) : say(202);
       }
       case "/.well-known/oauth-protected-resource/mcp":

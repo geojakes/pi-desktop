@@ -1265,6 +1265,24 @@
           "items": {
             "type": "string"
           }
+        },
+        "token": {
+          "description": "With `url`: sent as `Authorization: Bearer …`. Like the values of `headers` and `env`, it is kept in the Keychain of a Mac, and the host never tells it again.",
+          "type": "string"
+        },
+        "headers": {
+          "description": "With `url`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "With `command`: variables for it.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     },
