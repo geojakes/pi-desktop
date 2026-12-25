@@ -1343,6 +1343,11 @@
         "keyPage": {
           "description": "Where the provider hands out API keys.",
           "type": "string"
+        },
+        "changedAt": {
+          "description": "When the saved sign-in was last changed or removed, as Unix time in milliseconds. If that was not by this host, it can be a little later than the change. Absent if nothing was ever saved.",
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

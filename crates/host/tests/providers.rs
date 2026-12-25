@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use host_conformance::scratch_dir;
 use pi_session::{
-    Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Room, SessionClient,
-    Starter, Step, Update, When, describe,
+    Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Purpose, Room,
+    SessionClient, SignIns, Starter, Step, Update, When, describe, now_ms,
 };
-use pi_session_protocol::{CreateSession, ProviderState, ProvidersClientMessage};
+use pi_session_protocol::{CreateSession, ProviderState, ProvidersClientMessage, Status};
 use serde_json::{Value, json};
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -608,9 +608,14 @@ fn without_a_keychain_the_key_is_in_pis_own_file() {
     let desk = Desk::new(false);
     let mut screen = Screen::open(&desk.host());
     // Pi would run a command and read a variable, if this were stored as it is.
-    for key in ["good-$HOME-${HOME}-$$", "good-1"] {
+    let mut changed = None;
+    // The last one again: the provider may take it now, and did not before.
+    for key in ["good-$HOME-${HOME}-$$", "good-1", "good-1"] {
         assert!(!screen.connect(key).1);
         assert_eq!(desk.terminal_key(), key);
+        let before = changed;
+        changed = screen.shown.get("anthropic").unwrap().changed_at;
+        assert!(changed > before);
     }
     let file = desk.dir.join("agent/auth.json");
     let mode = file.metadata().unwrap().permissions().mode();
@@ -717,6 +722,86 @@ fn a_run_that_loses_its_sign_in_goes_on_after_the_next() {
     let trouble = talk.room.chat.trouble.as_ref().unwrap();
     assert_eq!(trouble.remedy(), "Replace key");
     assert!(trouble.text().contains("invalid x-api-key"));
+}
+
+/// A window that was opened later has only the session and the host.
+#[test]
+fn a_window_that_opens_later_knows_that_the_sign_in_is_new() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    desk.write_auth(&json!({"anthropic": {"type": "api_key", "key": "revoked-1"}}));
+    let mut talk = Talk::new(&desk, &host);
+    talk.say("one");
+    talk.until("the refusal", |r| r.chat.trouble.is_some());
+    talk.until("Pi rests", |r| !r.chat.is_working());
+    let trouble = talk.room.chat.trouble.clone().unwrap();
+    let over = |host: &Host| {
+        let screen = Screen::open(host);
+        let mut sign_ins = SignIns::default();
+        sign_ins.take_in(screen.shown.list.as_ref().unwrap(), now_ms());
+        sign_ins.have_mended(&trouble)
+    };
+    assert!(!over(&host), "it is still the refused one");
+
+    // Of another provider.
+    let mut auth = desk.auth();
+    auth["mistral"] = json!({"type": "api_key", "key": "x"});
+    desk.write_auth(&auth);
+    assert!(!over(&host), "the refused one is as it was");
+
+    // The same key, which the provider takes again.
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    drop(screen);
+    assert!(over(&host));
+    desk.stop();
+    let host = desk.host();
+    assert!(over(&host), "also after the host has started again");
+    assert!(!desk.everything_written().contains("good-1"));
+
+    // With Pi in the terminal.
+    desk.write_auth(&json!({"anthropic": {"type": "api_key", "key": "revoked-2"}}));
+    talk.say("two");
+    talk.until("a new refusal", |r| {
+        r.chat.trouble.as_ref().is_some_and(|t| t.at > trouble.at)
+    });
+    talk.until("Pi rests", |r| !r.chat.is_working());
+    let trouble = talk.room.chat.trouble.clone().unwrap();
+    desk.write_auth(&json!({"anthropic": {"type": "api_key", "key": "good-3"}}));
+    let screen = Screen::open(&host);
+    let provider = screen.shown.get("anthropic").unwrap();
+    assert!(trouble.is_mended(provider, now_ms()));
+    talk.room.carry_on();
+    talk.until("the reply", |r| shows(r, "Hi from the stand-in."));
+}
+
+#[test]
+fn a_session_finds_the_model_of_a_sign_in_from_the_terminal() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    talk.say("one");
+    talk.until("no model", |r| r.chat.needs_model);
+    desk.write_auth(&json!({"anthropic": {"type": "api_key", "key": "good-1"}}));
+
+    // What the button "Connect a model" does.
+    let mut start = Providers::new(Purpose::Start);
+    let list = Screen::open(&host).shown.list.unwrap();
+    let list = json!({ "providers": list });
+    let effect = start.apply(Ok(serde_json::from_value(list).unwrap()));
+    assert!(effect.done && talk.room.is_behind(&effect));
+    host.stop(&talk.room.id).unwrap();
+    talk.room.find_model();
+    assert!(!talk.room.chat.needs_model);
+    talk.until("the model", has_a_model);
+    assert!(!talk.room.is_behind(&Default::default()));
+
+    // Each new Pi is asked, because it can have another model.
+    host.stop(&talk.room.id).unwrap();
+    talk.until("Pi has stopped", |r| r.chat.status == Status::Stopped);
+    talk.room.chat.controls.model = None;
+    talk.say("two");
+    talk.until("the model again", has_a_model);
 }
 
 /// The user's own Keychain settings, put back at the end.

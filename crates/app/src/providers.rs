@@ -9,9 +9,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
     Host, Intent, Providers, ProvidersClient, ProvidersUpdate, Purpose, Step, about_key,
-    confirmation, describe, has_saved,
+    confirmation, describe, has_saved, now_ms,
 };
-use pi_session_protocol::{Provider, ProviderFrom, ProviderState, ProvidersClientMessage};
+use pi_session_protocol::{
+    Provider, ProviderFrom, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
+};
 
 use crate::view::AppView;
 
@@ -126,6 +128,7 @@ impl AppView {
             screen.focus.focus(window, cx);
         }
         self.providers = Some(screen);
+        self.sign_ins.asking(now_ms());
         cx.notify();
     }
 
@@ -144,9 +147,22 @@ impl AppView {
             return;
         };
         let was_shown = screen.is_shown();
-        let effect = screen.providers.apply(update);
-        screen.send(effect.send);
-        if screen.is_shown() && !was_shown {
+        let is_list = matches!(update, Ok(ProvidersHostMessage::ListMessage(_)));
+        let mut effect = screen.providers.apply(update);
+        if let Some(list) = screen.providers.list.as_ref().filter(|_| is_list) {
+            self.sign_ins.take_in(list, now_ms());
+        }
+        screen.send(effect.send.take());
+        let opens = screen.is_shown() && !was_shown;
+        if opens && self.is_typing(cx) {
+            // They are told what is missing when they send it.
+            self.providers = None;
+            return;
+        }
+        let Some(screen) = &mut self.providers else {
+            return;
+        };
+        if opens {
             screen.focus.focus(window, cx);
         }
         if effect.done {
@@ -158,9 +174,7 @@ impl AppView {
         } else if screen.is_shown() {
             screen.follow(window, cx);
         }
-        if let Some(provider) = effect.connected {
-            self.has_connected(provider);
-        }
+        self.sign_ins_told(&effect, window, cx);
         cx.notify();
     }
 
@@ -235,7 +249,7 @@ impl AppView {
             providers.sorted()
         };
         let show_all = match &screen.providers.purpose {
-            Purpose::Mend(id) if others.iter().any(|p| p.id == *id) => true,
+            Purpose::Mend(t) if others.iter().any(|p| p.id == t.provider) => true,
             _ => screen.show_all,
         };
         let first = first

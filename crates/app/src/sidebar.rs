@@ -52,6 +52,10 @@ impl Sidebar {
         }
     }
 
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
         self.list.sessions.iter().find(|s| *s.id == *id)
     }

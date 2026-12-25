@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::chat::{Chat, Connection, Todo};
 use crate::client::{SessionClient, Update};
 use crate::message::{Message, When};
+use crate::providers::Effect;
 use crate::sent::Queued;
 
 /// What came of some updates, for the prompt box.
@@ -54,9 +55,18 @@ impl Room {
         self.chat.prompt_sent(key, message);
     }
 
+    /// Whether Pi has to stop, and [`Room::find_model`] after that: it has a
+    /// model now, but not since it started. After a sign-in in the app, the
+    /// host has stopped it already.
+    pub fn is_behind(&self, told: &Effect) -> bool {
+        let is_news = told.found_model || told.has_model && self.chat.needs_model;
+        is_news && told.connected.is_none() && self.chat.loaded && !self.chat.is_working()
+    }
+
     /// Shows which model there is now that a provider was connected. For that,
     /// Pi has to start: the host has stopped it, or is about to.
     pub fn find_model(&mut self) {
+        self.chat.needs_model = false;
         self.finding_model = !self.chat.is_working();
         self.apply([]);
     }

@@ -44,4 +44,4 @@ pub use providers::{
 pub use room::{Left, Outcome, Room};
 pub use sent::{Queue, Queued};
 pub use transcript::{AssistantBlock, ToolStatus, Transcript, TranscriptItem};
-pub use trouble::{Trouble, TroubleKind, provider_name};
+pub use trouble::{SignIns, Trouble, TroubleKind, now_ms, provider_name};
