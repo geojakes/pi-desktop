@@ -1,6 +1,8 @@
 //! What a window shows of a session: the transcript, open questions, and
 //! what Pi is doing.
 
+use std::collections::HashSet;
+
 use pi_session_protocol::{
     Answer, Dialog, DialogClosedReason, GivenAnswer, HostMessage, Status, StatusMessage,
 };
@@ -108,10 +110,17 @@ pub struct Chat {
     /// What the user wrote for the texts in the queue, as far as this client
     /// knows.
     originals: Vec<(String, Message)>,
-    /// The text that came into the queue last.
-    last_queued: Option<String>,
+    /// The texts that came into the queue while messages were on their way
+    /// to it. An extension can put its own there.
+    newly_queued: Vec<String>,
+    /// Messages that come back to the user once it is known what else does,
+    /// so that they are in order.
+    returned: Vec<Message>,
     compacting: bool,
     sent: Vec<Sent>,
+    /// The keys of commands that the window sent by itself, or that make no
+    /// sense without Pi.
+    unimportant: HashSet<String>,
     /// The latest message.
     at: Position,
     /// How long the transcript was after each message that made it longer.
@@ -136,9 +145,11 @@ impl Chat {
             controls: Controls::default(),
             queue: Queue::default(),
             originals: Vec::new(),
-            last_queued: None,
+            newly_queued: Vec::new(),
+            returned: Vec::new(),
             compacting: false,
             sent: Vec::new(),
+            unimportant: HashSet::new(),
             at: (0, 0),
             lengths: Vec::new(),
         }
@@ -158,16 +169,18 @@ impl Chat {
     pub fn sending(&self) -> impl Iterator<Item = &Message> {
         self.sent.iter().filter_map(|s| match &s.what {
             What::Prompt { message, .. } => Some(message),
-            What::TakeBack { .. } => None,
+            _ => None,
         })
     }
 
-    /// Those of them that may never have reached the host.
+    /// Those of them that may never have reached the host, or that did not
+    /// reach Pi and are about to come back.
     pub fn unconfirmed(&self) -> impl Iterator<Item = &Message> {
-        self.sent.iter().filter_map(|s| match &s.what {
+        let sent = self.sent.iter().filter_map(|s| match &s.what {
             What::Prompt { message, .. } if s.taken.is_none() => Some(message),
             _ => None,
-        })
+        });
+        self.returned.iter().chain(sent)
     }
 
     /// Nothing that this client sent can still come back to the user.
@@ -180,6 +193,9 @@ impl Chat {
     /// Call right after sending a message.
     pub fn prompt_sent(&mut self, key: String, message: Message) {
         self.needs_model = false;
+        if self.sending().next().is_none() {
+            self.newly_queued.clear();
+        }
         let started = false;
         self.sent
             .push(Sent::new(key, What::Prompt { message, started }));
@@ -189,6 +205,17 @@ impl Chat {
     /// comes back to the user, or goes to Pi again if only `except` is to go.
     pub fn queue_cleared(&mut self, key: String, except: Option<Queued>) {
         self.sent.push(Sent::new(key, What::TakeBack { except }));
+    }
+
+    /// The user does not need to know if this command does not reach Pi.
+    pub fn no_word_of(&mut self, key: String) {
+        self.unimportant.insert(key);
+    }
+
+    /// The user has stopped Pi, and does not have the queue back yet.
+    fn is_stopping(&self) -> bool {
+        let stop = |s: &Sent| matches!(s.what, What::TakeBack { except: None });
+        self.sent.iter().any(stop)
     }
 
     /// Notes something that may decide what became of the commands.
@@ -226,8 +253,20 @@ impl Chat {
     fn ended(&mut self, what: What, end: End) -> Vec<Todo> {
         match (what, end) {
             (What::Prompt { message, .. }, End::Back) => vec![Todo::GiveBack(message)],
-            (What::Prompt { message, .. }, End::Queued(Some(text))) => {
-                self.originals.push((text, message));
+            (What::Prompt { message, .. }, End::Queued(texts)) => {
+                // Pi's text is another one for a `/skill` or a template. If it
+                // is not certain which, the user can still get Pi's text.
+                let same = texts.iter().find(|t| **t == message.text);
+                let text = same.or(match &texts[..] {
+                    [only] => Some(only),
+                    _ => None,
+                });
+                if let Some(text) = text {
+                    if let Some(i) = self.newly_queued.iter().position(|t| t == text) {
+                        self.newly_queued.remove(i);
+                    }
+                    self.originals.push((text.clone(), message));
+                }
                 Vec::new()
             }
             (What::TakeBack { except: None }, End::Cleared(queue)) => self.give_back(queue),
@@ -235,14 +274,23 @@ impl Chat {
                 let mut again = Vec::new();
                 let lists = [(When::Soon, queue.soon), (When::Later, queue.later)];
                 for (when, mut texts) in lists {
-                    if gone.when == when && texts.get(gone.place) == Some(&gone.text) {
-                        texts.remove(gone.place);
+                    // Pi may have read some since. It reads the first ones.
+                    let up_to = texts.len().min(gone.place + 1);
+                    let place = texts[..up_to].iter().rposition(|t| *t == gone.text);
+                    if let Some(place) = place.filter(|_| gone.when == when) {
+                        texts.remove(place);
                     }
                     for text in texts {
-                        again.push(Todo::Send(self.original(text), when));
+                        again.push((self.original(text), when));
                     }
                 }
-                again
+                if self.is_stopping() {
+                    let messages = again.into_iter().map(|(message, _)| message);
+                    self.returned.extend(messages);
+                    return Vec::new();
+                }
+                let send = |(message, when)| Todo::Send(message, when);
+                again.into_iter().map(send).collect()
             }
             _ => Vec::new(),
         }
@@ -252,6 +300,33 @@ impl Chat {
         let texts = queue.soon.into_iter().chain(queue.later);
         let messages: Vec<_> = texts.map(|t| self.original(t)).collect();
         messages.into_iter().map(Todo::GiveBack).collect()
+    }
+
+    /// The host has emptied the queue, because Pi took a message only after
+    /// the user had stopped it. Each client gets back what it has sent.
+    fn give_back_own(&mut self, queue: &Queue) -> Vec<Todo> {
+        let mut own = Vec::new();
+        for text in queue.soon.iter().chain(&queue.later) {
+            if self.originals.iter().any(|(t, _)| t == text) {
+                own.push(Todo::GiveBack(self.original(text.clone())));
+            }
+        }
+        own
+    }
+
+    /// Drops the originals of messages that Pi has read. Of several with the
+    /// same text, it has read the first ones.
+    fn forget_read(&mut self) {
+        let mut unread: Vec<String> = self.queue.messages().map(|m| m.text).collect();
+        let mut kept = Vec::new();
+        for original in std::mem::take(&mut self.originals).into_iter().rev() {
+            if let Some(i) = unread.iter().position(|t| *t == original.0) {
+                unread.remove(i);
+                kept.push(original);
+            }
+        }
+        kept.reverse();
+        self.originals = kept;
     }
 
     /// What the user wrote for a text that was in the queue.
@@ -273,7 +348,10 @@ impl Chat {
 
     /// Takes in an update.
     pub fn apply(&mut self, update: Update) -> Vec<Todo> {
-        let todo = self.take_in(update);
+        let mut todo = self.take_in(update);
+        if !self.is_stopping() {
+            todo.extend(self.returned.drain(..).map(Todo::GiveBack));
+        }
         let length = self.transcript.items.len();
         if self.lengths.last().map_or(0, |(_, l)| *l) != length {
             self.lengths.push((self.at, length));
@@ -309,20 +387,36 @@ impl Chat {
                 *self = Self {
                     connection: self.connection.clone(),
                     originals: std::mem::take(&mut self.originals),
+                    returned: std::mem::take(&mut self.returned),
+                    unimportant: std::mem::take(&mut self.unimportant),
                     sent,
                     ..Self::new()
                 }
             }
             Update::CaughtUp => self.loaded = true,
             Update::Accepted { key, id, after } => {
+                self.unimportant.remove(&key);
                 return self.accepted(&key, id, after);
             }
-            Update::Refused { key, problem } => {
-                self.transcript
-                    .push_notice(format!("That did not reach Pi: {problem}"));
-                if let Some(i) = self.sent.iter().position(|s| s.key == key) {
-                    let what = self.sent.remove(i).what;
-                    return self.ended(what, End::Back);
+            Update::Refused {
+                key,
+                problem,
+                withdrawn,
+            } => {
+                let sent = self.sent.iter().position(|s| s.key == key);
+                let what = sent.map(|i| self.sent.remove(i).what);
+                // Where there is no Pi, there is no queue.
+                let take_back = matches!(what, Some(What::TakeBack { .. }));
+                if !withdrawn && !take_back && !self.unimportant.remove(&key) {
+                    self.transcript
+                        .push_notice(format!("That did not reach Pi: {problem}"));
+                }
+                match what {
+                    Some(What::Prompt { message, .. }) if withdrawn => {
+                        self.returned.push(message);
+                    }
+                    Some(what) => return self.ended(what, End::Back),
+                    None => {}
                 }
             }
             Update::Error(problem) => {
@@ -402,17 +496,15 @@ impl Chat {
         self.needs_model = false;
         let interrupted = self.transcript.cut_off();
         self.controls.stopped();
-        let mut lost = self.settle(&Fate::Stopped);
         // Pi's queue is gone with it.
         let queue = std::mem::take(&mut self.queue);
-        for unread in queue.messages() {
-            self.transcript
-                .push_notice(format!("Pi stopped before it read this: {}", unread.text));
-        }
+        self.note_unread(&queue);
         // Reopening the session later says so again, but gives nothing back.
+        let mut lost = Vec::new();
         if self.loaded {
-            lost.extend(self.give_back(queue));
+            lost = self.give_back(queue);
         }
+        lost.extend(self.settle(&Fate::Stopped));
         let what = match m.status {
             Status::Failed => "Pi does not run. Your next message starts it again.",
             Status::Restarting if interrupted => {
@@ -428,6 +520,13 @@ impl Chat {
         let why = m.reason.map(|r| format!("\n{r}")).unwrap_or_default();
         self.transcript.push_notice(format!("{what}{why}"));
         lost
+    }
+
+    fn note_unread(&mut self, queue: &Queue) {
+        for unread in queue.messages() {
+            self.transcript
+                .push_notice(format!("Pi stopped before it read this: {}", unread.text));
+        }
     }
 
     fn record(&mut self, record: Value) -> Vec<Todo> {
@@ -466,9 +565,8 @@ impl Chat {
             (&self.queue.soon, &queue.soon),
             (&self.queue.later, &queue.later),
         ] {
-            if new.len() > old.len() {
-                self.last_queued = new.last().cloned();
-            }
+            self.newly_queued
+                .extend(new.iter().skip(old.len()).cloned());
         }
         self.queue = queue;
     }
@@ -484,14 +582,21 @@ impl Chat {
                     Response::Cleared(Queue::new(&data["steering"], &data["followUp"]))
                 }
                 (_, Some("started")) => Response::Started,
-                (_, Some("queued")) => Response::Queued(self.last_queued.clone()),
+                (_, Some("queued")) => Response::Queued(self.newly_queued.clone()),
                 _ => Response::Done,
             };
-            let todo = self.settle(&Fate::Response(id, response));
-            // Without those that Pi has read since.
-            let queue = &self.queue;
-            self.originals
-                .retain(|(t, _)| queue.soon.contains(t) || queue.later.contains(t));
+            let mut todo = Vec::new();
+            if let Response::Cleared(queue) = &response
+                && id.starts_with("host-")
+            {
+                self.note_unread(queue);
+                todo = self.give_back_own(queue);
+            }
+            todo.extend(self.settle(&Fate::Response(id, response)));
+            if self.sending().next().is_none() {
+                self.newly_queued.clear();
+            }
+            self.forget_read();
             return todo;
         }
         let problem = record["error"].as_str().unwrap_or("no reason given");
@@ -599,6 +704,7 @@ mod tests {
         let refused = Update::Refused {
             key: "k-2".into(),
             problem: "Pi is not running".into(),
+            withdrawn: false,
         };
         assert_eq!(f.0.apply(refused), back("again"));
         assert_eq!(f.notices(), ["That did not reach Pi: Pi is not running"]);
@@ -861,6 +967,156 @@ mod tests {
         assert_eq!(todo, [Todo::Send("other".into(), When::Soon)]);
     }
 
+    /// The user takes the second message out while Pi reads the first.
+    #[test]
+    fn a_message_moves_up_before_it_is_taken_out() {
+        let mut f = Feed(Chat::new(), 0);
+        f.queue(&["a", "b", "c", "b"], &["b"]);
+        let gone = f.0.queue.messages().nth(1).unwrap();
+        f.0.queue_cleared("k-1".into(), Some(gone));
+        f.accept("k-1", "h-1");
+        let todo = f.record(cleared("h-1", &["b", "c", "b"], &["b"]));
+        let send = |text: &str, when| Todo::Send(text.into(), when);
+        let expected = [
+            send("c", When::Soon),
+            send("b", When::Soon),
+            send("b", When::Later),
+        ];
+        assert_eq!(todo, expected);
+    }
+
+    #[test]
+    fn stop_right_after_taking_one_out_sends_nothing_again() {
+        let mut f = with_a_queue();
+        let gone = f.0.queue.messages().next().unwrap();
+        f.0.queue_cleared("k-3".into(), Some(gone));
+        f.0.queue_cleared("k-4".into(), None);
+        f.accept("k-3", "h-3");
+        let skill = "Tidy up, carefully: src";
+        assert_eq!(f.record(cleared("h-3", &[skill], &["then push"])), []);
+        let kept: Vec<_> = f.0.unconfirmed().collect();
+        assert_eq!(kept, [&Message::from("then push")], "if the app dies now");
+        f.accept("k-4", "h-4");
+        assert_eq!(f.record(cleared("h-4", &[], &[])), back("then push"));
+    }
+
+    fn withdrawn(key: &str) -> Update {
+        Update::Refused {
+            key: key.into(),
+            problem: "Pi was stopped before it got this".into(),
+            withdrawn: true,
+        }
+    }
+
+    /// What Pi had not got was sent after what is in its queue.
+    #[test]
+    fn all_comes_back_in_the_order_in_which_it_was_sent() {
+        let mut f = with_a_queue();
+        f.0.prompt_sent("k-3".into(), "third".into());
+        f.0.prompt_sent("k-4".into(), "fourth".into());
+        f.0.queue_cleared("k-5".into(), None);
+        assert_eq!(f.0.apply(withdrawn("k-3")), []);
+        assert_eq!(f.0.apply(withdrawn("k-4")), []);
+        assert_eq!(f.0.unconfirmed().count(), 2);
+        f.accept("k-5", "h-5");
+        let skill = "Tidy up, carefully: src";
+        let todo = f.record(cleared("h-5", &[skill], &["then push"]));
+        let texts = todo.iter().map(|t| match t {
+            Todo::GiveBack(m) => &*m.text,
+            other => panic!("{other:?}"),
+        });
+        let texts: Vec<_> = texts.collect();
+        assert_eq!(texts, ["/skill:tidy src", "then push", "third", "fourth"]);
+        assert!(f.notices().is_empty() && f.0.is_settled());
+
+        // Another window stopped Pi.
+        f.0.prompt_sent("k-6".into(), "fifth".into());
+        assert_eq!(f.0.apply(withdrawn("k-6")), back("fifth"));
+    }
+
+    /// Pi took a message only after the stop, so the host emptied the queue.
+    #[test]
+    fn the_hosts_own_stop_gives_everyone_their_own_back() {
+        let mut f = with_a_queue();
+        f.queue(&["Tidy up, carefully: src", "other"], &["then push"]);
+        f.queue(&[], &[]);
+        let texts = (["Tidy up, carefully: src", "other"], ["then push"]);
+        let todo = f.record(cleared("host-9", &texts.0, &texts.1));
+        assert_eq!(todo.len(), 2, "{todo:?}");
+        assert_eq!(todo[1..], back("then push"));
+        assert_eq!(f.notices().len(), 3);
+        assert!(f.0.is_settled());
+    }
+
+    /// An extension put a message of its own into the queue meanwhile.
+    #[test]
+    fn a_message_is_not_taken_for_another() {
+        for (typed, back_as) in [("mine", "mine"), ("/template", "a template")] {
+            let mut f = Feed(Chat::new(), 0);
+            let picture = Picture {
+                mime: "image/png".into(),
+                data: "AAAA".into(),
+            };
+            let message = Message {
+                text: typed.into(),
+                pictures: vec![picture],
+            };
+            f.0.prompt_sent("k-1".into(), message);
+            f.accept("k-1", "h-1");
+            f.queue(&[back_as], &[]);
+            f.queue(&[back_as, "an extension's"], &[]);
+            f.prompt_is("h-1", "queued");
+            f.0.queue_cleared("k-2".into(), None);
+            f.accept("k-2", "h-2");
+            let todo = f.record(cleared("h-2", &[back_as, "an extension's"], &[]));
+            let [Todo::GiveBack(a), Todo::GiveBack(b)] = &todo[..] else {
+                panic!("{todo:?}");
+            };
+            let pictures = usize::from(typed == "mine");
+            assert_eq!((&*a.text, a.pictures.len()), (back_as, pictures));
+            assert_eq!((&*b.text, b.pictures.len()), ("an extension's", 0));
+        }
+    }
+
+    /// Everything comes again after a reset, but only this client knows what
+    /// the user wrote.
+    #[test]
+    fn a_reset_keeps_what_the_user_wrote() {
+        let mut f = with_a_queue();
+        f.0.prompt_sent("k-3".into(), "hi".into());
+        f.accept("k-3", "h-3");
+        f.prompt_is("h-3", "started");
+        assert_eq!(f.0.apply(Update::Reset), []);
+        // Not begun, as far as this client has heard since.
+        let user = json!({"type":"message_start","message":{"role":"user","content":"x"}});
+        f.record(user);
+        assert!(f.is_sending());
+        f.0.apply(Update::CaughtUp);
+        f.queue(&["Tidy up, carefully: src"], &[]);
+        let todo = f.send(json!({"status": "stopped"}));
+        let [Todo::GiveBack(a), Todo::GiveBack(b)] = &todo[..] else {
+            panic!("{todo:?}");
+        };
+        assert_eq!((&*a.text, a.pictures.len()), ("/skill:tidy src", 1));
+        assert_eq!(b.text, "hi");
+    }
+
+    #[test]
+    fn what_pi_has_read_does_not_come_back_with_a_later_message() {
+        let mut f = with_a_queue();
+        f.queue(&[], &["then push"]);
+        // The same text, typed by hand this time.
+        f.0.prompt_sent("k-3".into(), "Tidy up, carefully: src".into());
+        f.accept("k-3", "h-3");
+        f.queue(&["Tidy up, carefully: src"], &["then push"]);
+        f.prompt_is("h-3", "queued");
+        f.0.queue_cleared("k-4".into(), None);
+        f.accept("k-4", "h-4");
+        let texts = ["Tidy up, carefully: src"];
+        let todo = f.record(cleared("h-4", &texts, &["then push"]));
+        assert_eq!(todo[..1], back("Tidy up, carefully: src"));
+    }
+
     #[test]
     fn a_queue_is_not_lost_with_pi() {
         let mut f = with_a_queue();
@@ -885,7 +1141,9 @@ mod tests {
         f.accept("k-3", "h-3");
         f.record(json!({"type":"message_start","message":{"role":"user","content":"then push"}}));
         assert!(f.is_sending());
-        assert_eq!(f.send(json!({"status": "stopped"}))[0], back("hi")[0]);
+        let todo = f.send(json!({"status": "stopped"}));
+        // Pi would have read its queue first.
+        assert_eq!((todo.len(), todo.last()), (3, back("hi").first()));
     }
 
     #[test]

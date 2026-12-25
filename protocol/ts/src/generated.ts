@@ -49,12 +49,12 @@ export type Status = "starting" | "idle" | "working" | "restarting" | "stopped" 
  */
 export type VersionRange1 = [number, number];
 /**
- * Why a command was refused, for programs. `blocked`: the host never runs this command (it would replace the session). `invalid`: the command is malformed. `unavailable`: Pi could not take the command now (it did not start in time, or the write failed); a retry can succeed.
+ * Why a command was refused, for programs. `blocked`: the host never runs this command (it would replace the session). `invalid`: the command is malformed. `unavailable`: Pi could not take the command now (it did not start in time, or the write failed); a retry can succeed. `withdrawn`: an `abort` came before Pi got this message, so Pi does not get it; the user should get its text back. The host keeps this ack, so a retry does not run the message either.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "RefusalCode".
  */
-export type RefusalCode = "blocked" | "invalid" | "unavailable";
+export type RefusalCode = "blocked" | "invalid" | "unavailable" | "withdrawn";
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -94,7 +94,7 @@ export interface Hello {
   client: string;
 }
 /**
- * A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice. When Pi is stopping, starting or restarting, the host holds the command and passes it on once Pi is up.
+ * A Pi RPC command for the host to pass to Pi. The host assigns the command id and answers with `ack`. Sending the same `key` again within ten minutes returns the same ack and does not run the command twice. When Pi is stopping, starting or restarting, the host holds the command and passes it on once Pi is up. Pi gets one message at a time: the next `prompt`, `steer`, `follow_up`, `clear_queue` or `abort` waits until Pi has answered the message before, for at most two seconds. An `abort` takes back the messages of all clients that still wait in the host, and cancels the open dialogs. `abort` and `clear_queue` never start Pi. If Pi begins or queues a message only after the abort, the host sends `clear_queue` and `abort` again, with ids that begin with `host-`; clients then give their users back what the response to that `clear_queue` lists.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "CommandMessage".

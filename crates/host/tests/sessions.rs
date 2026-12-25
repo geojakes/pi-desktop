@@ -227,13 +227,17 @@ impl Window {
         self.until(&what, |c| answered(&c.controls));
     }
 
-    /// Has Pi run a tool, with a message to steer it and one for later.
-    fn fill_the_queue(&mut self) {
+    fn start_a_tool(&mut self) {
         self.until("loaded", |c| c.loaded);
         self.prompt("What is in this folder?");
         self.until("a tool runs", |c| {
             matches!(c.transcript.items.last(), Some(TranscriptItem::Tool { .. }))
         });
+    }
+
+    /// Has Pi run a tool, with a message to steer it and one for later.
+    fn fill_the_queue(&mut self) {
+        self.start_a_tool();
         self.prompt("Skip the src folder");
         self.send("Then read the README".into(), When::Later);
         self.until("both are in the queue", |c| {
@@ -363,6 +367,58 @@ fn stop_gives_the_queue_back() {
     assert!(w.has(|i| is_notice(i, "Stopped.")));
 }
 
+/// Real Pi queues both before it answers either.
+#[test]
+fn two_messages_sent_together_keep_their_own_texts() {
+    let desk = Desk::new(&[("app", "queue-together 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.start_a_tool();
+    w.prompt("Skip the src folder");
+    w.prompt("Then read the README");
+    w.until("both are in the queue", |c| c.sending().next().is_none());
+    w.room.stop();
+    w.until("Pi has stopped", |c| {
+        c.status == Status::Idle && c.is_settled()
+    });
+    assert_eq!(w.back.text, "Skip the src folder\n\nThen read the README");
+}
+
+#[test]
+fn stop_takes_back_a_prompt_that_waits_for_pi() {
+    // Pi takes a second to exit, and the prompt waits for the next one.
+    let desk = Desk::new(&[("app", "chat 0 1000")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.ask("Say hello");
+    host.stop(&app.id).unwrap();
+    w.prompt("Say hello");
+    w.prompt("and goodbye");
+    std::thread::sleep(Duration::from_millis(200));
+    w.room.stop();
+    w.until("it is back", |c| c.is_settled());
+    assert_eq!(w.back.text, "Say hello\n\nand goodbye");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(w.prompts(), 1);
+    assert!(!w.has(|i| is_notice(i, "did not reach Pi")));
+}
+
+/// Pi would refuse it.
+#[test]
+fn nothing_can_be_sent_while_pi_compacts() {
+    let desk = Desk::new(&[("app", "compaction 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.until("loaded", |c| c.loaded);
+    assert!(w.room.can_send());
+    w.room.client.send(json!({"type": "compact"}));
+    w.until("Pi compacts", |c| c.is_compacting());
+    assert!(!w.room.can_send());
+    w.until("Pi is done", |c| c.status == Status::Idle);
+    assert!(w.room.can_send());
+}
+
 /// The queue is only in Pi's memory.
 #[test]
 fn a_queue_comes_back_when_pi_dies() {
@@ -427,16 +483,19 @@ fn model_level_commands_and_pictures() {
     w.command(ask("get_state"), |c| c.model.is_some());
     assert_eq!(w.room.chat.controls.model.as_ref().unwrap().id, "mock-1");
     w.command(ask("get_available_models"), |c| c.models.is_some());
-    w.command(ask("get_available_thinking_levels"), |c| c.levels.is_some());
+    w.room.ask("get_available_thinking_levels");
+    w.until("the levels", |c| c.controls.levels.is_some());
     w.command(ask("get_commands"), |c| c.commands.is_some());
     let commands = w.room.chat.controls.commands.clone().unwrap();
     assert_eq!((commands.len(), &*commands[0].name), (3, "ask"));
     let model = w.room.chat.controls.models.as_ref().unwrap()[1].clone();
     let set = json!({"type": "set_model", "provider": model.provider, "modelId": model.id});
-    w.command(set, |c| c.model.as_ref() == Some(&model));
+    w.room.set(set);
+    w.until("the model", |c| c.controls.model.as_ref() == Some(&model));
     let level = json!({"type": "set_thinking_level", "level": "high"});
     w.command(level, |c| c.level.as_deref() == Some("high"));
-    w.command(ask("get_available_thinking_levels"), |c| c.levels.is_some());
+    w.room.ask("get_available_thinking_levels");
+    w.until("the levels", |c| c.controls.levels.is_some());
     assert_eq!(w.room.chat.controls.levels.as_ref().unwrap().len(), 5);
     let picture = Picture {
         mime: "image/png".into(),

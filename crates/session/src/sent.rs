@@ -79,8 +79,8 @@ pub(crate) enum Response {
     /// Pi takes the prompt, but could still die before it is in the
     /// conversation.
     Started,
-    /// Pi has it in its queue, as this text.
-    Queued(Option<String>),
+    /// Pi has it in its queue, as one of the texts that came into it lately.
+    Queued(Vec<String>),
     /// Nothing more to expect.
     Done,
     Refused,
@@ -92,7 +92,7 @@ pub(crate) enum Response {
 pub(crate) enum End {
     Done,
     Back,
-    Queued(Option<String>),
+    Queued(Vec<String>),
     Cleared(Queue),
 }
 
@@ -140,7 +140,7 @@ impl Sent {
                 }
                 None
             }
-            Fate::Response(_, Response::Queued(text)) => Some(End::Queued(text.clone())),
+            Fate::Response(_, Response::Queued(texts)) => Some(End::Queued(texts.clone())),
             Fate::Response(_, Response::Done) => Some(End::Done),
             Fate::Response(_, Response::Refused) => Some(End::Back),
             Fate::Response(_, Response::Cleared(queue)) => Some(End::Cleared(queue.clone())),

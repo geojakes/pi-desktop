@@ -162,6 +162,19 @@ pub const CASES: &[(&str, Case)] = &[
         an_unanswered_command_keeps_pi_running,
     ),
     (
+        "pi_gets_one_message_at_a_time",
+        pi_gets_one_message_at_a_time,
+    ),
+    (
+        "an_abort_takes_back_the_messages_that_wait",
+        an_abort_takes_back_the_messages_that_wait,
+    ),
+    ("a_stop_does_not_start_pi", a_stop_does_not_start_pi),
+    (
+        "a_message_that_begins_after_the_abort_is_stopped",
+        a_message_that_begins_after_the_abort_is_stopped,
+    ),
+    (
         "a_client_that_joins_mid_turn_gets_the_turn_so_far",
         a_client_that_joins_mid_turn_gets_the_turn_so_far,
     ),
@@ -1359,6 +1372,120 @@ fn a_client_that_joins_mid_turn_gets_the_turn_so_far(h: &Harness) {
         "the turn was over too soon for this test"
     );
     assert_eq!(replay[..live.len()], live, "deltas of a running turn stay");
+}
+
+/// Pi works on commands side by side, so what they lead to could not be told
+/// apart.
+fn pi_gets_one_message_at_a_time(h: &Harness) {
+    let host = h.start(&Launch::recording("queue-remove"));
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    ready(&mut c, &seen);
+    let prompt = |text: &str| json!({"type": "prompt", "message": text});
+    for (key, text) in [("k-1", "one"), ("k-2", "two"), ("k-3", "three")] {
+        c.send(&json!({"command": prompt(text), "key": key}));
+    }
+    seen.clear();
+    let answers = |m: &Value| m["record"]["command"] == "prompt";
+    while seen.iter().filter(|m| answers(m)).count() < 3 {
+        seen.extend(c.until(answers));
+    }
+    let acks: Vec<_> = seen.iter().filter_map(|m| m.get("ack")).collect();
+    let answers: Vec<_> = seen.iter().filter(|m| answers(m)).collect();
+    for i in 1..3 {
+        assert_eq!(answers[i - 1]["record"]["id"], acks[i - 1]["id"]);
+        let (sent, answered) = (&acks[i]["seq"], &answers[i - 1]["seq"]);
+        assert!(sent.as_u64() >= answered.as_u64(), "{sent} {answered}");
+    }
+}
+
+fn an_abort_takes_back_the_messages_that_wait(h: &Harness) {
+    // Pi takes a second to exit after the idle stop.
+    let launch = Launch {
+        idle_timeout_ms: Some(200),
+        ..Launch::recording("chat").fake("EXIT_DELAY_MS", "1000")
+    };
+    let host = h.start(&launch);
+    let (mut a, seen) = Client::join(&host.socket, "a");
+    ready(&mut a, &seen);
+    std::thread::sleep(Duration::from_millis(450));
+    let prompt = json!({"type": "prompt", "message": "Say hello"});
+    a.send(&json!({"command": prompt, "key": "k-1"}));
+    std::thread::sleep(Duration::from_millis(50));
+    // Someone else stops it.
+    let (mut b, _) = Client::hello(&host.socket, "b");
+    b.send(&json!({"command": {"type": "abort"}, "key": "k-1"}));
+    let ack = a.until(|m| m.get("ack").is_some()).pop().unwrap();
+    assert_eq!(ack["ack"]["code"], "withdrawn", "{ack}");
+    // The answer stays the same: a retry must not run it after the stop.
+    let mut seen = Vec::new();
+    let again = a.command("k-1", prompt.clone(), &mut seen);
+    assert_eq!(again, ack["ack"]);
+    // What is sent after the stop runs.
+    a.send(&json!({"command": prompt, "key": "k-2"}));
+    seen.extend(a.until(|m| record_type(m) == "agent_settled"));
+    let users =
+        |m: &&Value| record_type(m) == "message_start" && m["record"]["message"]["role"] == "user";
+    assert_eq!(seen.iter().filter(users).count(), 1);
+}
+
+fn a_stop_does_not_start_pi(h: &Harness) {
+    let launch = Launch {
+        idle_timeout_ms: Some(100),
+        ..Launch::recording("chat")
+    };
+    let host = h.start(&launch);
+    let (mut c, seen) = Client::join(&host.socket, "a");
+    if last_status(&seen) != Some("stopped") {
+        c.until_status("stopped");
+    }
+    for kind in ["clear_queue", "abort"] {
+        let ack = c.command(kind, json!({"type": kind}), &mut Vec::new());
+        assert_eq!(ack["code"], "unavailable", "{ack}");
+    }
+    assert_eq!(c.recv_within(QUIET), None);
+}
+
+/// An extension holds a prompt up for longer than the host waits. The user
+/// stops Pi and leaves.
+fn a_message_that_begins_after_the_abort_is_stopped(h: &Harness) {
+    let host = h.start(&Launch::recording("stop-early"));
+    let (mut c, seen) = Client::join(&host.socket, "a");
+    ready(&mut c, &seen);
+    let prompt = json!({"type": "prompt", "message": "Slowly look at this folder"});
+    let mut seen = Vec::new();
+    let prompt = c.command("k-1", prompt, &mut seen);
+    c.command("k-2", json!({"type": "clear_queue"}), &mut seen);
+    let abort = c.command("k-3", json!({"type": "abort"}), &mut seen);
+    assert!(abort["id"].is_string(), "{abort}");
+    assert!(!seen.iter().any(|m| m["record"]["id"] == prompt["id"]));
+    drop(c);
+    let (mut c, mut seen) = Client::join(&host.socket, "b");
+    let settled = |m: &Value| record_type(m) == "agent_settled";
+    if !seen.iter().any(settled) {
+        seen.extend(c.until(settled));
+    }
+    assert_eq!(
+        seen.iter().find(|m| settled(m)).unwrap()["record"]["aborted"],
+        true
+    );
+    let own = |m: &&Value| {
+        let id = m["record"]["id"].as_str().unwrap_or_default();
+        record_type(m) == "response" && id.starts_with("host-")
+    };
+    let kinds = seen
+        .iter()
+        .filter(own)
+        .map(|m| m["record"]["command"].clone());
+    assert_eq!(kinds.collect::<Vec<_>>()[0], "clear_queue");
+    // What comes after that is not stopped.
+    let mut seen = Vec::new();
+    c.command(
+        "k-4",
+        json!({"type": "prompt", "message": "Say hello"}),
+        &mut seen,
+    );
+    seen.extend(c.until(settled));
+    assert_ne!(seen.last().unwrap()["record"]["aborted"], true);
 }
 
 fn an_abort_that_pi_never_answered_ends_with_that_pi(h: &Harness) {

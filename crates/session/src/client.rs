@@ -9,7 +9,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use pi_session_protocol::{self as proto, Ack, Answer, ClientMessage, HostMessage, Welcome};
+use pi_session_protocol::{
+    self as proto, Ack, Answer, ClientMessage, HostMessage, RefusalCode, Welcome,
+};
 use pi_session_wire::{self as wire, Closer, Sender};
 use serde_json::Value;
 
@@ -45,7 +47,12 @@ pub enum Update {
         after: Option<Position>,
     },
     /// A command will not run.
-    Refused { key: String, problem: String },
+    Refused {
+        key: String,
+        problem: String,
+        /// Because the user stopped Pi before Pi got it.
+        withdrawn: bool,
+    },
     /// The host could not use something this client sent.
     Error(String),
     /// The connection is lost. The client keeps trying.
@@ -322,6 +329,7 @@ impl<F: FnMut(Update)> Connection<F> {
                 None => Update::Refused {
                     key,
                     problem: ack.error.unwrap_or_default(),
+                    withdrawn: ack.code == Some(RefusalCode::Withdrawn),
                 },
             });
         }
@@ -351,6 +359,7 @@ impl<F: FnMut(Update)> Connection<F> {
             (self.on_update)(Update::Refused {
                 key,
                 problem: problem.into(),
+                withdrawn: false,
             });
         }
 

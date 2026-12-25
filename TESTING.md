@@ -65,7 +65,7 @@ cargo test --workspace
 This runs, in under a minute after the first build:
 
 - the protocol schema checks and the generated Rust types;
-- Fake Pi playing the twenty recordings of real Pi sessions;
+- Fake Pi playing the twenty-two recordings of real Pi sessions;
 - the host conformance suite (46 cases) against the reference host, one pi-host session, and a session behind pi-host's session API;
 - what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment;
 - `SessionClient` against a scripted host (`crates/session/src/client_tests.rs`): what is sent again after a lost connection, and what is not;

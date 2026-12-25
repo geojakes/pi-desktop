@@ -137,6 +137,7 @@ impl Shared {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("drafts-{name}-{}", std::process::id()));
@@ -165,6 +166,32 @@ mod tests {
         again.flush();
         again.keep_only(|s| s != "s-2");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn typing_on_while_a_draft_is_written_loses_nothing() {
+        let dir = scratch("race");
+        let drafts = Drafts::new(dir.clone());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Relaxed) {
+                    drafts.flush();
+                }
+            });
+            for i in 0..2000 {
+                let text = i.to_string();
+                drafts.save("s-1", (&*text).into());
+                std::thread::sleep(Duration::from_micros(i % 100));
+                let now = drafts.load("s-1").text;
+                if now != text {
+                    done.store(true, Relaxed);
+                    panic!("{now} instead of {text}");
+                }
+            }
+            done.store(true, Relaxed);
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 

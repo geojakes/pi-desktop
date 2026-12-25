@@ -55,7 +55,8 @@ impl Room {
     /// make it go on with its queue.
     pub fn stop(&mut self) {
         self.clear_queue(None);
-        self.client.send(json!({"type": "abort"}));
+        let key = self.client.send(json!({"type": "abort"}));
+        self.chat.no_word_of(key);
     }
 
     /// Takes one message out of Pi's queue. Pi can only drop all of them, so
@@ -73,7 +74,8 @@ impl Room {
     /// run.
     pub fn ask(&mut self, what: &'static str) {
         if self.chat.loaded && self.asked.insert(what) {
-            self.client.send(json!({"type": what}));
+            let key = self.client.send(json!({"type": what}));
+            self.chat.no_word_of(key);
         }
     }
 
