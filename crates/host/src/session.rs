@@ -27,6 +27,7 @@ use pi_session_protocol::{self as proto, Answer, PiCommand, Status};
 use serde_json::{Value, json};
 
 use crate::journal::{Change, Journal, JournalError};
+use crate::presence::{Presence, Present};
 use crate::process;
 
 pub const HOST_NAME: &str = concat!("pi-host ", env!("CARGO_PKG_VERSION"));
@@ -39,6 +40,9 @@ const QUESTIONS: &[&str] = &[
     "get_commands",
     "get_state",
 ];
+/// In the journal's `meta`: a dialog was declined because nobody was there, and
+/// no client has opened the session since.
+const MISSED: &str = "missed";
 /// How long Pi gets to exit after its stdin closes.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long a command waits for Pi to start.
@@ -116,6 +120,10 @@ pub struct Config {
     pub idle_timeout: Option<Duration>,
     /// Give up after this many unexpected exits within a minute.
     pub max_restarts: u32,
+    /// The clients of this session and of whatever else the host serves.
+    pub presence: Arc<Presence>,
+    /// Decline a dialog after this long without any of them.
+    pub unattended_timeout: Duration,
 }
 
 struct OpenDialog {
@@ -124,6 +132,7 @@ struct OpenDialog {
     method: String,
     /// A select dialog's options.
     options: Vec<String>,
+    asked: Instant,
     /// When the dialog's own timeout passes.
     times_out: Option<Instant>,
     seq: u64,
@@ -158,6 +167,7 @@ struct Client {
     reading: Reading,
     /// Close the connection once the outbox is empty.
     closing: bool,
+    _present: Present,
 }
 
 /// A command that Pi has not answered.
@@ -227,6 +237,10 @@ struct State {
     clients: HashMap<u64, Client>,
     next_client: u64,
     dialogs: Vec<OpenDialog>,
+    presence: Arc<Presence>,
+    unattended_timeout: Duration,
+    /// See `MISSED`.
+    missed: bool,
     pi: Option<RunningPi>,
     /// The first record of the turn Pi is running.
     turn_start: Option<u64>,
@@ -274,6 +288,7 @@ pub struct Session {
     refuse: Option<Refuse>,
     idle_timeout: Option<Duration>,
     max_restarts: u32,
+    presence: Arc<Presence>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -284,6 +299,7 @@ impl Session {
     /// Takes over the journal. Every start of a host begins a new epoch.
     pub fn start(journal: Journal, config: Config) -> Result<Arc<Self>, JournalError> {
         let left_open = journal.open_dialogs()?;
+        let missed = journal.meta(MISSED)?.is_some_and(|m| m == "1");
         let epoch = next_epoch(journal.last_epoch());
         let first = if config.start_now {
             Status::Starting
@@ -295,6 +311,7 @@ impl Session {
             refuse: config.refuse,
             idle_timeout: config.idle_timeout,
             max_restarts: config.max_restarts,
+            presence: config.presence.clone(),
             state: Mutex::new(State {
                 journal,
                 epoch,
@@ -307,6 +324,9 @@ impl Session {
                 clients: HashMap::new(),
                 next_client: 1,
                 dialogs: Vec::new(),
+                presence: config.presence,
+                unattended_timeout: config.unattended_timeout,
+                missed,
                 pi: None,
                 turn_start: None,
                 compacting: false,
@@ -652,8 +672,9 @@ impl Session {
                 }
                 // An exit closes stdout, which wakes this through `read_pi`.
                 pause = Duration::from_millis(20);
-            } else if let Some(next) = st.close_timed_out_dialogs() {
-                pause = pause.min(next);
+            } else {
+                let next = [st.close_timed_out_dialogs(), st.close_unattended_dialogs()];
+                pause = next.into_iter().flatten().fold(pause, Duration::min);
             }
             self.changed.notify_all();
             drop(self.wait_for(st, pause));
@@ -743,8 +764,10 @@ impl Session {
                 outbox: VecDeque::from([proto::encode(&welcome)]),
                 reading: Reading::NotYet,
                 closing: false,
+                _present: self.presence.enter(),
             },
         );
+        st.set_missed(false);
         self.changed.notify_all();
         conn
     }
@@ -1136,7 +1159,8 @@ impl State {
     }
 
     fn tell_observer(&self) {
-        self.tell(News::State(self.status, !self.dialogs.is_empty()));
+        let asks = !self.dialogs.is_empty() || self.missed;
+        self.tell(News::State(self.status, asks));
     }
 
     fn tell(&self, news: News) {
@@ -1202,6 +1226,42 @@ impl State {
         }
         let next = self.dialogs.iter().filter_map(|d| d.times_out).min()?;
         Some(next.saturating_duration_since(now))
+    }
+
+    /// Declines the dialogs that nobody has been there to answer. Returns how
+    /// long until the next one.
+    fn close_unattended_dialogs(&mut self) -> Option<Duration> {
+        let since = self.presence.nobody_since()?;
+        let timeout = self.unattended_timeout;
+        let waited = |d: &OpenDialog| d.asked.max(since).elapsed();
+        let ids: Vec<String> = self
+            .dialogs
+            .iter()
+            .filter(|d| waited(d) >= timeout)
+            .map(|d| d.id.clone())
+            .collect();
+        for id in ids {
+            // The user has not seen it, so the session still needs them.
+            self.set_missed(true);
+            self.cancel_dialog(&id, "unattended");
+        }
+        let left = |d: &OpenDialog| timeout.saturating_sub(waited(d));
+        self.dialogs.iter().map(left).min()
+    }
+
+    /// Notes whether a dialog was declined that the user does not know of.
+    fn set_missed(&mut self, missed: bool) {
+        if self.missed == missed {
+            return;
+        }
+        self.missed = missed;
+        if let Err(e) = self
+            .journal
+            .set_meta(MISSED, if missed { "1" } else { "0" })
+        {
+            self.fail(e);
+        }
+        self.tell_observer();
     }
 
     /// Pi reported, through the guard extension, that it has no open dialog.
@@ -1354,6 +1414,7 @@ impl State {
         let timeout = record["timeout"].as_u64().filter(|ms| *ms > 0);
         self.dialogs.push(OpenDialog {
             id: id.clone(),
+            asked: Instant::now(),
             times_out: timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms))),
             pi_id: record["id"].as_str().unwrap_or_default().to_owned(),
             method: record["method"].as_str().unwrap_or_default().to_owned(),

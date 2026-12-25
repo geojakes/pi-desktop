@@ -56,6 +56,12 @@ impl Sidebar {
         self.list.sessions.iter().find(|s| *s.id == *id)
     }
 
+    /// How many sessions need the user.
+    pub fn waiting(&self) -> usize {
+        let sessions = self.list.sessions.iter();
+        sessions.filter(|s| s.needs_input && !s.archived).count()
+    }
+
     /// Whether the folder was listed the last time, and is gone.
     pub fn is_missing(&self, folder: &str) -> bool {
         let mut folders = self.list.folders.iter();

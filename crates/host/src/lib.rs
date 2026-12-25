@@ -12,6 +12,7 @@ pub mod index;
 pub mod journal;
 pub mod launch;
 pub mod manager;
+pub mod presence;
 pub mod process;
 pub mod serve;
 pub mod session;

@@ -269,7 +269,6 @@ impl OpenSession {
 
 impl AppView {
     fn prompt_changed(&mut self, session: &str, cx: &mut Context<Self>) {
-        self.stay_at_the_end();
         let Some(session) = self.session_mut(session) else {
             return;
         };
@@ -308,7 +307,7 @@ impl AppView {
         session.room.send(message, when);
         session.prompt.clear(window, cx);
         session.save(cx);
-        self.scroll.scroll_to_bottom();
+        self.show_the_end();
         cx.notify();
     }
 
@@ -429,7 +428,6 @@ impl AppView {
     }
 
     fn show_list(&mut self, list: List, cx: &mut Context<Self>) {
-        self.stay_at_the_end();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -474,7 +472,6 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stay_at_the_end();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -483,7 +480,6 @@ impl AppView {
         self.in_background(
             read,
             move |view, picture, _, cx| {
-                view.stay_at_the_end();
                 let Some(session) = view.session_mut(&id) else {
                     return;
                 };

@@ -61,6 +61,9 @@ pub struct Transcript {
     pub items: Vec<TranscriptItem>,
     /// True between `agent_start` and `agent_settled`.
     pub running: bool,
+    /// The items from here on may be others than at the last
+    /// [`Transcript::take_changed`].
+    changed_from: usize,
 }
 
 impl Transcript {
@@ -68,9 +71,34 @@ impl Transcript {
         Self::default()
     }
 
+    /// Which items to draw again: all from this one on.
+    pub fn take_changed(&mut self) -> usize {
+        std::mem::replace(&mut self.changed_from, self.items.len()).min(self.items.len())
+    }
+
+    fn changed(&mut self, i: usize) {
+        self.changed_from = self.changed_from.min(i);
+    }
+
+    fn push(&mut self, item: TranscriptItem) {
+        self.insert(self.items.len(), item);
+    }
+
+    pub(crate) fn insert(&mut self, i: usize, item: TranscriptItem) {
+        self.changed(i);
+        self.items.insert(i, item);
+    }
+
+    /// The last item that fits, to be changed.
+    fn last_mut(&mut self, fits: impl Fn(&TranscriptItem) -> bool) -> Option<&mut TranscriptItem> {
+        let i = self.items.iter().rposition(fits)?;
+        self.changed(i);
+        Some(&mut self.items[i])
+    }
+
     /// Adds a notice line, for example when Pi exits.
     pub fn push_notice(&mut self, text: impl Into<String>) {
-        self.items.push(TranscriptItem::Notice(text.into()));
+        self.push(TranscriptItem::Notice(text.into()));
     }
 
     /// Applies one event. Returns true if anything visible changed.
@@ -90,13 +118,13 @@ impl Transcript {
             }
             Event::MessageStart { message } => match role(message) {
                 Some("user") => {
-                    self.items.push(TranscriptItem::User(Message::from_content(
+                    self.push(TranscriptItem::User(Message::from_content(
                         &message["content"],
                     )));
                     true
                 }
                 Some("assistant") => {
-                    self.items.push(TranscriptItem::Assistant {
+                    self.push(TranscriptItem::Assistant {
                         blocks: Vec::new(),
                         streaming: true,
                     });
@@ -128,7 +156,7 @@ impl Transcript {
                     *current = blocks;
                     *streaming = false;
                 } else {
-                    self.items.push(TranscriptItem::Assistant {
+                    self.push(TranscriptItem::Assistant {
                         blocks,
                         streaming: false,
                     });
@@ -143,7 +171,7 @@ impl Transcript {
                 tool_name,
                 args,
             } => {
-                self.items.push(TranscriptItem::Tool {
+                self.push(TranscriptItem::Tool {
                     id: tool_call_id.clone(),
                     name: tool_name.clone(),
                     summary: summarize_args(tool_name, args),
@@ -208,12 +236,12 @@ impl Transcript {
                 ..
             })
         ) {
-            self.items.push(TranscriptItem::Assistant {
+            self.push(TranscriptItem::Assistant {
                 blocks: Vec::new(),
                 streaming: true,
             });
         }
-        let Some(TranscriptItem::Assistant { blocks, .. }) = self.items.last_mut() else {
+        let Some(TranscriptItem::Assistant { blocks, .. }) = self.last_mut(|_| true) else {
             unreachable!()
         };
         match event {
@@ -285,18 +313,15 @@ impl Transcript {
     /// whether a turn was running.
     pub fn cut_off(&mut self) -> bool {
         self.finish_streaming();
-        for item in &mut self.items {
-            if let TranscriptItem::Tool { status, .. } = item
-                && *status == ToolStatus::Running
-            {
-                *status = ToolStatus::CutOff;
-            }
+        let runs = |i: &TranscriptItem| matches!(i, TranscriptItem::Tool { status, .. } if *status == ToolStatus::Running);
+        while let Some(TranscriptItem::Tool { status, .. }) = self.last_mut(runs) {
+            *status = ToolStatus::CutOff;
         }
         std::mem::take(&mut self.running)
     }
 
     pub fn ask(&mut self, id: &str, title: &str, message: &str) {
-        self.items.push(TranscriptItem::Question {
+        self.push(TranscriptItem::Question {
             id: id.into(),
             title: title.into(),
             message: message.into(),
@@ -305,26 +330,21 @@ impl Transcript {
     }
 
     pub fn close_question(&mut self, id: &str, how: &str) {
-        for item in self.items.iter_mut().rev() {
-            if let TranscriptItem::Question { id: q, outcome, .. } = item
-                && q == id
-            {
-                *outcome = Some(how.into());
-                return;
-            }
+        let asked =
+            |i: &TranscriptItem| matches!(i, TranscriptItem::Question { id: q, .. } if q == id);
+        if let Some(TranscriptItem::Question { outcome, .. }) = self.last_mut(asked) {
+            *outcome = Some(how.into());
         }
     }
 
     fn finish_streaming(&mut self) {
-        for item in &mut self.items {
-            if let TranscriptItem::Assistant { streaming, .. } = item {
-                *streaming = false;
-            }
+        while let Some(TranscriptItem::Assistant { streaming, .. }) = self.last_assistant_mut() {
+            *streaming = false;
         }
     }
 
     fn last_assistant_mut(&mut self) -> Option<&mut TranscriptItem> {
-        self.items.iter_mut().rev().find(|i| {
+        self.last_mut(|i| {
             matches!(
                 i,
                 TranscriptItem::Assistant {
@@ -336,10 +356,7 @@ impl Transcript {
     }
 
     fn tool_mut(&mut self, id: &str) -> Option<&mut TranscriptItem> {
-        self.items
-            .iter_mut()
-            .rev()
-            .find(|i| matches!(i, TranscriptItem::Tool { id: tid, .. } if tid == id))
+        self.last_mut(|i| matches!(i, TranscriptItem::Tool { id: tid, .. } if tid == id))
     }
 }
 

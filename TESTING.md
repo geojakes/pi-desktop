@@ -23,7 +23,7 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 1. Choose a folder, type `list the files here` and press Enter. Pi's reply streams in, and its tools show as cards.
 2. Ask for something that takes a minute, quit the app, and open it again. Pi has carried on.
 3. In a project with its own `.pi` folder, the app asks whether to use its settings. If terminal Pi has your answer already, the app uses that.
-4. If an extension asks a question, it appears above the prompt box. It waits for you, also while the app is closed.
+4. If an extension asks a question, it appears above the prompt box. It waits for you, also while the app is closed, but then for 30 minutes at most. After that it is declined, and the sidebar says that the session needs you. On a Mac, the app's icon in the Dock counts such sessions.
 5. Make a second session with the plus beside a folder, and switch between the two while one works. The sidebar shows which one works and which one needs your answer.
 6. Rename, archive, restore and delete a session with the three dots beside it. Deleting never touches the project.
 7. While Pi works, type a message and press Enter: Pi reads it after the current tool. With Option+Enter it waits until Pi is done. Both show above the prompt box, and the cross takes one back.

@@ -423,9 +423,9 @@ export interface DialogClosedMessage {
 export interface DialogClosed {
   id: string;
   /**
-   * `answered`: a client answered. `timedOut`: the dialog's own timeout passed. `withdrawn`: Pi closed it without an answer. `cancelled`: the host cancelled it, for example because a client sent `abort`. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.
+   * `answered`: a client answered. `timedOut`: the dialog's own timeout passed. `unattended`: nobody answered, and no client was connected to the host for 30 minutes, so the host declined it. `withdrawn`: Pi closed it without an answer. `cancelled`: the host cancelled it, for example because a client sent `abort`. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.
    */
-  reason: "answered" | "timedOut" | "withdrawn" | "cancelled" | "piExited" | "stopped";
+  reason: "answered" | "timedOut" | "unattended" | "withdrawn" | "cancelled" | "piExited" | "stopped";
   /**
    * For `answered`: what the client chose. Text typed into an input or editor dialog is left out, because it can be a password or a key and the journal is kept on disk.
    */
@@ -470,7 +470,7 @@ export interface SessionInfo {
   updatedAt: number;
   status: Status;
   /**
-   * A dialog waits for an answer.
+   * A dialog waits for an answer, or one was declined as `unattended` and no client has opened the session since.
    */
   needsInput: boolean;
   /**

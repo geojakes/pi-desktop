@@ -588,11 +588,12 @@
           "type": "string"
         },
         "reason": {
-          "description": "`answered`: a client answered. `timedOut`: the dialog's own timeout passed. `withdrawn`: Pi closed it without an answer. `cancelled`: the host cancelled it, for example because a client sent `abort`. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.",
+          "description": "`answered`: a client answered. `timedOut`: the dialog's own timeout passed. `unattended`: nobody answered, and no client was connected to the host for 30 minutes, so the host declined it. `withdrawn`: Pi closed it without an answer. `cancelled`: the host cancelled it, for example because a client sent `abort`. `piExited`: Pi exited while the dialog was open. `stopped`: the session stopped.",
           "type": "string",
           "enum": [
             "answered",
             "timedOut",
+            "unattended",
             "withdrawn",
             "cancelled",
             "piExited",
@@ -802,7 +803,7 @@
           "$ref": "#/$defs/Status"
         },
         "needsInput": {
-          "description": "A dialog waits for an answer.",
+          "description": "A dialog waits for an answer, or one was declined as `unattended` and no client has opened the session since.",
           "type": "boolean"
         },
         "title": {

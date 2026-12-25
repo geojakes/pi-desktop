@@ -2,7 +2,7 @@
 
 A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-Phase **L1**, the local chat app, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures and slash commands. Still to come in L1: rules for questions that nobody answers.
+Phase **L1**, the local chat app, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures and slash commands. A question that an extension asks while nobody is there is declined after 30 minutes.
 
 ## Layout
 
@@ -53,6 +53,7 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 - **Guard.** A small Pi extension (`crates/host/assets/guard.ts`) stops other extensions from switching or forking the session under the app. It also reports dialogs that Pi closed by itself, which Pi's RPC mode does not.
 - **One message at a time.** Pi works on what it reads side by side, so the next message, `clear_queue` or `abort` waits until Pi has answered the message before, for at most two seconds.
 - **Stop.** An `abort` takes back the messages that still wait in pi-host. Until Pi has answered it, pi-host cancels every open or new dialog, so a waiting question cannot keep the turn alive. If Pi begins a message only after the abort, for example because an extension held it up, pi-host stops it again.
+- **Nobody there.** A question of an extension waits for as long as any client is connected, also one that only watches the list. After 30 minutes without one (`--unattended-timeout-ms`), pi-host declines it, and never approves it. The session stays marked as needing the user until a client opens it. Time asleep does not count.
 - **Idle stop.** With `--idle-timeout-ms`, pi-host stops an idle Pi. A command that Pi has not answered yet, such as a long `bash`, counts as activity.
 - **Leftovers.** pi-host stops a Pi left behind by a dead host. When it has to kill Pi, it also kills the commands of Pi's tools. If something else kills Pi, a running tool command can live on, because nothing links it to the session any more.
 - **Environment.** With `--login-env`, Pi gets the environment of your interactive login shell, so tools and keys set up in `~/.zshrc` work when macOS starts the host.

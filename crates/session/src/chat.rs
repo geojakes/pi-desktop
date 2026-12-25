@@ -460,6 +460,9 @@ impl Chat {
                         .or_else(|| Some(Reply::of(m.dialog_closed.answer.as_ref()?)?.shown()))
                         .unwrap_or_else(|| "Answered".into()),
                     DialogClosedReason::TimedOut => "No answer in time".into(),
+                    DialogClosedReason::Unattended => {
+                        "No answer for 30 minutes, so this was declined".into()
+                    }
                     DialogClosedReason::Withdrawn => "Not needed any more".into(),
                     DialogClosedReason::Cancelled => "Cancelled".into(),
                     DialogClosedReason::PiExited => "Pi stopped before it was answered".into(),
@@ -479,7 +482,6 @@ impl Chat {
         let before = self.lengths.partition_point(|(at, _)| *at <= after);
         let place = before.checked_sub(1).map_or(0, |i| self.lengths[i].1);
         self.transcript
-            .items
             .insert(place, TranscriptItem::User(text.into()));
         for (_, length) in &mut self.lengths[before..] {
             *length += 1;
