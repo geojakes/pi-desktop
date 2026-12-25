@@ -14,6 +14,7 @@ pub mod launch;
 pub mod manager;
 pub mod presence;
 pub mod process;
+pub mod providers;
 pub mod serve;
 pub mod session;
 pub mod start;

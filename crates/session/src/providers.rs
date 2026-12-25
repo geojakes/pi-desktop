@@ -1,0 +1,527 @@
+//! The model providers that Pi can use, and connecting them.
+
+use std::thread;
+
+use pi_session_protocol::{
+    self as proto, Provider, ProviderFrom, ProviderState, ProvidersClientMessage,
+    ProvidersHostMessage, SessionInfo, Status,
+};
+use pi_session_wire as wire;
+use serde_json::json;
+
+use crate::host::{ApiFailure, Host, is_gone, refusal};
+
+/// Shown first, in this order.
+const FIRST: &[&str] = &[
+    "anthropic",
+    "openai",
+    "openai-codex",
+    "github-copilot",
+    "google",
+    "openrouter",
+];
+
+/// A connection to the host for as long as the providers are on the screen.
+/// Dropping it cancels what is being done.
+pub struct ProvidersClient {
+    sender: wire::Sender,
+    closer: wire::Closer,
+}
+
+pub type ProvidersUpdate = Result<ProvidersHostMessage, String>;
+
+impl ProvidersClient {
+    /// Blocks until the host has answered. `on_update` is called on a thread
+    /// of the client, last with the reason why the connection has ended.
+    pub fn connect(
+        host: &Host,
+        mut on_update: impl FnMut(ProvidersUpdate) + Send + 'static,
+    ) -> Result<Self, ApiFailure> {
+        let open = || wire::open(host.socket(), "/providers/live");
+        let opened = match open() {
+            Err(e) if is_gone(&e) => {
+                host.ensure()?;
+                open()?
+            }
+            opened => opened?,
+        };
+        let (mut receiver, sender) = match opened {
+            Ok(ends) => ends,
+            Err((404, _)) => {
+                return Err(ApiFailure::Unreachable(
+                    "it is from an older version, and is replaced when no session works".into(),
+                ));
+            }
+            Err((status, body)) => return Err(refusal(status, &body)),
+        };
+        let closer = sender.closer()?;
+        thread::Builder::new()
+            .name("providers".into())
+            .spawn(move || {
+                let why = loop {
+                    match receiver.receive() {
+                        // One of a newer host.
+                        Ok(Some(line)) => {
+                            if let Ok(message) = proto::decode(&line) {
+                                on_update(Ok(message));
+                            }
+                        }
+                        Ok(None) => break "The connection was closed.".into(),
+                        Err(e) => break e.to_string(),
+                    }
+                };
+                on_update(Err(why));
+            })?;
+        Ok(Self { sender, closer })
+    }
+
+    /// If it does not arrive, the connection has ended, and `on_update` says so.
+    pub fn send(&mut self, message: &ProvidersClientMessage) {
+        let _ = self.sender.send([&*proto::encode(message)]);
+    }
+}
+
+impl Drop for ProvidersClient {
+    fn drop(&mut self) {
+        self.closer.close();
+    }
+}
+
+/// What the user is told about a provider after they did something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub text: String,
+    pub is_problem: bool,
+}
+
+/// What is being done, for one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// The user has to say that they mean it.
+    Confirm(Intent),
+    /// Waits for the host.
+    Busy(String),
+    /// The user has to give a key.
+    Ask { id: String, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Connect,
+    Disconnect,
+}
+
+/// What the window shows of the providers.
+#[derive(Debug, Default)]
+pub struct Providers {
+    /// `None` until the host has told.
+    pub list: Option<Vec<Provider>>,
+    /// The provider that something is being done with.
+    pub step: Option<(String, Step)>,
+    /// The latest result, for the provider it is about.
+    pub note: Option<(String, Note)>,
+    /// Why there is no connection, or no list.
+    pub problem: Option<String>,
+}
+
+impl Providers {
+    pub fn get(&self, id: &str) -> Option<&Provider> {
+        self.list.iter().flatten().find(|p| p.id == id)
+    }
+
+    /// Those that most people look for, and those that are connected; then
+    /// the others.
+    pub fn sorted(&self) -> (Vec<&Provider>, Vec<&Provider>) {
+        let place = |p: &Provider| FIRST.iter().position(|id| *id == p.id);
+        let all = self.list.iter().flatten();
+        let (mut first, others): (Vec<_>, Vec<_>) =
+            all.partition(|p| place(p).is_some() || p.state != ProviderState::NotConnected);
+        first.sort_by_key(|p| place(p).unwrap_or(FIRST.len()));
+        (first, others)
+    }
+
+    pub fn apply(&mut self, update: ProvidersUpdate) {
+        let message = match update {
+            Ok(message) => message,
+            Err(why) => {
+                self.step = None;
+                self.problem.get_or_insert(why);
+                return;
+            }
+        };
+        let good = |text: String| Note {
+            text,
+            is_problem: false,
+        };
+        let (id, note) = match message {
+            ProvidersHostMessage::ListMessage(m) => {
+                self.list = Some(m.providers);
+                self.problem = None;
+                return;
+            }
+            ProvidersHostMessage::AskMessage(m) => {
+                if let Some((_, step)) = &mut self.step {
+                    *step = Step::Ask {
+                        id: m.ask.id,
+                        message: m.ask.message,
+                    };
+                }
+                return;
+            }
+            ProvidersHostMessage::ProgressMessage(m) => {
+                if let Some((_, step)) = &mut self.step {
+                    *step = Step::Busy(m.progress.message);
+                }
+                return;
+            }
+            ProvidersHostMessage::ConnectedMessage(m) => {
+                let name = self.name(&m.connected.provider);
+                let mut note = match (m.connected.no_credit, m.connected.not_checked) {
+                    (Some(why), _) => Note {
+                        text: format!(
+                            "The key is saved, but {name} says that the account can't pay: {why}"
+                        ),
+                        is_problem: true,
+                    },
+                    (_, Some(why)) => Note {
+                        text: format!("The key is saved, but could not be checked: {why}"),
+                        is_problem: true,
+                    },
+                    _ => good(format!("{name} is connected.")),
+                };
+                if let Some(item) = m.connected.key_left {
+                    note.text = format!("{}\n{}", note.text, left_behind(&name, &item));
+                    note.is_problem = true;
+                }
+                (m.connected.provider, Some(note))
+            }
+            ProvidersHostMessage::DisconnectedMessage(m) => {
+                let id = m.disconnected.provider;
+                let name = self.name(&id);
+                let left = self
+                    .get(&id)
+                    .filter(|p| p.state != ProviderState::NotConnected);
+                let text = match left.map(|p| (p.from, &p.variable)) {
+                    None => format!("Signed out of {name}."),
+                    Some((Some(ProviderFrom::Environment), Some(variable))) => format!(
+                        "The saved sign-in is removed, but Pi still gets a key from {variable} \
+                         in your environment."
+                    ),
+                    Some(_) => "The saved sign-in is removed, but Pi still gets a key from its \
+                                own settings."
+                        .into(),
+                };
+                let note = match m.disconnected.key_left {
+                    None => good(text),
+                    Some(item) => Note {
+                        text: format!("{text}\n{}", left_behind(&name, &item)),
+                        is_problem: true,
+                    },
+                };
+                (id, Some(note))
+            }
+            ProvidersHostMessage::CancelledMessage(m) => (m.cancelled.provider, None),
+            ProvidersHostMessage::FailedMessage(m) => {
+                let Some(id) = m.failed.provider else {
+                    self.problem = Some(m.failed.message);
+                    self.step = None;
+                    return;
+                };
+                let note = Note {
+                    text: m.failed.message,
+                    is_problem: true,
+                };
+                (id, Some(note))
+            }
+        };
+        self.step = None;
+        self.note = note.map(|note| (id, note));
+    }
+
+    fn name(&self, id: &str) -> String {
+        self.get(id)
+            .map_or_else(|| id.to_owned(), |p| p.name.clone())
+    }
+
+    /// The user wants this. Returns what to send, unless they have to be
+    /// asked first.
+    pub fn want(&mut self, id: &str, intent: Intent) -> Option<ProvidersClientMessage> {
+        if self.step.is_some() {
+            return None;
+        }
+        self.note = None;
+        let saved = self.get(id).is_some_and(has_saved);
+        if saved || intent == Intent::Disconnect {
+            self.step = Some((id.to_owned(), Step::Confirm(intent)));
+            return None;
+        }
+        Some(self.begin(id.to_owned(), intent))
+    }
+
+    /// The user means it.
+    pub fn confirm(&mut self) -> Option<ProvidersClientMessage> {
+        match self.step.take() {
+            Some((id, Step::Confirm(intent))) => Some(self.begin(id, intent)),
+            other => {
+                self.step = other;
+                None
+            }
+        }
+    }
+
+    fn begin(&mut self, id: String, intent: Intent) -> ProvidersClientMessage {
+        let (message, doing) = match intent {
+            Intent::Connect => (json!({"connect": {"provider": id}}), "One moment…"),
+            Intent::Disconnect => (json!({"disconnect": {"provider": id}}), "Signing out…"),
+        };
+        self.step = Some((id, Step::Busy(doing.into())));
+        serde_json::from_value(message).expect("the schema has it")
+    }
+
+    /// The user's key, if one is asked for.
+    pub fn answer(&mut self, key: &str) -> Option<ProvidersClientMessage> {
+        let (_, step) = self.step.as_mut()?;
+        let Step::Ask { id, .. } = step else {
+            return None;
+        };
+        let message = json!({"answer": {"id": id, "value": key}});
+        *step = Step::Busy("Checking the key…".into());
+        serde_json::from_value(message).ok()
+    }
+
+    /// The user has changed their mind. The host answers, unless it knows of
+    /// nothing yet.
+    pub fn cancel(&mut self) -> Option<ProvidersClientMessage> {
+        match &self.step {
+            None => None,
+            Some((_, Step::Confirm(_))) => {
+                self.step = None;
+                None
+            }
+            Some(_) => serde_json::from_value(json!({"cancel": {}})).ok(),
+        }
+    }
+}
+
+/// `item` is the account name of a Keychain item.
+fn left_behind(name: &str, item: &str) -> String {
+    format!(
+        "The old key is still in your Keychain: it could not be deleted. Pi Desktop tries again \
+         when you open this screen. You can also delete it in Keychain Access: “Pi Desktop: \
+         {name}”, account “{item}”."
+    )
+}
+
+/// Whether there is a sign-in that can be replaced or removed.
+pub fn has_saved(provider: &Provider) -> bool {
+    matches!(
+        provider.from,
+        Some(ProviderFrom::Key | ProviderFrom::Account)
+    )
+}
+
+/// The state of a provider in a few words.
+pub fn describe(provider: &Provider) -> String {
+    match (provider.state, provider.from, &provider.variable) {
+        (ProviderState::NotConnected, ..) => "Not connected".into(),
+        (ProviderState::Unreadable, ..) => {
+            "The stored key could not be read. If your Keychain is locked, unlock it.".into()
+        }
+        (_, Some(ProviderFrom::Key), _) => "Connected with an API key".into(),
+        (_, Some(ProviderFrom::Account), _) => "Signed in with an account".into(),
+        (_, Some(ProviderFrom::Environment), Some(variable)) => {
+            format!("Connected from your environment ({variable}). It can't be changed here.")
+        }
+        (_, Some(ProviderFrom::Environment), None) => {
+            "Connected from your environment. It can't be changed here.".into()
+        }
+        _ => "Connected from Pi's own settings. It can't be changed here.".into(),
+    }
+}
+
+/// The name of this computer in a sentence.
+pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+    "this Mac"
+} else {
+    "this computer"
+};
+
+/// What the user has to agree to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    pub question: String,
+    /// One paragraph each.
+    pub why: Vec<String>,
+    pub yes: &'static str,
+}
+
+/// `sessions` is the sidebar's list: those at work can lose their model.
+pub fn confirmation(provider: &Provider, intent: Intent, sessions: &[SessionInfo]) -> Confirmation {
+    let name = &provider.name;
+    if intent == Intent::Connect {
+        return Confirmation {
+            question: format!("Replace the sign-in for {name}?"),
+            why: vec![format!(
+                "The new key also replaces the sign-in that Pi in the terminal uses on \
+                 {THIS_COMPUTER}."
+            )],
+            yes: "Replace",
+        };
+    }
+    let mut why = vec![format!(
+        "This also signs out Pi in the terminal on {THIS_COMPUTER}."
+    )];
+    if provider.from == Some(ProviderFrom::Key) {
+        why.push(format!(
+            "The key itself stays valid. You can delete it on the website of {name}."
+        ));
+    }
+    let working = sessions
+        .iter()
+        .filter(|s| s.status == Status::Working && s.provider.as_ref() == Some(&provider.id));
+    why.extend(working.map(|s| {
+        let title = s.title.as_deref().unwrap_or("New session");
+        format!("“{title}” is working and uses {name}. It will stop at its next step.")
+    }));
+    Confirmation {
+        question: format!("Sign out of {name}?"),
+        why,
+        yes: "Sign out",
+    }
+}
+
+/// What the user should know before they give a key.
+pub fn about_key(provider: &Provider) -> Vec<String> {
+    let name = &provider.name;
+    let mut about = Vec::new();
+    if provider.id == "anthropic" {
+        about.push(
+            "This needs an API key, which Anthropic bills by use. Anthropic does not allow other \
+             apps to sign in with a Claude plan."
+                .to_owned(),
+        );
+    }
+    about.push(format!(
+        "To check the key, Pi asks a model of {name} to say hi. That is one small paid request."
+    ));
+    about.push(if cfg!(target_os = "macos") {
+        "The key is kept in this Mac's Keychain. Pi in the terminal uses it too.".into()
+    } else {
+        "The key is kept in Pi's own file, which only you can read. Pi in the terminal uses it too."
+            .to_owned()
+    });
+    about
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(id: &str, state: &str, from: Option<&str>) -> Provider {
+        let mut p = json!({"id": id, "name": id.to_uppercase(), "takesKey": true, "state": state});
+        if let Some(from) = from {
+            p["from"] = json!(from);
+        }
+        serde_json::from_value(p).unwrap()
+    }
+
+    fn told(providers: &mut Providers, message: serde_json::Value) {
+        providers.apply(Ok(serde_json::from_value(message).unwrap()));
+    }
+
+    fn with(list: &[Provider]) -> Providers {
+        let mut providers = Providers::default();
+        told(&mut providers, json!({ "providers": list }));
+        providers
+    }
+
+    #[test]
+    fn the_known_and_the_connected_come_first() {
+        let off = "notConnected";
+        let providers = with(&[
+            provider("zai", off, None),
+            provider("openai", off, None),
+            provider("groq", "connected", Some("environment")),
+            provider("anthropic", off, None),
+        ]);
+        let (first, others) = providers.sorted();
+        let ids = |l: Vec<&Provider>| l.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(first), ["anthropic", "openai", "groq"]);
+        assert_eq!(ids(others), ["zai"]);
+    }
+
+    #[test]
+    fn only_a_saved_sign_in_is_asked_about() {
+        let mut p = with(&[
+            provider("openai", "notConnected", None),
+            provider("anthropic", "connected", Some("key")),
+        ]);
+        assert!(p.want("openai", Intent::Connect).is_some());
+        // One at a time.
+        assert!(p.want("anthropic", Intent::Disconnect).is_none());
+        told(&mut p, json!({"cancelled": {"provider": "openai"}}));
+        assert!(p.step.is_none() && p.note.is_none());
+
+        assert!(p.want("anthropic", Intent::Disconnect).is_none());
+        assert!(matches!(
+            p.step,
+            Some((_, Step::Confirm(Intent::Disconnect)))
+        ));
+        // Nothing was begun, so the host is not told.
+        assert!(p.cancel().is_none() && p.step.is_none());
+        assert!(p.confirm().is_none());
+
+        p.want("anthropic", Intent::Connect);
+        let sent = serde_json::to_value(p.confirm().unwrap()).unwrap();
+        assert_eq!(sent, json!({"connect": {"provider": "anthropic"}}));
+    }
+
+    #[test]
+    fn a_key_goes_only_where_it_is_asked_for() {
+        let mut p = with(&[provider("openai", "notConnected", None)]);
+        assert!(p.answer("k").is_none());
+        p.want("openai", Intent::Connect);
+        assert!(p.answer("k").is_none());
+        told(&mut p, json!({"ask": {"id": "q1", "message": "Key?"}}));
+        let sent = serde_json::to_value(p.answer("k").unwrap()).unwrap();
+        assert_eq!(sent, json!({"answer": {"id": "q1", "value": "k"}}));
+        assert!(!format!("{p:?}").contains("\"k\""));
+        assert!(p.answer("k").is_none(), "it was given");
+        assert!(p.cancel().is_some());
+    }
+
+    #[test]
+    fn a_lost_connection_ends_the_step_and_keeps_the_first_reason() {
+        let mut p = with(&[provider("openai", "notConnected", None)]);
+        p.want("openai", Intent::Connect);
+        told(&mut p, json!({"failed": {"message": "Pi stopped."}}));
+        p.apply(Err("closed".into()));
+        assert!(p.step.is_none());
+        assert_eq!(p.problem.as_deref(), Some("Pi stopped."));
+    }
+
+    #[test]
+    fn signing_out_names_the_sessions_that_will_stop() {
+        let session = |title: &str, status: &str, provider: &str| -> SessionInfo {
+            serde_json::from_value(json!({"id": title, "workspace": {"folder": "/a"},
+                "createdAt": 0, "updatedAt": 0, "needsInput": false, "title": title,
+                "status": status, "provider": provider}))
+            .unwrap()
+        };
+        let sessions = [
+            session("Fix login bug", "working", "openai"),
+            session("Resting", "idle", "openai"),
+            session("Elsewhere", "working", "google"),
+        ];
+        let openai = provider("openai", "connected", Some("key"));
+        let text = confirmation(&openai, Intent::Disconnect, &sessions)
+            .why
+            .join("\n");
+        assert!(text.contains("“Fix login bug” is working and uses OPENAI."));
+        assert!(!text.contains("Resting") && !text.contains("Elsewhere"));
+        let text = confirmation(&openai, Intent::Disconnect, &[])
+            .why
+            .join("\n");
+        assert!(text.contains("also signs out Pi in the terminal") && !text.contains("working"));
+    }
+}

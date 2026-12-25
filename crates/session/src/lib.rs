@@ -8,6 +8,7 @@
 //! - [`Chat`] turns what the client delivers into what a window shows.
 //! - [`Room`] is the two together, with the rules for what the user has sent.
 //!   [`Left`] holds the sessions that they have gone away from.
+//! - [`Providers`] is what a window shows of the model providers.
 //! - [`Drafts`] keeps what they have not sent.
 //!
 //! No UI code, so all of it is tested against pi-host and Fake Pi.
@@ -22,6 +23,7 @@ mod events;
 mod host;
 mod list;
 mod message;
+mod providers;
 mod room;
 mod sent;
 mod transcript;
@@ -34,6 +36,10 @@ pub use events::{AssistantEvent, Event};
 pub use host::{ApiFailure, Host, Starter};
 pub use list::{Group, ListClient, ListUpdate, ago, groups};
 pub use message::{Message, Picture, When};
+pub use providers::{
+    Confirmation, Intent, Note, Providers, ProvidersClient, ProvidersUpdate, Step, about_key,
+    confirmation, describe, has_saved,
+};
 pub use room::{Left, Outcome, Room};
 pub use sent::{Queue, Queued};
 pub use transcript::{AssistantBlock, ToolStatus, Transcript, TranscriptItem};

@@ -20,12 +20,13 @@ use crate::card::{self, QuestionCard};
 use crate::dock;
 use crate::open::OpenSession;
 use crate::prompt::{self, PromptBox, StopPi};
+use crate::providers::ProvidersScreen;
 use crate::rows::Rows;
 use crate::sidebar::{self, Asking, Sidebar};
 use crate::transcript::{is_shown, render_item, render_message};
 
-const NO_MODEL: &str = "Pi has no model that it can use yet. Run `pi` in a terminal, type /login \
-                        and sign in. Then send your message again.";
+const NO_MODEL: &str = "Pi has no model that it can use yet. Connect a provider, then send your \
+                        message again.";
 
 pub struct AppView {
     starter: Starter,
@@ -50,6 +51,8 @@ pub struct AppView {
     /// Keeps the sidebar up to date.
     _list: Option<(ListClient, Task<()>)>,
     card: Option<QuestionCard>,
+    /// Shown in place of the session.
+    pub providers: Option<ProvidersScreen>,
     pub rows: Rows,
 }
 
@@ -99,6 +102,7 @@ impl AppView {
             sidebar: Sidebar::new(),
             _list: None,
             card: None,
+            providers: None,
             rows: Rows::new(),
         };
         view.start_host(window, cx);
@@ -423,6 +427,7 @@ impl AppView {
     /// Shows a session. This must not make Pi start or do anything.
     pub fn open(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host() else { return };
+        self.providers = None;
         let id = info.id.to_string();
         if self.current_session() == Some(&id) {
             return self.focus_prompt(window, cx);
@@ -469,6 +474,13 @@ impl AppView {
             _updates: updates,
         });
         cx.notify();
+    }
+
+    /// A provider was connected, so what the sessions said about it is old.
+    pub fn has_model(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.room.chat.needs_model = false;
+        }
     }
 
     /// Lets go of the open session, once all that was sent has arrived: what
@@ -681,7 +693,7 @@ impl AppView {
         let no_model = self
             .session
             .as_ref()
-            .is_some_and(|s| s.room.chat.needs_model);
+            .is_some_and(|s| s.room.chat.needs_model && self.providers.is_none());
         v_flex()
             .children(failed.map(|why| {
                 row(why).child(
@@ -695,7 +707,16 @@ impl AppView {
                         .on_click(cx.listener(|this, _, window, cx| this.check_pi(window, cx))),
                 )
             }))
-            .children(no_model.then(|| row(NO_MODEL.into())))
+            .children(no_model.then(|| {
+                row(NO_MODEL.into()).child(
+                    Button::new("connect-model")
+                        .label("Connect a model")
+                        .primary()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_providers(window, cx)),
+                        ),
+                )
+            }))
             .children(self.problem.clone().map(|why| {
                 row(why).child(
                     Button::new("dismiss")
@@ -833,17 +854,23 @@ impl Render for AppView {
         let trust = self.trust.as_ref().map(|q| self.trust_card(q, cx));
         let asking = self.sidebar.asking.as_ref();
         let asking = asking.map(|a| self.render_asking(a, cx));
-        let main = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(self.header(cx))
-            .child(self.banners(cx))
-            .child(self.transcript(cx))
-            .children(trust)
-            .children(asking)
-            .children(question)
-            .children(session.map(|s| self.footer(s, cx)));
+        let main = v_flex().flex_1().min_w_0().h_full();
+        // What the sidebar asks is to be seen beside the providers too.
+        let main = match &self.providers {
+            Some(screen) => main
+                .child(self.banners(cx))
+                .child(self.render_providers(screen, cx))
+                .children(trust)
+                .children(asking),
+            None => main
+                .child(self.header(cx))
+                .child(self.banners(cx))
+                .child(self.transcript(cx))
+                .children(trust)
+                .children(asking)
+                .children(question)
+                .children(session.map(|s| self.footer(s, cx))),
+        };
         let sidebar = self.render_sidebar(cx);
         let theme = cx.theme();
         h_flex()
@@ -853,6 +880,9 @@ impl Render for AppView {
                 if this.sidebar.stop_renaming() {
                     return cx.notify();
                 }
+                if this.leave_providers(window, cx) {
+                    return;
+                }
                 let writing = this.session.as_ref();
                 let writing = writing.is_some_and(|s| s.prompt.is_focused(window, cx));
                 if writing || this.card.is_none() {
@@ -860,7 +890,9 @@ impl Render for AppView {
                 }
             }))
             .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
-                this.add_files(files.paths(), window, cx);
+                if this.providers.is_none() {
+                    this.add_files(files.paths(), window, cx);
+                }
             }))
             .size_full()
             .items_start()

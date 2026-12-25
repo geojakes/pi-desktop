@@ -1214,5 +1214,8 @@ mod tests {
         f.send(json!({"status": "stopped"}));
         let c = &f.0.controls;
         assert!(c.models.is_none() && c.commands.is_none() && c.model.is_some());
+        let none = json!({"provider": "unknown", "id": "unknown", "input": []});
+        f.record(answer("get_state", json!({"model": none})));
+        assert_eq!(f.0.controls.model, None);
     }
 }

@@ -2,7 +2,7 @@
 
 A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-Phase **L1**, the local chat app, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures and slash commands. A question that an extension asks while nobody is there is declined after 30 minutes.
+Phase **L1**, the local chat app, is done, and phase **L2**, signing in to model providers, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures and slash commands. A question that an extension asks while nobody is there is declined after 30 minutes. Under "Model providers", you connect a provider with an API key.
 
 ## Layout
 
@@ -24,9 +24,11 @@ Phase **L1**, the local chat app, is in progress. The app chats with your instal
 ## Checks
 
 ```sh
+(cd protocol/recorder && npm ci)   # the pinned real Pi, for the tests of the model providers
 cargo test --workspace          # unit tests, Fake Pi replays, conformance against the reference host and pi-host
 cargo clippy --workspace --all-targets -- -D warnings
 cd protocol/ts && npm ci && npm run check   # TypeScript types match the schema
+protocol/ts/node_modules/.bin/tsc -p protocol/recorder   # the Pi extensions of pi-host compile against Pi
 ```
 
 No test calls a real model or a real cloud. On Linux, building the app needs `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev`.
@@ -57,6 +59,8 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 - **Idle stop.** With `--idle-timeout-ms`, pi-host stops an idle Pi. A command that Pi has not answered yet, such as a long `bash`, counts as activity.
 - **Leftovers.** pi-host stops a Pi left behind by a dead host. When it has to kill Pi, it also kills the commands of Pi's tools. If something else kills Pi, a running tool command can live on, because nothing links it to the session any more.
 - **Environment.** With `--login-env`, Pi gets the environment of your interactive login shell, so tools and keys set up in `~/.zshrc` work when macOS starts the host.
+- **Model providers.** While the app shows them (`GET /providers/live`), pi-host runs one more Pi, without a session, with the extension `crates/host/assets/providers.ts`. It lists the providers that the installed Pi knows, and saves and removes keys with Pi's own code, so that Pi in the terminal has the same sign-ins. Before a key is saved, a model of the provider has to say something short. Only a key that the provider calls wrong is not saved. A Pi that rests is started again after a change; one that works goes on.
+- **API keys.** On macOS the key is in the Keychain, and Pi's `auth.json` has the command that reads it with `/usr/bin/security`. So Pi in the terminal works without the app, also after the app is removed. This keeps the key out of files and backups of them. It does not keep it from programs that run as you: they can run the same command. While the Keychain is locked, for example over SSH, Pi has no key. An old key that could not be deleted is noted by the name of its item, and deleted the next time. Elsewhere than on macOS, the key is in `auth.json`, which only you can read. A key is never in a log, a journal or the arguments of a program.
 - **Access.** The socket and the journal are readable only by your user, and pi-host refuses connections from other users.
 
 ## The session API

@@ -145,6 +145,21 @@ impl Api {
                 Err(problem) => refuse(&stream, problem),
             };
         }
+        if let ("GET", ["providers", "live"]) = (request.method.as_str(), &path[..]) {
+            if !request.wants_websocket() {
+                let problem = Problem::new(400, "invalid", "this path needs a WebSocket");
+                return refuse(&stream, problem);
+            }
+            let (receiver, sender) = request.accept(stream)?;
+            let manager = self.manager.clone();
+            let _present = manager.watcher();
+            let pi = manager.pi.get(false);
+            let changed = {
+                let manager = manager.clone();
+                move || manager.renew_all()
+            };
+            return manager.providers.serve(&pi, receiver, sender, changed);
+        }
         if let ("POST", ["host", "retire"]) = (request.method.as_str(), &path[..]) {
             let retired = self.manager.retire();
             let body = serde_json::to_string(&Retired { retired })?;

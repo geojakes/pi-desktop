@@ -1600,6 +1600,7 @@ fn sessions_from_before_titles_get_theirs() {
         "first_prompt",
         "untold_name",
         "told_name",
+        "provider",
     ] {
         let sql = format!("ALTER TABLE sessions DROP COLUMN {column}");
         db.execute_batch(&sql).unwrap();

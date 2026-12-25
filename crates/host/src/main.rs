@@ -65,6 +65,10 @@ options of serve and session:
                         any client connected (default: 30 minutes)
   --max-restarts N      give up after N crashes in a minute (default 5)
 
+option of serve:
+  --security-tool PATH  what keeps API keys, called as macOS's `security` is
+                        (default: that one on macOS, and Pi's auth.json elsewhere)
+
 check: prints, as JSON, which Pi would run and whether it is supported.";
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -85,6 +89,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         idle_timeout: Option<Duration>,
         max_restarts: Option<u32>,
         unattended_timeout: Option<Duration>,
+        security_tool: Option<PathBuf>,
         /// What follows `--`.
         rest: Vec<String>,
     }
@@ -168,6 +173,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 "--max-restarts" => {
                     o.max_restarts = Some(number(value()).try_into().unwrap_or(u32::MAX))
                 }
+                "--security-tool" => o.security_tool = Some(value().into()),
                 "--" => o.rest.extend(args.by_ref()),
                 _ => usage(&format!("unknown option {arg}")),
             }
@@ -212,6 +218,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
             max_restarts: o.max_restarts.unwrap_or(5),
             unattended_timeout: o.unattended_timeout.unwrap_or(UNATTENDED),
             pi_args: o.rest,
+            security_tool: o.security_tool.or_else(keychain_tool),
         })?;
         manager.recover()?;
 
@@ -244,6 +251,12 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         manager.shut_down();
         // Successful, so launchd does not start it again.
         std::process::exit(0);
+    }
+
+    /// macOS keeps API keys in the Keychain. Elsewhere Pi keeps them in its
+    /// `auth.json`, as it does by itself.
+    fn keychain_tool() -> Option<PathBuf> {
+        cfg!(target_os = "macos").then(|| "/usr/bin/security".into())
     }
 
     /// Each session holds a few files, and macOS allows 256 by default.

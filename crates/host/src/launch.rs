@@ -22,6 +22,7 @@ use crate::process;
 pub const PI_SUPPORTED: ([u64; 3], [u64; 3]) = ([1, 10, 0], [2, 0, 0]);
 
 const GUARD: &str = include_str!("../assets/guard.ts");
+const PROVIDERS: &str = include_str!("../assets/providers.ts");
 
 /// How long the user's shell gets to start and print its environment.
 const SHELL_WAIT: Duration = Duration::from_secs(10);
@@ -322,13 +323,22 @@ pub fn pi_args(guard: &Path, session: Option<(&Path, &str)>) -> Result<Vec<Strin
 
 /// Writes the guard extension beside the journal and returns its path.
 pub fn write_guard(dir: &Path) -> std::io::Result<PathBuf> {
-    let path = dir.join("guard.ts");
-    if std::fs::read(&path).is_ok_and(|now| now == GUARD.as_bytes()) {
+    write_extension(dir, "guard.ts", GUARD)
+}
+
+/// Writes the extension for [`crate::providers`] and returns its path.
+pub fn write_providers(dir: &Path) -> std::io::Result<PathBuf> {
+    write_extension(dir, "providers.ts", PROVIDERS)
+}
+
+fn write_extension(dir: &Path, name: &str, code: &str) -> std::io::Result<PathBuf> {
+    let path = dir.join(name);
+    if std::fs::read(&path).is_ok_and(|now| now == code.as_bytes()) {
         return Ok(path);
     }
     // Written whole or not at all: another session's Pi may be loading it.
-    let temp = dir.join(format!("guard.ts.{}", std::process::id()));
-    std::fs::write(&temp, GUARD)?;
+    let temp = dir.join(format!("{name}.{}", std::process::id()));
+    std::fs::write(&temp, code)?;
     std::fs::rename(&temp, &path)?;
     Ok(path)
 }
