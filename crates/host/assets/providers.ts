@@ -1,0 +1,365 @@
+// Runs in a Pi of its own, which pi-host starts while somebody looks at the
+// model providers in the app. That Pi has no session and no model to talk to.
+//
+// It lists the providers that the installed Pi knows, and saves and removes
+// their API keys with Pi's own code, so that Pi in the terminal and in the
+// app's sessions finds what it expects in `auth.json`.
+//
+// pi-host sends each message as the argument of the command below, and reads
+// the answers from a status under the same name. Both are the messages of
+// `GET /providers/live` in `protocol/schema`. They can contain an API key, so
+// nothing here may be logged.
+import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential } from "@earendil-works/pi-coding-agent";
+
+const CHANNEL = "pi-host:providers";
+
+/** Need more than one key, credentials of a cloud, or an account. */
+const SET_UP_IN_PI = [
+  "amazon-bedrock",
+  "azure",
+  "cloudflare-ai-gateway",
+  "cloudflare-workers-ai",
+  "github-copilot",
+  "google-vertex",
+];
+
+const KEY_PAGES: Record<string, string> = {
+  anthropic: "https://platform.claude.com/settings/keys",
+  openai: "https://platform.openai.com/api-keys",
+  google: "https://aistudio.google.com/apikey",
+  openrouter: "https://openrouter.ai/settings/keys",
+};
+
+const CHECK_TIMEOUT_MS = 30_000;
+const CATALOG_TIMEOUT_MS = 15_000;
+/** How often to look whether Pi in the terminal has changed something. */
+const WATCH_MS = 1_000;
+
+const KEYCHAIN_SERVICE = "Pi Desktop";
+/** Set by pi-host where there is a Keychain: the `security` tool of macOS. */
+const securityTool = process.env.PI_HOST_SECURITY_TOOL || undefined;
+
+type Runtime = Awaited<ReturnType<typeof ModelRuntime.create>>;
+type Send = (message: object) => void;
+
+class Refused extends Error {}
+
+const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+export default function (pi: ExtensionAPI) {
+  let helper: Helper | undefined;
+  pi.registerCommand(CHANNEL, {
+    description: "Used by Pi Desktop",
+    handler: async (args, ctx) => {
+      helper ??= new Helper((message) => ctx.ui.setStatus(CHANNEL, JSON.stringify(message)));
+      helper.take(JSON.parse(args));
+    },
+  });
+  // The client has gone. What is being written must be finished.
+  pi.on("session_shutdown", () => helper?.close());
+}
+
+class Helper {
+  private runtime: Runtime | undefined;
+  private work: { stop: AbortController; done: Promise<void> } | undefined;
+  private asked: { id: string; answer: (value: string) => void } | undefined;
+  private questions = 0;
+  private sent = "";
+  private seen = "";
+  private listing: Promise<void> = Promise.resolve();
+  private readonly timer: ReturnType<typeof setInterval>;
+
+  constructor(private readonly send: Send) {
+    this.timer = setInterval(() => {
+      if (!this.work && files() !== this.seen) this.list();
+    }, WATCH_MS);
+  }
+
+  take(message: any) {
+    if (message.watch) this.list();
+    else if (message.connect) this.start(message.connect.provider, (id, signal) => this.connect(id, signal));
+    else if (message.disconnect) this.start(message.disconnect.provider, (id) => this.disconnect(id));
+    else if (message.cancel) this.work?.stop.abort();
+    else if (message.answer && message.answer.id === this.asked?.id) this.asked?.answer(message.answer.value);
+  }
+
+  async close() {
+    clearInterval(this.timer);
+    this.work?.stop.abort();
+    await this.work?.done;
+    await this.runtime?.settleCredentialWrites();
+  }
+
+  /** Tells the client about all providers, if that is news. */
+  private list() {
+    this.listing = this.listing.then(async () => {
+      // Before anything is read, so that no change is missed.
+      const seen = files();
+      try {
+        if (seen !== this.seen || !this.runtime) {
+          // It may be renewing an account's token, which must be saved.
+          await this.runtime?.settleCredentialWrites();
+          this.runtime = await ModelRuntime.create();
+        }
+        const list = JSON.stringify(describe(this.runtime));
+        this.seen = seen;
+        if (list === this.sent) return;
+        this.sent = list;
+        this.send({ providers: JSON.parse(list) });
+      } catch (error) {
+        this.send({ failed: { message: `Pi could not list its model providers: ${text(error)}` } });
+      }
+    });
+    return this.listing;
+  }
+
+  private start(provider: string, act: (provider: string, signal: AbortSignal) => Promise<object>) {
+    if (this.work) {
+      this.send({ failed: { provider, message: "Something else is still being done." } });
+      return;
+    }
+    const stop = new AbortController();
+    const run = async () => {
+      let result: object;
+      try {
+        this.runtime ??= await ModelRuntime.create();
+        result = await act(provider, stop.signal);
+      } catch (error) {
+        result = stop.signal.aborted
+          ? { cancelled: { provider } }
+          : { failed: { provider, message: text(error), ...(error instanceof Refused && { refused: true }) } };
+      }
+      this.asked = undefined;
+      // First the list, so that it is true when the client hears the result.
+      await this.list();
+      this.work = undefined;
+      this.send(result);
+    };
+    this.work = { stop, done: run() };
+  }
+
+  private provider(id: string) {
+    const provider = this.runtime?.getProvider(id);
+    if (!provider) throw new Error(`Pi knows no provider "${id}".`);
+    return provider;
+  }
+
+  private ask(question: { message: string }, signal: AbortSignal) {
+    return new Promise<string>((resolve, reject) => {
+      signal.throwIfAborted();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      const id = `q${++this.questions}`;
+      const answer = (value: string) => {
+        this.asked = undefined;
+        resolve(value);
+      };
+      this.asked = { id, answer };
+      this.send({ ask: { id, message: question.message } });
+    });
+  }
+
+  private async connect(id: string, signal: AbortSignal): Promise<object> {
+    const provider = this.provider(id);
+    const login = provider.auth.apiKey?.login;
+    if (!login || SET_UP_IN_PI.includes(id)) throw new Error(`${provider.name} can't be connected with only a key.`);
+
+    // Pi's own questions, but its answer is not saved yet.
+    const answers: string[] = [];
+    const credential = await login({
+      signal,
+      notify: () => {},
+      prompt: async (question) => {
+        if (question.type !== "secret") throw new Error(`${provider.name} asks for more than a key.`);
+        const answer = (await this.ask(question, signal)).trim();
+        if (!/^[\x21-\x7e]+$/.test(answer)) throw new Error("This is not a key: it is empty, or has spaces in it.");
+        answers.push(answer);
+        return answer;
+      },
+    });
+    const key = credential.key;
+    if (!key || !answers.includes(key)) throw new Error(`${provider.name} can't be connected with only a key.`);
+
+    this.send({ progress: { message: `Checking the key with ${provider.name}…` } });
+    const note = await check(this.runtime!, id, provider.name, key, signal);
+    signal.throwIfAborted();
+
+    const before = keychainAccount(id);
+    const account = securityTool && `${id}.${randomBytes(6).toString("hex")}`;
+    if (account) await addToKeychain(account, provider.name, key);
+    const saved = account ? readCommand(account) : literal(key);
+    try {
+      let next = 0;
+      await this.runtime!.login(id, "api_key", {
+        notify: () => {},
+        prompt: async () => {
+          const answer = answers[next++];
+          return answer === key ? saved : answer;
+        },
+      });
+    } catch (error) {
+      // It may be saved all the same: Pi then failed to load its models.
+      if (storedKey(id) !== saved) {
+        if (account) await removeFromKeychain(account);
+        throw error;
+      }
+    }
+    if (before) await removeFromKeychain(before);
+
+    // For providers that tell which models a key may use.
+    this.send({ progress: { message: `Getting the models of ${provider.name}…` } });
+    const patience = AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]);
+    await this.runtime!.refresh({ providers: [id], allowNetwork: true, signal: patience }).catch(() => {});
+    return { connected: { provider: id, ...note } };
+  }
+
+  private async disconnect(id: string): Promise<object> {
+    const account = keychainAccount(id);
+    try {
+      await this.runtime!.logout(id);
+    } catch (error) {
+      if (readStoredCredential(id)) throw error;
+    }
+    if (account) await removeFromKeychain(account);
+    return { disconnected: { provider: id } };
+  }
+}
+
+/** Changes when Pi's sign-ins or its own providers change. */
+function files() {
+  return ["auth.json", "models.json"]
+    .map((name) => {
+      const stat = statSync(join(getAgentDir(), name), { bigint: true, throwIfNoEntry: false });
+      return stat ? `${stat.ino} ${stat.mtimeNs} ${stat.size}` : "";
+    })
+    .join("|");
+}
+
+function describe(runtime: Runtime) {
+  return runtime.getProviders().map((provider) => {
+    const { id, name } = provider;
+    const status = runtime.getProviderAuthStatus(id);
+    const stored = readStoredCredential(id);
+    const from = stored
+      ? stored.type === "oauth"
+        ? "account"
+        : "key"
+      : status.source === "environment"
+        ? "environment"
+        : "settings";
+    const takesKey = provider.auth.apiKey?.login !== undefined && !SET_UP_IN_PI.includes(id);
+    return {
+      id,
+      name,
+      takesKey,
+      state: status.configured ? "connected" : stored ? "unreadable" : "notConnected",
+      ...((status.configured || stored) && { from }),
+      ...(from === "environment" && status.label && { variable: status.label }),
+      ...(KEY_PAGES[id] && { keyPage: KEY_PAGES[id] }),
+    };
+  });
+}
+
+/**
+ * Has a model of the provider say something short. Throws only if the
+ * provider says that the key is wrong. Otherwise returns what the user should
+ * know about the key.
+ */
+async function check(runtime: Runtime, id: string, name: string, key: string, signal: AbortSignal) {
+  const price = (m: { cost: { input: number; output: number } }) => m.cost.input + m.cost.output;
+  const models = [...runtime.getModels(id)].sort((a, b) => price(a) - price(b));
+  // What is free, or has no price, may not need the key.
+  const paid = models.filter((m) => price(m) > 0);
+  let why = "Pi knows no model of it to try.";
+  for (const model of (paid.length > 0 ? paid : models).slice(0, 3)) {
+    let status: number | undefined;
+    const patience = AbortSignal.any([signal, AbortSignal.timeout(CHECK_TIMEOUT_MS)]);
+    const reply = await runtime.completeSimple(
+      model,
+      { messages: [{ role: "user", content: "Say hi.", timestamp: Date.now() }] },
+      { apiKey: key, maxTokens: 16, maxRetries: 0, signal: patience, onResponse: (r) => void (status = r.status) },
+    );
+    signal.throwIfAborted();
+    if (reply.stopReason !== "error" && reply.stopReason !== "aborted") return {};
+    // Some providers repeat the key.
+    why = (reply.errorMessage || `${name} did not answer.`).replaceAll(key, "…").slice(0, 500);
+    if (patience.aborted) why = `${name} did not answer.`;
+    status = /^\D{0,40}\b([45]\d\d)\b/.exec(why) ? Number(/\b([45]\d\d)\b/.exec(why)![1]) : status;
+    if (status === 401 || /(invalid|incorrect|expired|unknown)[^.]{0,20}api.?key|api.?key[^.]{0,20}(invalid|not valid|incorrect|expired)/i.test(why)) {
+      throw new Refused(`${name} did not accept this key: ${plain(why)}`);
+    }
+    if (status === 402 || /credit|billing|insufficient.{0,10}(quota|balance|funds)/i.test(why)) {
+      return { noCredit: plain(why) };
+    }
+    // Perhaps only this model is not for this key.
+    if (status !== 400 && status !== 403 && status !== 404) break;
+  }
+  return { notChecked: plain(why) };
+}
+
+/** What a provider means by `400 {"error": {"message": "…"}}`. */
+function plain(why: string) {
+  try {
+    const { error } = JSON.parse(why.slice(why.indexOf("{")));
+    return typeof error?.message === "string" ? error.message : why;
+  } catch {
+    return why;
+  }
+}
+
+/** Pi reads `!` and `$` in a stored key as a command and a variable. */
+const literal = (key: string) => key.replaceAll("$", "$$$$").replace(/^!/, "$!");
+
+function storedKey(id: string) {
+  const stored = readStoredCredential(id);
+  return stored?.type === "api_key" ? stored.key : undefined;
+}
+
+// ----- the Keychain -----
+//
+// The key is read by the system's own tool, not by a part of Pi Desktop, so
+// Pi in the terminal works without the app. The account is another one for
+// each new key, because a running Pi reads a key only once per command.
+
+const readCommand = (account: string) =>
+  `!/usr/bin/security find-generic-password -s '${KEYCHAIN_SERVICE}' -a '${account}' -w`.replace("/usr/bin/security", securityTool!);
+
+/** Where the key that is saved now is in the Keychain, if this put it there. */
+function keychainAccount(id: string) {
+  const account = / -a '([\w.-]+)' -w$/.exec(storedKey(id) ?? "")?.[1];
+  return account && securityTool && storedKey(id) === readCommand(account) ? account : undefined;
+}
+
+async function addToKeychain(account: string, name: string, key: string) {
+  const hex = Buffer.from(key).toString("hex");
+  const label = `Pi Desktop: ${name.replace(/[^\w .-]/g, "")}`;
+  // On stdin, because every program can see the arguments of others. As hex,
+  // so that nothing in it is special to the tool.
+  const command = `add-generic-password -s "${KEYCHAIN_SERVICE}" -a "${account}" -l "${label}" -X ${hex}\n`;
+  if (command.length > 4000) throw new Error("This key is too long.");
+  await new Promise<void>((resolve) => {
+    const tool = spawn(securityTool!, ["-i"], { stdio: ["pipe", "ignore", "ignore"], timeout: 60_000 });
+    tool.on("error", () => resolve());
+    tool.on("close", () => resolve());
+    tool.stdin.on("error", () => {});
+    tool.stdin.end(command);
+  });
+  // The tool does not say whether that worked. This is what Pi will do.
+  const read = await security("find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w");
+  if (read?.trim() !== key) {
+    await removeFromKeychain(account);
+    throw new Error("The key could not be saved in the Keychain. Is it locked?");
+  }
+}
+
+const removeFromKeychain = (account: string) =>
+  security("delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account);
+
+function security(...args: string[]) {
+  return new Promise<string | undefined>((resolve) => {
+    execFile(securityTool!, args, { timeout: 60_000 }, (error, stdout) => resolve(error ? undefined : stdout));
+  });
+}

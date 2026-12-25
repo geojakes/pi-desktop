@@ -1,0 +1,689 @@
+//! Connecting model providers, with the real Pi: what counts here is what
+//! ends up in Pi's own files, and that Pi in the terminal can use it.
+//!
+//! Needs `npm ci` in `protocol/recorder`. The providers are stand-ins on this
+//! computer, and so is the Keychain, but for the tests that are ignored.
+
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use host_conformance::scratch_dir;
+use pi_session::{
+    Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Room, SessionClient,
+    Starter, Step, Update, When, describe,
+};
+use pi_session_protocol::{CreateSession, ProviderState, ProvidersClientMessage};
+use serde_json::{Value, json};
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Answers like Anthropic. What it says depends on the key.
+fn stand_in(stream: TcpStream) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let (mut key, mut length) = (String::new(), 0);
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let Some((name, value)) = line.trim().split_once(": ") else {
+            if line.trim().is_empty() {
+                break;
+            }
+            continue;
+        };
+        match name.to_lowercase().as_str() {
+            "x-api-key" => key = value.to_owned(),
+            "content-length" => length = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    std::io::copy(&mut reader.take(length), &mut std::io::sink())?;
+    let error = |kind: &str, message: &str| {
+        json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
+    };
+    let (status, body) = match key.split('-').next().unwrap_or_default() {
+        "good" => (200, String::new()),
+        "poor" => {
+            let why = "Your credit balance is too low to access the Anthropic API.";
+            (400, error("invalid_request_error", why))
+        }
+        "broken" => (500, error("api_error", "Something broke.")),
+        "slow" => {
+            std::thread::sleep(PATIENCE);
+            return Ok(());
+        }
+        _ => {
+            let why = format!("invalid x-api-key {key}");
+            (401, error("authentication_error", &why))
+        }
+    };
+    let (kind, body) = if status == 200 {
+        let events = [
+            json!({"type": "message_start", "message": {"id": "m", "type": "message",
+                "role": "assistant", "model": "x", "content": [], "stop_reason": null,
+                "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "Hi from the stand-in."}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "usage": {"output_tokens": 5},
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null}}),
+            json!({"type": "message_stop"}),
+        ];
+        let events =
+            events.map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()));
+        ("text/event-stream", events.concat())
+    } else {
+        ("application/json", body)
+    };
+    write!(
+        &stream,
+        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Does what macOS's `security` does for the commands used here. Notes its
+/// arguments, as another program could see them.
+const SECURITY: &str = r#"#!/usr/bin/env python3
+import json, os, shlex, sys
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+with open(here + "/security.log", "a") as log: log.write(json.dumps(args) + "\n")
+if os.path.exists(here + "/locked"): sys.exit(36)
+store = here + "/keychain.json"
+items = json.load(open(store)) if os.path.exists(store) else {}
+def run(args):
+    options = dict(zip(args[1::2], args[2::2]))
+    item = options.get("-s", "") + "/" + options.get("-a", "")
+    if args[0] == "add-generic-password":
+        items[item] = bytes.fromhex(options["-X"]).decode()
+    elif item not in items: return 44
+    elif args[0] == "delete-generic-password": del items[item]
+    elif args[0] == "find-generic-password" and args[-1] == "-w": print(items[item])
+    else: return 2
+    with open(store, "w") as f: json.dump(items, f)
+    return 0
+if args == ["-i"]:
+    for line in sys.stdin: run(shlex.split(line))
+    sys.exit(0)
+sys.exit(run(args))
+"#;
+
+/// A user with Pi, and nobody signed in.
+struct Desk {
+    dir: PathBuf,
+    starter: Starter,
+}
+
+impl Desk {
+    fn new(keychain: bool) -> Self {
+        let dir = scratch_dir().canonicalize().unwrap();
+        let tool = dir.join("security");
+        write_program(&tool, SECURITY);
+        // Not given, macOS would use the real one.
+        Self::with_tool(dir, if keychain { Some(tool) } else { None })
+    }
+
+    fn with_tool(dir: PathBuf, tool: Option<PathBuf>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                std::thread::spawn(move || stand_in(stream));
+            }
+        });
+        for folder in ["agent", "user", "project"] {
+            std::fs::create_dir(dir.join(folder)).unwrap();
+        }
+        let models = json!({"providers": {"anthropic": {"baseUrl": provider}}});
+        std::fs::write(dir.join("agent/models.json"), models.to_string()).unwrap();
+        std::fs::write(dir.join("variables"), "").unwrap();
+
+        let modules = "../../protocol/recorder/node_modules/@earendil-works/pi-coding-agent";
+        let cli = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(modules)
+            .join("dist/cli.js");
+        assert!(cli.exists(), "run `npm ci` in protocol/recorder first");
+        // None of the developer's own keys.
+        let script = format!(
+            "#!/bin/sh\necho \"$$ $*\" >> '{dir}/pis.log'\nexec env -i PATH=\"$PATH\" HOME='{dir}/user' PI_OFFLINE=1 \
+             PI_CODING_AGENT_DIR='{dir}/agent' \
+             ${{PI_HOST_SECURITY_TOOL:+PI_HOST_SECURITY_TOOL=\"$PI_HOST_SECURITY_TOOL\"}} \
+             $(cat '{dir}/variables') node '{cli}' \"$@\"\n",
+            dir = dir.display(),
+            cli = cli.display()
+        );
+        let pi = dir.join("pi");
+        write_program(&pi, &script);
+        let mut serve_args = vec!["--pi-bin".into(), pi.display().to_string()];
+        if let Some(tool) = tool {
+            serve_args.extend(["--security-tool".into(), tool.display().to_string()]);
+        }
+        let starter = Starter {
+            pi_host: env!("CARGO_BIN_EXE_pi-host").into(),
+            home: dir.join("home"),
+            launch_agent: None,
+            serve_args,
+        };
+        Self { dir, starter }
+    }
+
+    fn host(&self) -> Host {
+        Host::start(self.starter.clone()).unwrap()
+    }
+
+    fn read(&self, file: &str) -> Value {
+        let text = std::fs::read(self.dir.join(file)).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or(Value::Null)
+    }
+
+    fn write_auth(&self, auth: &Value) {
+        std::fs::write(self.dir.join("agent/auth.json"), auth.to_string()).unwrap();
+    }
+
+    fn auth(&self) -> Value {
+        self.read("agent/auth.json")
+    }
+
+    /// The keys in the Keychain.
+    fn kept(&self) -> Vec<String> {
+        let items = self.read("keychain.json");
+        let items = items.as_object().cloned().unwrap_or_default();
+        items.values().map(|v| v.as_str().unwrap().into()).collect()
+    }
+
+    /// The key that Pi in the terminal would use.
+    fn terminal_key(&self) -> String {
+        let out = Command::new(self.dir.join("pi"))
+            .args(["auth", "print-api-key", "--provider", "anthropic"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// The Pis that run for the providers.
+    fn helpers(&self) -> usize {
+        let started = std::fs::read_to_string(self.dir.join("pis.log")).unwrap();
+        let mine = started.lines().filter(|l| l.contains("/providers.ts"));
+        mine.filter(|line| {
+            let pid = line.split(' ').next().unwrap();
+            let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+            let stat = String::from_utf8_lossy(&ps.unwrap().stdout)
+                .trim()
+                .to_owned();
+            !stat.is_empty() && !stat.starts_with('Z')
+        })
+        .count()
+    }
+
+    /// Every file of the test but Pi's own and the Keychain.
+    fn everything_written(&self) -> String {
+        fn read(dir: &Path, all: &mut Vec<u8>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    read(&path, all);
+                } else if !path.ends_with("keychain.json") {
+                    all.extend(std::fs::read(&path).unwrap_or_default());
+                }
+            }
+        }
+        let mut all = Vec::new();
+        read(&self.dir, &mut all);
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    fn stop(&self) {
+        let pid = std::fs::read_to_string(self.starter.home.join("host.lock")).unwrap();
+        let _ = Command::new("kill").arg(pid.trim()).status();
+        wait_until("the host is gone", || {
+            !self.starter.home.join("host.sock").exists()
+        });
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        if self.starter.home.join("host.sock").exists() {
+            self.stop();
+        }
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn write_program(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The providers as a window shows them.
+struct Screen {
+    client: ProvidersClient,
+    updates: Receiver<ProvidersUpdate>,
+    shown: Providers,
+}
+
+impl Screen {
+    fn open(host: &Host) -> Self {
+        let (tx, updates) = channel();
+        let client = ProvidersClient::connect(host, move |u| drop(tx.send(u))).unwrap();
+        let mut screen = Self {
+            client,
+            updates,
+            shown: Providers::default(),
+        };
+        screen.wait("the list", |s| s.list.is_some());
+        screen
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Providers) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(&self.shown) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.updates.recv_timeout(left) {
+                Ok(update) => self.shown.apply(update),
+                Err(e) => panic!("waiting for {what}: {e}: {:?}", self.shown.step),
+            }
+        }
+    }
+
+    fn send(&mut self, message: Option<ProvidersClientMessage>) {
+        self.client.send(&message.expect("something to send"));
+    }
+
+    /// Up to where the host has the key.
+    fn give(&mut self, key: &str) {
+        let first = self.shown.want("anthropic", Intent::Connect);
+        let message = first.or_else(|| self.shown.confirm());
+        self.send(message);
+        self.wait("the question", |s| {
+            matches!(&s.step, Some((_, Step::Ask { .. })))
+        });
+        let answer = self.shown.answer(key);
+        self.send(answer);
+    }
+
+    /// Returns what the user is told, and whether that is a problem.
+    fn connect(&mut self, key: &str) -> (String, bool) {
+        self.give(key);
+        self.finish()
+    }
+
+    fn sign_out(&mut self) -> (String, bool) {
+        assert_eq!(self.shown.want("anthropic", Intent::Disconnect), None);
+        let message = self.shown.confirm();
+        self.send(message);
+        self.finish()
+    }
+
+    fn finish(&mut self) -> (String, bool) {
+        self.wait("the result", |s| s.step.is_none());
+        assert_eq!(self.shown.problem, None);
+        let (id, note) = self.shown.note.clone().expect("a result");
+        assert_eq!(id, "anthropic");
+        (note.text, note.is_problem)
+    }
+
+    fn state(&self) -> String {
+        describe(self.shown.get("anthropic").unwrap())
+    }
+}
+
+#[test]
+fn a_key_from_the_app_works_in_pi_everywhere() {
+    let desk = Desk::new(true);
+    let others = json!({"mistral": {"type": "api_key", "key": "$SOMETHING"}});
+    desk.write_auth(&others);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    let (first, _) = screen.shown.sorted();
+    let first: Vec<_> = first.iter().map(|p| p.name.as_str()).take(3).collect();
+    assert_eq!(first, ["Anthropic", "OpenAI", "OpenAI Codex"]);
+    assert_eq!(screen.state(), "Not connected");
+    assert!(!screen.shown.get("amazon-bedrock").unwrap().takes_key);
+
+    let key = "good-'\"\\$HOME!`x`";
+    assert_eq!(
+        screen.connect(key),
+        ("Anthropic is connected.".into(), false)
+    );
+    assert_eq!(screen.state(), "Connected with an API key");
+    let auth = desk.auth();
+    assert_eq!(auth["mistral"], others["mistral"]);
+    let command = auth["anthropic"]["key"].as_str().unwrap();
+    assert!(
+        command.starts_with('!') && command.ends_with(" -w"),
+        "{command}"
+    );
+    assert_eq!(desk.kept(), [key]);
+
+    // A chat, in a session that ran before there was a key.
+    drop(screen);
+    wait_until("the helper is gone", || desk.helpers() == 0);
+    let hex: String = key.bytes().map(|b| format!("{b:02x}")).collect();
+    let written = desk.everything_written();
+    assert!(!written.contains(key) && !written.contains(&hex));
+
+    // Another one takes its place, and the first is not left behind.
+    let mut screen = Screen::open(&host);
+    assert_eq!(screen.shown.want("anthropic", Intent::Connect), None);
+    assert!(matches!(
+        screen.shown.step,
+        Some((_, Step::Confirm(Intent::Connect)))
+    ));
+    screen.shown.cancel();
+    assert!(!screen.connect("good-2").1);
+    assert_eq!(desk.kept(), ["good-2"]);
+    assert_ne!(desk.auth()["anthropic"]["key"], *command);
+
+    // Pi in the terminal does not need the app.
+    drop(screen);
+    desk.stop();
+    assert_eq!(desk.terminal_key(), "good-2");
+
+    let mut screen = Screen::open(&desk.host());
+    let done = screen.sign_out();
+    assert_eq!(done, ("Signed out of Anthropic.".into(), false));
+    assert_eq!(screen.state(), "Not connected");
+    assert_eq!(desk.auth(), others);
+    assert!(desk.kept().is_empty());
+}
+
+#[test]
+fn only_a_key_that_the_provider_refuses_is_not_saved() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    let (text, problem) = screen.connect("wrong-1");
+    assert!(
+        problem && text.contains("did not accept this key"),
+        "{text}"
+    );
+    assert!(!text.contains("wrong-1"), "{text}");
+    assert_eq!(desk.auth()["anthropic"], Value::Null);
+    assert!(desk.kept().is_empty());
+
+    let (text, problem) = screen.connect("poor-1");
+    assert!(problem && text.contains("can't pay"), "{text}");
+    assert!(text.ends_with("pay: Your credit balance is too low to access the Anthropic API."));
+    assert_eq!(desk.kept(), ["poor-1"]);
+    let (text, problem) = screen.connect("broken-1");
+    assert!(problem && text.contains("could not be checked"), "{text}");
+    assert_eq!(desk.kept(), ["broken-1"]);
+
+    // What was there stays when the next one is refused, or is no key.
+    let before = desk.auth();
+    assert!(screen.connect("wrong-2").1);
+    for typed in [
+        "",
+        "two words",
+        "good-1\ndelete-generic-password",
+        "good-\u{e9}",
+    ] {
+        let (text, problem) = screen.connect(typed);
+        assert!(problem && text.contains("not a key"), "{typed:?}: {text}");
+    }
+    assert_eq!(desk.auth(), before);
+    assert_eq!(desk.kept(), ["broken-1"]);
+}
+
+#[test]
+fn stopping_halfway_changes_nothing_and_leaves_nothing_running() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    let before = desk.auth();
+
+    screen.give("slow-1");
+    screen.wait(
+        "the check",
+        |s| matches!(&s.step, Some((_, Step::Busy(what))) if what.contains("with Anthropic")),
+    );
+    let cancel = screen.shown.cancel();
+    screen.send(cancel);
+    screen.wait("the end", |s| s.step.is_none());
+    assert_eq!(screen.shown.note, None);
+    assert_eq!(screen.state(), "Connected with an API key");
+
+    // The window closes instead.
+    screen.give("slow-2");
+    screen.wait(
+        "the check",
+        |s| matches!(&s.step, Some((_, Step::Busy(what))) if what.contains("with Anthropic")),
+    );
+    assert_eq!(desk.helpers(), 1);
+    let closed = Instant::now();
+    drop(screen);
+    wait_until("the helper is gone", || desk.helpers() == 0);
+    assert!(closed.elapsed() < Duration::from_secs(20), "it was killed");
+    assert_eq!(desk.auth(), before);
+    assert_eq!(desk.kept(), ["good-1"]);
+}
+
+#[test]
+fn what_terminal_pi_and_the_environment_say_is_shown() {
+    let desk = Desk::new(true);
+    std::fs::write(desk.dir.join("variables"), "ANTHROPIC_API_KEY=good-env").unwrap();
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    assert!(
+        screen.state().contains("(ANTHROPIC_API_KEY)"),
+        "{}",
+        screen.state()
+    );
+
+    // Pi in the terminal signs in.
+    desk.write_auth(
+        &json!({"anthropic": {"type": "oauth", "access": "a", "refresh": "r",
+        "expires": 9_999_999_999_999_u64}}),
+    );
+    screen.wait("the account", |s| {
+        describe(s.get("anthropic").unwrap()) == "Signed in with an account"
+    });
+    let (text, problem) = screen.sign_out();
+    assert!(!problem && text.contains("ANTHROPIC_API_KEY"), "{text}");
+    assert_eq!(desk.auth(), json!({}));
+}
+
+#[test]
+fn a_locked_keychain_is_a_reason_not_a_loss() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    let before = desk.auth();
+    std::fs::write(desk.dir.join("locked"), "").unwrap();
+    let (text, problem) = screen.connect("good-2");
+    assert!(problem && text.contains("Keychain"), "{text}");
+    assert_eq!(desk.auth(), before);
+    drop(screen);
+
+    let mut screen = Screen::open(&host);
+    let state = screen.shown.get("anthropic").unwrap().state;
+    assert_eq!(state, ProviderState::Unreadable);
+    assert!(screen.state().contains("could not be read"));
+    std::fs::remove_file(desk.dir.join("locked")).unwrap();
+    assert!(!screen.connect("good-3").1);
+    assert_eq!(desk.kept(), ["good-3"]);
+}
+
+/// Elsewhere than on a Mac, Pi keeps the key itself.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn without_a_keychain_the_key_is_in_pis_own_file() {
+    let desk = Desk::new(false);
+    let mut screen = Screen::open(&desk.host());
+    // Pi would run a command and read a variable, if this were stored as it is.
+    for key in ["good-$HOME-${HOME}-$$", "good-1"] {
+        assert!(!screen.connect(key).1);
+        assert_eq!(desk.terminal_key(), key);
+    }
+    let file = desk.dir.join("agent/auth.json");
+    let mode = file.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_session_that_ran_before_can_use_the_new_key() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let request = json!({"key": "k", "workspace": {"folder": desk.dir.join("project")}});
+    let request: CreateSession = serde_json::from_value(request).unwrap();
+    let session = host.create(&request).unwrap().id.to_string();
+    let (tx, updates) = channel::<Update>();
+    let client = SessionClient::connect(host.clone(), &session, "test", move |u| {
+        let _ = tx.send(u);
+    });
+    let mut room = Room::new(session, client);
+    let until = |room: &mut Room, what: &str, done: &dyn Fn(&Room) -> bool| {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(room) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let update = updates.recv_timeout(left);
+            room.apply(vec![update.unwrap_or_else(|_| panic!("waiting: {what}"))]);
+        }
+    };
+    let said = |room: &Room, text: &str| format!("{:?}", room.chat.transcript.items).contains(text);
+    until(&mut room, "Pi is there", &|r| r.can_send());
+    let message = |text: &str| Message {
+        text: text.into(),
+        pictures: Vec::new(),
+    };
+    room.send(message("one"), When::Soon);
+    until(&mut room, "no model", &|r| r.chat.needs_model);
+
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    room.send(message("two"), When::Soon);
+    until(&mut room, "the reply", &|r| {
+        said(r, "Hi from the stand-in.")
+    });
+    until(&mut room, "the model", &|r| {
+        let model = r.chat.controls.model.as_ref();
+        model.is_some_and(|m| m.provider == "anthropic")
+    });
+    // For whoever signs out while the session works.
+    let provider = host.sessions().unwrap()[0].provider.clone();
+    assert_eq!(provider.as_deref(), Some("anthropic"));
+}
+
+/// The user's own Keychain settings, put back at the end.
+#[cfg(target_os = "macos")]
+struct RealKeychain {
+    file: PathBuf,
+    default: String,
+    all: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl RealKeychain {
+    fn run(args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/security")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn new(dir: &Path) -> Self {
+        let names = |text: String| -> Vec<String> {
+            let lines = text.lines().map(|l| l.trim().trim_matches('"').to_owned());
+            lines.filter(|l| !l.is_empty()).collect()
+        };
+        let default = names(Self::run(&["default-keychain", "-d", "user"])).remove(0);
+        let all = names(Self::run(&["list-keychains", "-d", "user"]));
+        let file = dir.join("test.keychain-db");
+        let new = Self { file, default, all };
+        let path = new.file.to_str().unwrap();
+        Self::run(&["create-keychain", "-p", "test", path]);
+        Self::run(&["list-keychains", "-d", "user", "-s", path]);
+        Self::run(&["default-keychain", "-d", "user", "-s", path]);
+        new.unlock();
+        new
+    }
+
+    fn unlock(&self) {
+        let path = self.file.to_str().unwrap();
+        Self::run(&["unlock-keychain", "-p", "test", path]);
+    }
+
+    fn lock(&self) {
+        Self::run(&["lock-keychain", self.file.to_str().unwrap()]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RealKeychain {
+    fn drop(&mut self) {
+        let security = |args: &[&str]| {
+            let _ = Command::new("/usr/bin/security").args(args).status();
+        };
+        security(&["default-keychain", "-d", "user", "-s", &self.default]);
+        let mut list = vec!["list-keychains", "-d", "user", "-s"];
+        list.extend(self.all.iter().map(String::as_str));
+        security(&list);
+        security(&["delete-keychain", self.file.to_str().unwrap()]);
+    }
+}
+
+/// If macOS asked for a password, this would time out.
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "changes the user's default Keychain while it runs"]
+fn the_real_keychain_keeps_a_key() {
+    let dir = scratch_dir().canonicalize().unwrap();
+    let keychain = RealKeychain::new(&dir);
+    let desk = Desk::with_tool(dir, None);
+    let home = std::env::var("HOME").unwrap();
+    // macOS finds the Keychain through it.
+    std::fs::write(desk.dir.join("variables"), format!("HOME={home}")).unwrap();
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    for key in ["good-'\"\\$HOME!`x`", "good-2"] {
+        assert_eq!(
+            screen.connect(key),
+            ("Anthropic is connected.".into(), false)
+        );
+        assert_eq!(desk.terminal_key(), key);
+    }
+    let command = desk.auth()["anthropic"]["key"].as_str().unwrap().to_owned();
+    assert!(command.starts_with("!/usr/bin/security "), "{command}");
+    let read = || {
+        let sh = Command::new("sh").args(["-c", &command[1..]]).output();
+        String::from_utf8(sh.unwrap().stdout).unwrap()
+    };
+    assert_eq!(read(), "good-2\n");
+    let items = || RealKeychain::run(&["dump-keychain", keychain.file.to_str().unwrap()]);
+    assert_eq!(items().matches("\"Pi Desktop\"").count(), 1);
+    drop(screen);
+
+    keychain.lock();
+    let mut screen = Screen::open(&host);
+    let state = screen.shown.get("anthropic").unwrap().state;
+    assert_eq!(state, ProviderState::Unreadable);
+    keychain.unlock();
+    assert!(!screen.sign_out().1);
+    assert_eq!(items().matches("\"Pi Desktop\"").count(), 0);
+    assert_eq!(read(), "");
+}

@@ -293,7 +293,7 @@ impl AppView {
             let instead = match name {
                 "model" | "thinking" => " Choose it below the box.",
                 "new" | "resume" | "name" => " Use the list of sessions on the left.",
-                "login" => " Run `pi` in a terminal for it, then send your next message here.",
+                "login" => " Use Model providers on the left.",
                 _ => "",
             };
             let hint = format!("/{name} works only in Pi's terminal, so it was not sent.{instead}");

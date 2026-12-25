@@ -167,6 +167,18 @@ impl AppView {
                     ),
                 )
             })
+            .child(
+                div().p_2().border_t_1().border_color(border).child(
+                    Button::new("model-providers")
+                        .label("Model providers")
+                        .ghost()
+                        .small()
+                        .disabled(self.host().is_none())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_providers(window, cx)),
+                        ),
+                ),
+            )
     }
 
     fn render_group(&self, group: &Group, cx: &mut Context<Self>) -> impl IntoElement + use<> {

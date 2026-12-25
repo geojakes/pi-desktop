@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
 
 /// Each brings the file from the version before to the next one.
-const STEPS: [&str; 2] = [
+const STEPS: [&str; 3] = [
     "
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
@@ -45,6 +45,7 @@ INSERT INTO folders SELECT path, trusted FROM old_folders;
 DROP TABLE old_folders;
 INSERT OR IGNORE INTO folders SELECT folder, NULL FROM sessions;
 ",
+    "ALTER TABLE sessions ADD COLUMN provider TEXT;",
 ];
 
 /// Titles are for a sidebar.
@@ -180,16 +181,23 @@ impl Index {
     /// Saves a session's state. It counts as an update when Pi starts or
     /// ends work, or asks something; not when an idle Pi is stopped.
     pub fn set_state(&self, id: &str, status: Status, needs_input: bool) -> Result<()> {
-        let now = next_ms(&self.db())?;
-        self.execute(
-            "UPDATE sessions SET
-               updated_ms = CASE
-                 WHEN (status = 'working') != (?2 = 'working') OR needs_input != ?3
-                 THEN max(updated_ms, ?4) ELSE updated_ms END,
-               status = ?2, needs_input = ?3
-             WHERE id = ?1 AND (status != ?2 OR needs_input != ?3)",
-            params![id, json!(status).as_str(), needs_input, now],
-        )?;
+        let db = self.db();
+        // Under one lock, so that no other session gets the same time.
+        let now = next_ms(&db)?;
+        let changed = db
+            .prepare_cached(
+                "UPDATE sessions SET
+                   updated_ms = CASE
+                     WHEN (status = 'working') != (?2 = 'working') OR needs_input != ?3
+                     THEN max(updated_ms, ?4) ELSE updated_ms END,
+                   status = ?2, needs_input = ?3
+                 WHERE id = ?1 AND (status != ?2 OR needs_input != ?3)",
+            )?
+            .execute(params![id, json!(status).as_str(), needs_input, now])?;
+        drop(db);
+        if changed > 0 {
+            self.touch();
+        }
         Ok(())
     }
 
@@ -224,6 +232,14 @@ impl Index {
                untold_name = coalesce(?2, pi_name, first_prompt)
              WHERE id = ?1",
             params![id, title(name)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_provider(&self, id: &str, provider: &str) -> Result<()> {
+        self.execute(
+            "UPDATE sessions SET provider = ?2 WHERE id = ?1 AND provider IS NOT ?2",
+            [id, provider],
         )?;
         Ok(())
     }
@@ -373,7 +389,7 @@ fn bad(column: usize, e: impl std::error::Error + Send + Sync + 'static) -> rusq
 }
 
 const SELECT: &str = "SELECT id, folder, created_ms, updated_ms, status, needs_input, archived,
-    coalesce(user_name, pi_name, first_prompt) FROM sessions";
+    coalesce(user_name, pi_name, first_prompt), provider FROM sessions";
 
 fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
     Ok(SessionInfo {
@@ -387,6 +403,7 @@ fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
         needs_input: r.get(5)?,
         archived: r.get(6)?,
         title: r.get(7)?,
+        provider: r.get(8)?,
     })
 }
 

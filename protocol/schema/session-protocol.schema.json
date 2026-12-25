@@ -40,6 +40,12 @@
     },
     "changeFolder": {
       "$ref": "#/$defs/ChangeFolder"
+    },
+    "providersClient": {
+      "$ref": "#/$defs/ProvidersClientMessage"
+    },
+    "providersHost": {
+      "$ref": "#/$defs/ProvidersHostMessage"
     }
   },
   "$defs": {
@@ -814,6 +820,10 @@
           "description": "Set aside: its commands are refused with `unavailable` until it is restored.",
           "type": "boolean",
           "default": false
+        },
+        "provider": {
+          "description": "The id of the model provider that Pi uses for the session. Not there before Pi has told.",
+          "type": "string"
         }
       }
     },
@@ -1035,6 +1045,347 @@
         "retired": {
           "description": "False if a session is working or waits for an answer. The host then carries on.",
           "type": "boolean"
+        }
+      }
+    },
+    "ProvidersClientMessage": {
+      "description": "A message from a client to a local host on the WebSocket at `GET /providers/live`. The host answers a `connect` or `disconnect` with one `connected`, `disconnected`, `cancelled` or `failed`, and does one at a time. Closing the connection cancels what is being done. Neither side may keep or log these messages: they can contain an API key.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ConnectProviderMessage"
+        },
+        {
+          "$ref": "#/$defs/DisconnectProviderMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderAnswerMessage"
+        },
+        {
+          "$ref": "#/$defs/CancelProviderMessage"
+        }
+      ]
+    },
+    "ConnectProviderMessage": {
+      "description": "Asks for an API key of the provider, checks it with one small paid request, and saves it for every Pi of this user, in place of what was saved for the provider before.",
+      "type": "object",
+      "required": [
+        "connect"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "connect": {
+          "$ref": "#/$defs/ProviderName"
+        }
+      }
+    },
+    "DisconnectProviderMessage": {
+      "description": "Removes the provider's saved sign-in, for every Pi of this user. It is not cancelled at the provider.",
+      "type": "object",
+      "required": [
+        "disconnect"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "disconnect": {
+          "$ref": "#/$defs/ProviderName"
+        }
+      }
+    },
+    "ProviderAnswerMessage": {
+      "description": "The user's answer to an `ask`.",
+      "type": "object",
+      "required": [
+        "answer"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/ProviderAnswer"
+        }
+      }
+    },
+    "CancelProviderMessage": {
+      "description": "Stops what is being done. What was saved before stays.",
+      "type": "object",
+      "required": [
+        "cancel"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cancel": {
+          "type": "object",
+          "additionalProperties": false
+        }
+      }
+    },
+    "ProviderName": {
+      "description": "Which provider.",
+      "type": "object",
+      "required": [
+        "provider"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Pi's id for it."
+        }
+      }
+    },
+    "ProviderAnswer": {
+      "description": "See ProviderAnswerMessage.",
+      "type": "object",
+      "required": [
+        "id",
+        "value"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "ProvidersHostMessage": {
+      "description": "A message from a local host to a client on the WebSocket at `GET /providers/live`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ProviderListMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderAskMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderProgressMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderConnectedMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderDisconnectedMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderCancelledMessage"
+        },
+        {
+          "$ref": "#/$defs/ProviderFailedMessage"
+        }
+      ]
+    },
+    "ProviderListMessage": {
+      "description": "All providers that Pi knows. Sent on connecting and after changes, also those that Pi in the terminal made. Each message is complete.",
+      "type": "object",
+      "required": [
+        "providers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "providers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Provider"
+          }
+        }
+      }
+    },
+    "ProviderAskMessage": {
+      "description": "A question to the user. It is always about a secret, so what is typed must not be shown.",
+      "type": "object",
+      "required": [
+        "ask"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ask": {
+          "$ref": "#/$defs/ProviderAsk"
+        }
+      }
+    },
+    "ProviderProgressMessage": {
+      "description": "What the host does now.",
+      "type": "object",
+      "required": [
+        "progress"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "progress": {
+          "description": "See ProviderProgressMessage.",
+          "type": "object",
+          "required": [
+            "message"
+          ],
+          "properties": {
+            "message": {
+              "description": "For people to read.",
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ProviderConnectedMessage": {
+      "description": "The key is saved.",
+      "type": "object",
+      "required": [
+        "connected"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "connected": {
+          "$ref": "#/$defs/ProviderConnected"
+        }
+      }
+    },
+    "ProviderDisconnectedMessage": {
+      "description": "The sign-in is removed. The provider can still be connected, by a variable for example: see the list.",
+      "type": "object",
+      "required": [
+        "disconnected"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "disconnected": {
+          "$ref": "#/$defs/ProviderName"
+        }
+      }
+    },
+    "ProviderCancelledMessage": {
+      "description": "Nothing was changed.",
+      "type": "object",
+      "required": [
+        "cancelled"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cancelled": {
+          "$ref": "#/$defs/ProviderName"
+        }
+      }
+    },
+    "ProviderFailedMessage": {
+      "description": "It did not work, and what was saved before is still there.",
+      "type": "object",
+      "required": [
+        "failed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "failed": {
+          "$ref": "#/$defs/ProviderFailed"
+        }
+      }
+    },
+    "Provider": {
+      "description": "A model provider that Pi knows.",
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "state",
+        "takesKey"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Pi's id for it."
+        },
+        "name": {
+          "description": "For people to read.",
+          "type": "string"
+        },
+        "takesKey": {
+          "description": "Whether `connect` works: one API key is all that the provider needs.",
+          "type": "boolean"
+        },
+        "state": {
+          "description": "`unreadable`: a key is saved, but the command that reads it fails, because the Keychain is locked for example.",
+          "type": "string",
+          "enum": [
+            "notConnected",
+            "connected",
+            "unreadable"
+          ]
+        },
+        "from": {
+          "description": "Where the sign-in comes from: a saved API key, a saved account sign-in, an environment variable, or Pi's `models.json`. Only the first two can be removed.",
+          "type": "string",
+          "enum": [
+            "key",
+            "account",
+            "environment",
+            "settings"
+          ]
+        },
+        "variable": {
+          "description": "With `from: environment`: the variable.",
+          "type": "string"
+        },
+        "keyPage": {
+          "description": "Where the provider hands out API keys.",
+          "type": "string"
+        }
+      }
+    },
+    "ProviderAsk": {
+      "description": "See ProviderAskMessage.",
+      "type": "object",
+      "required": [
+        "id",
+        "message"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Names the question in the `answer`."
+        },
+        "message": {
+          "description": "For people to read.",
+          "type": "string"
+        }
+      }
+    },
+    "ProviderConnected": {
+      "description": "See ProviderConnectedMessage.",
+      "type": "object",
+      "required": [
+        "provider"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "notChecked": {
+          "description": "Why the provider did not say whether the key is right.",
+          "type": "string"
+        },
+        "noCredit": {
+          "description": "The key is right, but the account cannot pay: what the provider said.",
+          "type": "string"
+        }
+      }
+    },
+    "ProviderFailed": {
+      "description": "See ProviderFailedMessage.",
+      "type": "object",
+      "required": [
+        "message"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Not there if the list could not be made."
+        },
+        "message": {
+          "description": "For people to read.",
+          "type": "string"
+        },
+        "refused": {
+          "description": "The provider says that the key is wrong. It was not saved.",
+          "type": "boolean",
+          "default": false
         }
       }
     }

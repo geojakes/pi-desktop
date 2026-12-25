@@ -99,6 +99,8 @@ pub enum News<'a> {
     Prompt(&'a str),
     /// The session's name in Pi has changed.
     Name(&'a str),
+    /// The model provider that Pi uses.
+    Provider(&'a str),
 }
 
 /// Called with the session locked, so it must not call back.
@@ -1331,10 +1333,20 @@ impl State {
             }
             _ => {}
         }
+        let command = record["command"].as_str().unwrap_or_default().to_owned();
+        let model = match (&*kind, &*command) {
+            ("message_start", _) => &record["message"],
+            ("response", "get_state" | "cycle_model") => &record["data"]["model"],
+            ("response", "set_model") => &record["data"],
+            _ => &Value::Null,
+        };
+        // Pi says "unknown" when it has no model.
+        if let Some(provider) = model["provider"].as_str().filter(|p| *p != "unknown") {
+            self.tell(News::Provider(provider));
+        }
         if self.turn_start.is_some() || self.compacting {
             self.set_status(Status::Working);
         }
-        let command = record["command"].as_str().unwrap_or_default().to_owned();
         let change = match kind.as_str() {
             "response" if QUESTIONS.contains(&&*command) && record["success"] == true => {
                 Change::Answer(&command)

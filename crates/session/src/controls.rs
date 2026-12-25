@@ -63,6 +63,10 @@ impl Model {
     fn new(model: &Value) -> Option<Self> {
         let text = |key: &str| Some(model[key].as_str()?.to_owned());
         let id = text("id")?;
+        // What Pi says when it has none.
+        if id == "unknown" {
+            return None;
+        }
         let sees = |kinds: &Vec<Value>| kinds.iter().any(|k| k == "image");
         Some(Self {
             provider: text("provider")?,

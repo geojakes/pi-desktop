@@ -55,6 +55,28 @@ export type VersionRange1 = [number, number];
  * via the `definition` "RefusalCode".
  */
 export type RefusalCode = "blocked" | "invalid" | "unavailable" | "withdrawn";
+/**
+ * A message from a client to a local host on the WebSocket at `GET /providers/live`. The host answers a `connect` or `disconnect` with one `connected`, `disconnected`, `cancelled` or `failed`, and does one at a time. Closing the connection cancels what is being done. Neither side may keep or log these messages: they can contain an API key.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProvidersClientMessage".
+ */
+export type ProvidersClientMessage =
+  ConnectProviderMessage | DisconnectProviderMessage | ProviderAnswerMessage | CancelProviderMessage;
+/**
+ * A message from a local host to a client on the WebSocket at `GET /providers/live`.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProvidersHostMessage".
+ */
+export type ProvidersHostMessage =
+  | ProviderListMessage
+  | ProviderAskMessage
+  | ProviderProgressMessage
+  | ProviderConnectedMessage
+  | ProviderDisconnectedMessage
+  | ProviderCancelledMessage
+  | ProviderFailedMessage;
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -72,6 +94,8 @@ export interface PiSessionProtocol {
   changeSession?: ChangeSession;
   folder?: Folder;
   changeFolder?: ChangeFolder;
+  providersClient?: ProvidersClientMessage;
+  providersHost?: ProvidersHostMessage;
 }
 /**
  * The first message on every connection. The host answers with `welcome` or `refused`.
@@ -481,6 +505,10 @@ export interface SessionInfo {
    * Set aside: its commands are refused with `unavailable` until it is restored.
    */
   archived?: boolean;
+  /**
+   * The id of the model provider that Pi uses for the session. Not there before Pi has told.
+   */
+  provider?: string;
 }
 /**
  * Where a session works. On a device: a folder. (A gateway will use an environment and its repositories instead.)
@@ -660,4 +688,222 @@ export interface ChangeFolder {
    * For `PATCH`. An idle Pi is stopped, so that the answer counts from its next start; a busy one keeps going.
    */
   trust?: boolean;
+}
+/**
+ * Asks for an API key of the provider, checks it with one small paid request, and saves it for every Pi of this user, in place of what was saved for the provider before.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ConnectProviderMessage".
+ */
+export interface ConnectProviderMessage {
+  connect: ProviderName;
+}
+/**
+ * Which provider.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderName".
+ */
+export interface ProviderName {
+  /**
+   * Pi's id for it.
+   */
+  provider: string;
+}
+/**
+ * Removes the provider's saved sign-in, for every Pi of this user. It is not cancelled at the provider.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "DisconnectProviderMessage".
+ */
+export interface DisconnectProviderMessage {
+  disconnect: ProviderName;
+}
+/**
+ * The user's answer to an `ask`.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderAnswerMessage".
+ */
+export interface ProviderAnswerMessage {
+  answer: ProviderAnswer;
+}
+/**
+ * See ProviderAnswerMessage.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderAnswer".
+ */
+export interface ProviderAnswer {
+  id: string;
+  value: string;
+}
+/**
+ * Stops what is being done. What was saved before stays.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "CancelProviderMessage".
+ */
+export interface CancelProviderMessage {
+  cancel: {};
+}
+/**
+ * All providers that Pi knows. Sent on connecting and after changes, also those that Pi in the terminal made. Each message is complete.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderListMessage".
+ */
+export interface ProviderListMessage {
+  providers: Provider[];
+}
+/**
+ * A model provider that Pi knows.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "Provider".
+ */
+export interface Provider {
+  /**
+   * Pi's id for it.
+   */
+  id: string;
+  /**
+   * For people to read.
+   */
+  name: string;
+  /**
+   * Whether `connect` works: one API key is all that the provider needs.
+   */
+  takesKey: boolean;
+  /**
+   * `unreadable`: a key is saved, but the command that reads it fails, because the Keychain is locked for example.
+   */
+  state: "notConnected" | "connected" | "unreadable";
+  /**
+   * Where the sign-in comes from: a saved API key, a saved account sign-in, an environment variable, or Pi's `models.json`. Only the first two can be removed.
+   */
+  from?: "key" | "account" | "environment" | "settings";
+  /**
+   * With `from: environment`: the variable.
+   */
+  variable?: string;
+  /**
+   * Where the provider hands out API keys.
+   */
+  keyPage?: string;
+}
+/**
+ * A question to the user. It is always about a secret, so what is typed must not be shown.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderAskMessage".
+ */
+export interface ProviderAskMessage {
+  ask: ProviderAsk;
+}
+/**
+ * See ProviderAskMessage.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderAsk".
+ */
+export interface ProviderAsk {
+  /**
+   * Names the question in the `answer`.
+   */
+  id: string;
+  /**
+   * For people to read.
+   */
+  message: string;
+}
+/**
+ * What the host does now.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderProgressMessage".
+ */
+export interface ProviderProgressMessage {
+  /**
+   * See ProviderProgressMessage.
+   */
+  progress: {
+    /**
+     * For people to read.
+     */
+    message: string;
+  };
+}
+/**
+ * The key is saved.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderConnectedMessage".
+ */
+export interface ProviderConnectedMessage {
+  connected: ProviderConnected;
+}
+/**
+ * See ProviderConnectedMessage.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderConnected".
+ */
+export interface ProviderConnected {
+  provider: string;
+  /**
+   * Why the provider did not say whether the key is right.
+   */
+  notChecked?: string;
+  /**
+   * The key is right, but the account cannot pay: what the provider said.
+   */
+  noCredit?: string;
+}
+/**
+ * The sign-in is removed. The provider can still be connected, by a variable for example: see the list.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderDisconnectedMessage".
+ */
+export interface ProviderDisconnectedMessage {
+  disconnected: ProviderName;
+}
+/**
+ * Nothing was changed.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderCancelledMessage".
+ */
+export interface ProviderCancelledMessage {
+  cancelled: ProviderName;
+}
+/**
+ * It did not work, and what was saved before is still there.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderFailedMessage".
+ */
+export interface ProviderFailedMessage {
+  failed: ProviderFailed;
+}
+/**
+ * See ProviderFailedMessage.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderFailed".
+ */
+export interface ProviderFailed {
+  /**
+   * Not there if the list could not be made.
+   */
+  provider?: string;
+  /**
+   * For people to read.
+   */
+  message: string;
+  /**
+   * The provider says that the key is wrong. It was not saved.
+   */
+  refused?: boolean;
 }

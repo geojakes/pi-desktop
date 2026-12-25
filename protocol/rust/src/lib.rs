@@ -262,6 +262,39 @@ mod tests {
     }
 
     #[test]
+    fn messages_about_providers_are_valid() {
+        for message in [
+            json!({"connect": {"provider": "openai"}}),
+            json!({"disconnect": {"provider": "openai"}}),
+            json!({"answer": {"id": "q1", "value": "a key"}}),
+            json!({"cancel": {}}),
+        ] {
+            check("providersClient", message.clone());
+            let read: ProvidersClientMessage = decode(&message.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), message);
+        }
+        for message in [
+            json!({"providers": [
+                {"id": "openai", "name": "OpenAI", "takesKey": true, "state": "notConnected"},
+                {"id": "groq", "name": "Groq", "takesKey": true, "state": "connected",
+                    "from": "environment", "variable": "GROQ_API_KEY"},
+            ]}),
+            json!({"ask": {"id": "q1", "message": "Enter an API key"}}),
+            json!({"progress": {"message": "Checking…"}}),
+            json!({"connected": {"provider": "openai", "notChecked": "It did not answer."}}),
+            json!({"disconnected": {"provider": "openai"}}),
+            json!({"cancelled": {"provider": "openai"}}),
+            json!({"failed": {"message": "Pi could not start."}}),
+        ] {
+            check("providersHost", message.clone());
+            decode::<ProvidersHostMessage>(&message.to_string()).unwrap();
+        }
+        reject("providersClient", json!({"connect": {}}));
+        let odd = json!({"providers": [{"id": "x", "name": "X", "takesKey": true, "state": "?"}]});
+        reject("providersHost", odd);
+    }
+
+    #[test]
     fn unicode_separators_stay_inside_one_line() {
         let m = ClientMessage::command("k", json!({"type":"prompt","message":"a\u{2028}b\nc"}));
         let line = encode(&m);

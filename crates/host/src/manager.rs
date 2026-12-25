@@ -26,6 +26,7 @@ use crate::journal::{Journal, JournalError};
 use crate::launch::{self, PiFinder};
 use crate::presence::{Presence, Present};
 use crate::process::stop_leftover_pi;
+use crate::providers::Providers;
 use crate::session::{Config, News, PiLaunch, Session};
 use crate::trust;
 
@@ -40,6 +41,8 @@ pub struct Options {
     pub unattended_timeout: Duration,
     /// Extra arguments for every Pi.
     pub pi_args: Vec<String>,
+    /// The `security` tool of macOS, if there is one to keep API keys with.
+    pub security_tool: Option<PathBuf>,
 }
 
 /// Why the session API cannot do something: an HTTP status and its body.
@@ -91,6 +94,7 @@ pub struct Manager {
     index: Arc<Index>,
     pub pi: Arc<PiFinder>,
     guard: PathBuf,
+    pub providers: Providers,
     loaded: Mutex<HashMap<String, Slot>>,
     /// Held while a session is made, so that a repeated request waits for
     /// the first one's session.
@@ -108,12 +112,20 @@ impl Manager {
         std::fs::create_dir_all(options.home.join("sessions"))?;
         let index = Arc::new(Index::open(&options.home.join("host.db"))?);
         let guard = launch::write_guard(&options.home)?;
+        let folder = options.home.join("providers");
+        std::fs::create_dir_all(&folder)?;
+        let providers = Providers {
+            extension: launch::write_providers(&options.home)?,
+            folder,
+            security_tool: options.security_tool.clone(),
+        };
         let pi = Arc::new(PiFinder::new(options.pi_bin.clone(), options.login_env));
         Ok(Arc::new(Self {
             options,
             index,
             pi,
             guard,
+            providers,
             loaded: Mutex::default(),
             making: Mutex::new(()),
             retiring: Mutex::new(()),
@@ -366,6 +378,7 @@ impl Manager {
                             News::State(status, asks) => index.set_state(&id, status, asks),
                             News::Prompt(text) => index.prompted(&id, text),
                             News::Name(name) => index.named_in_pi(&id, name),
+                            News::Provider(provider) => index.set_provider(&id, provider),
                         };
                         if let Err(e) = saved {
                             eprintln!("pi-host: {e}");
@@ -430,6 +443,14 @@ impl Manager {
                 version: found.version.clone().ok(),
             })
         })
+    }
+
+    /// The user's sign-ins changed: Pi reads which models it can use only
+    /// when it starts.
+    pub fn renew_all(&self) {
+        for session in self.all_loaded() {
+            session.renew_pi();
+        }
     }
 
     /// Stops the session's Pi. The next command starts it again.
