@@ -298,6 +298,25 @@ mod tests {
     }
 
     #[test]
+    fn without_an_answer_the_next_item_is_not_tried() {
+        let dir = std::env::temp_dir().join(format!("pi-host-tries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keychain = Keychain::new(Some("/no/such".into()), dir.join("notes"));
+        let config = dir.join("mcp.json");
+        let both = ["mcp.a.1", "mcp.b.2"].map(String::from);
+        for account in &both {
+            keychain.note(account, Note::Doubtful, &config).unwrap();
+        }
+        std::fs::write(&config, "{}").unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(!keychain.delete_unused(both.to_vec(), &config, &[], &stop));
+        // The note says that the first one was tried.
+        let notes = both.map(|a| std::fs::read_to_string(dir.join("notes").join(a)).unwrap());
+        assert_eq!(notes, [Note::Used, Note::Doubtful].map(|n| n.text(&config)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_item_goes_when_nothing_uses_it() {
         let dir = std::env::temp_dir().join(format!("pi-host-sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

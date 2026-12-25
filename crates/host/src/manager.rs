@@ -464,7 +464,6 @@ impl Manager {
         }
     }
 
-    /// The user's answer in the app about what the folder brings along.
     pub fn folder_paths(&self) -> Vec<PathBuf> {
         let folders = self.index.folders().unwrap_or_default();
         folders
@@ -473,6 +472,7 @@ impl Manager {
             .collect()
     }
 
+    /// The user's answer in the app about what the folder brings along.
     pub fn trust(&self, folder: &Path) -> Option<bool> {
         self.index.trust(folder.to_str()?).ok().flatten()
     }
