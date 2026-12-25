@@ -81,7 +81,12 @@ impl Trouble {
     /// What the button says that puts it right.
     pub fn remedy(&self) -> &'static str {
         match self.kind {
-            TroubleKind::Refused(_) => "Replace key",
+            TroubleKind::Refused(_) => match &*self.provider {
+                "openai-codex" | "github-copilot" | "google-ai-ultra" => "Sign in again",
+                // With a key or an account.
+                "openai" => "Connect again",
+                _ => "Replace key",
+            },
             _ => "Sign in again",
         }
     }

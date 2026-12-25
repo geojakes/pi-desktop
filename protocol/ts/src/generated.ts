@@ -697,13 +697,35 @@ export interface ChangeFolder {
   trust?: boolean;
 }
 /**
- * Asks for an API key of the provider, checks it with one small paid request, and saves it for every Pi of this user, in place of what was saved for the provider before.
+ * Saves a sign-in for every Pi of this user, in place of what was saved for the provider before. With `key`, the host asks for an API key and checks it with one small paid request. With `account`, it leads the user through the provider's own sign-in.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "ConnectProviderMessage".
  */
 export interface ConnectProviderMessage {
-  connect: ProviderName;
+  connect: ProviderConnect;
+}
+/**
+ * See ConnectProviderMessage.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderConnect".
+ */
+export interface ProviderConnect {
+  /**
+   * Pi's id for it.
+   */
+  provider: string;
+  with?: "key" | "account";
+}
+/**
+ * Removes the provider's saved sign-in, for every Pi of this user. It is not cancelled at the provider.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "DisconnectProviderMessage".
+ */
+export interface DisconnectProviderMessage {
+  disconnect: ProviderName;
 }
 /**
  * Which provider.
@@ -716,15 +738,6 @@ export interface ProviderName {
    * Pi's id for it.
    */
   provider: string;
-}
-/**
- * Removes the provider's saved sign-in, for every Pi of this user. It is not cancelled at the provider.
- *
- * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
- * via the `definition` "DisconnectProviderMessage".
- */
-export interface DisconnectProviderMessage {
-  disconnect: ProviderName;
 }
 /**
  * The user's answer to an `ask`.
@@ -779,9 +792,13 @@ export interface Provider {
    */
   name: string;
   /**
-   * Whether `connect` works: one API key is all that the provider needs.
+   * Whether `connect` with a `key` works: one API key is all that the provider needs.
    */
   takesKey: boolean;
+  /**
+   * What a button for `connect` with an `account` says. Not there if that does not work.
+   */
+  accountSignIn?: string;
   /**
    * `unreadable`: a key is saved, but the command that reads it fails, because the Keychain is locked for example.
    */
@@ -799,12 +816,12 @@ export interface Provider {
    */
   keyPage?: string;
   /**
-   * When the saved sign-in was last changed or removed, as Unix time in milliseconds. If that was not by this host, it can be a little later than the change. Absent if nothing was ever saved.
+   * When the saved sign-in was last changed or removed, as Unix time in milliseconds. For an account, also when Pi renewed its token. If that was not by this host, it can be a little later than the change. Absent if nothing was ever saved.
    */
   changedAt?: number;
 }
 /**
- * A question to the user. It is always about a secret, so what is typed must not be shown.
+ * A question to the user. It is withdrawn if anything else but the list comes before the answer.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "ProviderAskMessage".
@@ -827,6 +844,21 @@ export interface ProviderAsk {
    * For people to read.
    */
   message: string;
+  /**
+   * `secret`: what is typed must not be shown. `text`: the answer can be empty. `choice`: the answer is the id of an option. `code`: an answer is only needed if the browser cannot come back to the host by itself; it is the address of the page where it ended.
+   */
+  kind?: "secret" | "text" | "choice" | "code";
+  placeholder?: string;
+  /**
+   * With `kind: choice`.
+   */
+  options?: {
+    id: string;
+    /**
+     * For people to read.
+     */
+    label: string;
+  }[];
 }
 /**
  * What the host does now.
@@ -843,10 +875,18 @@ export interface ProviderProgressMessage {
      * For people to read.
      */
     message: string;
+    /**
+     * A page where the user goes on, with `http` or `https`. Without a `code`, the client opens it once.
+     */
+    url?: string;
+    /**
+     * What the user has to enter on that page.
+     */
+    code?: string;
   };
 }
 /**
- * The key is saved.
+ * The sign-in is saved.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "ProviderConnectedMessage".

@@ -32,6 +32,7 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 10. Type `/` for your skills, prompt templates and extension commands. Choose the model and the thinking level below the box.
 11. Leave a half-written message, switch sessions or quit, and come back. It is still there.
 12. Without any sign-in for Pi, the app opens with "Connect a model to start". Otherwise, choose "Model providers" at the bottom left, connect one with an API key, and send a message. The check of the key is one small paid request. In a terminal, `pi` uses the same key. Then replace the key, and sign out, also while Pi works. The session says why it stopped, and goes on after you sign in again.
+    With a ChatGPT or GitHub Copilot plan, or another account, use the button that names it. The browser opens for ChatGPT and comes back by itself. For GitHub Copilot, the app shows a code to enter there.
 13. `pi -r` in a terminal does not list the app's sessions.
 
 If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up, then at `~/.pi/agent/bin/pi`.
@@ -45,7 +46,7 @@ rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
-**What it does not do yet:** complete file names after `@`, or sign you in to a model provider with an account, such as ChatGPT or GitHub Copilot. An account that you signed in to in the terminal works.
+**What it does not do yet:** complete file names after `@`. Anthropic takes an API key only: it does not allow other apps to offer the sign-in with a Claude plan.
 
 These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran.
 
@@ -60,6 +61,8 @@ These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted 
 ![Signing out of a provider that a session at work uses](docs/l2/providers.png)
 
 ![After signing out during a run](docs/l2/signed-out.png)
+
+![Signing in to GitHub Copilot with a code](docs/l2/code.png)
 
 ## 2. Automated tests
 
@@ -76,7 +79,7 @@ This runs, in under a minute after the first build:
 - what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment;
 - `SessionClient` against a scripted host (`crates/session/src/client_tests.rs`): what is sent again after a lost connection, and what is not;
 - the whole path from the app's chat model to Fake Pi (`crates/host/tests/sessions.rs`): two sessions at once, a prompt sent while the host is away, a host killed mid-reply, a question answered from a second window, trust, Pi's queue (a message taken out of it, Stop, a Pi that dies), the model, thinking level, commands and pictures, a session whose Pi is missing, stop and delete, the live list, names, archiving, folders, a Pi that outlives its host, the umask, an app update that waits for a question or a command, and on macOS the launch agent;
-- connecting model providers with real Pi (`crates/host/tests/providers.rs`), against a stand-in for Anthropic and for the `security` tool of macOS: a key that is right, wrong, out of credit or cannot be checked, cancelling, a locked Keychain, sign-ins from the terminal and the environment, no key in any other file, a chat with the new key, a run that loses its key halfway and goes on with the next, and a window that opens later or a sign-in in the terminal after a key was refused.
+- connecting model providers with real Pi (`crates/host/tests/providers.rs`), against a stand-in for Anthropic and for the `security` tool of macOS: a key that is right, wrong, out of credit or cannot be checked, cancelling, a locked Keychain, sign-ins from the terminal and the environment, no key in any other file, a chat with the new key, a run that loses its key halfway and goes on with the next, a window that opens later or a sign-in in the terminal after a key was refused, and the sign-ins with a browser (as for ChatGPT) and with a code (as for GitHub Copilot) against stand-ins for their servers: finished, refused, cancelled, closed halfway, with the port in use, and in place of a key.
 
 One more test uses the real Keychain of a Mac. It makes a Keychain of its own the default one while it runs, so it only runs when asked for:
 

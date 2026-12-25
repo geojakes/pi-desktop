@@ -8,11 +8,11 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    Host, Intent, Providers, ProvidersClient, ProvidersUpdate, Purpose, Step, about_key,
-    confirmation, describe, has_saved, now_ms,
+    Host, Intent, Page, Providers, ProvidersClient, ProvidersUpdate, Purpose, Step, about_key,
+    actions, confirmation, describe, now_ms,
 };
 use pi_session_protocol::{
-    Provider, ProviderFrom, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
+    Provider, ProviderAskKind, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
 };
 
 use crate::view::AppView;
@@ -24,8 +24,8 @@ const PI_DOCS: &str =
 pub struct ProvidersScreen {
     providers: Providers,
     client: Option<ProvidersClient>,
-    /// Where the key goes, and the question that asks for it.
-    key: Option<(String, Entity<InputState>)>,
+    /// Where the answer goes, and the question that it is for.
+    field: Option<(String, Entity<InputState>)>,
     show_all: bool,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
@@ -65,7 +65,7 @@ impl ProvidersScreen {
         Self {
             providers: Providers::new(purpose),
             client: None,
-            key: None,
+            field: None,
             show_all: false,
             focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
@@ -77,31 +77,36 @@ impl ProvidersScreen {
         self.providers.is_shown()
     }
 
-    /// Asks for the key when the host does.
+    /// Has a field for the answer when the host asks something.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
         let asked = match &self.providers.step {
-            Some((_, Step::Ask { id, .. })) => Some(id.clone()),
+            Some((_, Step::Ask(ask))) if ask.kind != ProviderAskKind::Choice => Some(ask),
             _ => None,
         };
-        if self.key.as_ref().map(|(id, _)| id) == asked.as_ref() {
+        if self.field.as_ref().map(|(id, _)| id) == asked.map(|ask| &ask.id) {
             return;
         }
-        self.key = asked.map(|id| {
+        self.field = asked.map(|ask| {
+            let is_secret = ask.kind == ProviderAskKind::Secret;
+            let hint = match &ask.placeholder {
+                _ if is_secret => "Paste the API key".to_owned(),
+                hint => hint.clone().unwrap_or_default(),
+            };
             let input = cx.new(|cx| {
-                let mut input = InputState::new(window, cx).placeholder("Paste the API key");
-                input.set_masked(true, window, cx);
+                let mut input = InputState::new(window, cx).placeholder(hint);
+                input.set_masked(is_secret, window, cx);
                 input
             });
             cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.give_key(cx);
+                    this.answer_provider(None, cx);
                 }
             })
             .detach();
             input.update(cx, |input, cx| input.focus(window, cx));
-            (id, input)
+            (ask.id.clone(), input)
         });
-        if self.key.is_none() {
+        if self.field.is_none() {
             self.focus.focus(window, cx);
         }
     }
@@ -153,6 +158,9 @@ impl AppView {
             self.sign_ins.take_in(list, now_ms());
         }
         screen.send(effect.send.take());
+        if let Some(page) = &effect.open {
+            cx.open_url(page);
+        }
         let opens = screen.is_shown() && !was_shown;
         if opens && self.is_typing(cx) {
             // They are told what is missing when they send it.
@@ -217,19 +225,20 @@ impl AppView {
         cx.notify();
     }
 
-    fn give_key(&mut self, cx: &mut Context<Self>) {
+    /// Without a `choice`, the answer is what is in the field.
+    fn answer_provider(&mut self, choice: Option<&str>, cx: &mut Context<Self>) {
         let Some(screen) = &mut self.providers else {
             return;
         };
-        let Some((_, input)) = &screen.key else {
-            return;
-        };
-        let key = input.read(cx).value();
-        if key.trim().is_empty() {
-            return;
+        let typed = screen
+            .field
+            .as_ref()
+            .map(|(_, input)| input.read(cx).value());
+        let answer = choice.or(typed.as_deref()).unwrap_or_default();
+        let message = screen.providers.answer(answer.trim());
+        if message.is_some() {
+            screen.field = None;
         }
-        let message = screen.providers.answer(key.trim());
-        screen.key = None;
         screen.send(message);
         cx.notify();
     }
@@ -373,23 +382,23 @@ impl AppView {
         let busy = screen.providers.step.is_some() || screen.client.is_none();
         let mine = screen.providers.step.as_ref().filter(|(of, _)| of == id);
         let note = screen.providers.note.as_ref().filter(|(of, _)| of == id);
-        let act = |name: &str, label: &'static str, intent: Intent| {
+        let buttons = actions(provider).into_iter().map(|(label, intent)| {
             let id = id.clone();
-            Button::new(SharedString::from(format!("{name}-{id}")))
+            Button::new(SharedString::from(format!("{intent:?}-{id}")))
                 .label(label)
                 .small()
                 .disabled(busy)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.want(&id, intent, window, cx)),
                 )
-        };
+        });
+        let buttons: Vec<_> = buttons.collect();
+        let is_for_pi = buttons.is_empty() && provider.state == ProviderState::NotConnected;
         let color = match provider.state {
             ProviderState::Connected => theme.success,
             ProviderState::Unreadable => theme.danger,
             ProviderState::NotConnected => theme.muted_foreground,
         };
-        let saved = has_saved(provider);
-        let not_connected = provider.state == ProviderState::NotConnected;
         v_flex()
             .gap_2()
             .py_3()
@@ -405,21 +414,8 @@ impl AppView {
                             .child(div().text_sm().child(provider.name.clone()))
                             .child(div().text_xs().text_color(color).child(describe(provider))),
                     )
-                    .when(provider.takes_key && not_connected, |row| {
-                        row.child(act("connect", "Connect", Intent::Connect))
-                    })
-                    .when(provider.takes_key && saved, |row| {
-                        let label = if provider.from == Some(ProviderFrom::Account) {
-                            "Use an API key"
-                        } else {
-                            "Replace key"
-                        };
-                        row.child(act("replace", label, Intent::Connect))
-                    })
-                    .when(saved, |row| {
-                        row.child(act("sign-out", "Sign out", Intent::Disconnect))
-                    })
-                    .when(!provider.takes_key && not_connected, |row| {
+                    .children(buttons)
+                    .when(is_for_pi, |row| {
                         row.child(
                             Button::new(SharedString::from(format!("docs-{id}")))
                                 .label("Set up in Pi")
@@ -456,7 +452,23 @@ impl AppView {
             .rounded_lg()
             .bg(cx.theme().secondary)
             .text_sm();
+        let page = screen.providers.page.as_ref().map(|p| render_page(p, cx));
+        let (what, page_button) = page.unzip();
+        let area = area.children(what);
+        let field = screen.field.as_ref().map(|(_, input)| input);
+        let answer = |label: &'static str| {
+            Button::new("step-answer")
+                .label(label)
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| this.answer_provider(None, cx)))
+        };
         match step {
+            Step::Busy(_) if page_button.is_some() => area.child(
+                h_flex()
+                    .gap_2()
+                    .children(page_button.map(|b| b.primary()))
+                    .child(cancel("Cancel")),
+            ),
             Step::Busy(doing) => area.child(
                 h_flex()
                     .gap_3()
@@ -485,28 +497,84 @@ impl AppView {
                             }),
                     )
             }
-            Step::Ask { .. } => area
-                .children(
-                    screen
-                        .key
-                        .as_ref()
-                        .map(|(_, input)| Input::new(input).mask_toggle()),
-                )
-                .children(about_key(provider))
-                .child(
-                    h_flex()
+            Step::Ask(ask) => match ask.kind {
+                ProviderAskKind::Secret => area
+                    .children(field.map(|input| Input::new(input).mask_toggle()))
+                    .children(about_key(provider))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(answer("Check and save"))
+                            .child(cancel("Cancel"))
+                            .children(key_page(provider, "Get a key")),
+                    ),
+                ProviderAskKind::Text => area
+                    .child(ask.message.clone())
+                    .children(field.map(Input::new))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(answer("Go on"))
+                            .child(cancel("Cancel")),
+                    ),
+                ProviderAskKind::Code => area
+                    .child(
+                        "If the browser does not come back to the app by itself, paste the \
+                         address of its last page here:",
+                    )
+                    .children(field.map(Input::new))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .children(page_button)
+                            .child(answer("Use this address"))
+                            .child(cancel("Cancel")),
+                    ),
+                ProviderAskKind::Choice => area.child(ask.message.clone()).child(
+                    v_flex()
                         .gap_2()
-                        .child(
-                            Button::new("step-save")
-                                .label("Check and save")
-                                .primary()
-                                .on_click(cx.listener(|this, _, _, cx| this.give_key(cx))),
-                        )
-                        .child(cancel("Cancel"))
-                        .children(key_page(provider, "Get a key")),
+                        .items_start()
+                        .children(ask.options.iter().map(|option| {
+                            let id = option.id.clone();
+                            Button::new(SharedString::from(format!("step-{id}")))
+                                .label(option.label.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.answer_provider(Some(&id), cx);
+                                }))
+                        }))
+                        .child(cancel("Cancel")),
                 ),
+            },
         }
     }
+}
+
+/// What to do on the page where the user goes on, and the button for it.
+fn render_page(page: &Page, cx: &App) -> (Div, Button) {
+    let (url, code) = (page.url.clone(), page.code.clone());
+    let label = match code {
+        Some(_) => "Copy the code and open the page",
+        None => "Open the page again",
+    };
+    let what = v_flex()
+        .gap_2()
+        .children(page.message.lines().map(str::to_owned))
+        .children(code.clone().map(|code| {
+            div()
+                .text_2xl()
+                .font_family("monospace")
+                .text_color(cx.theme().foreground)
+                .child(code)
+        }));
+    let button = Button::new("step-page")
+        .label(label)
+        .on_click(move |_, _, cx| {
+            if let Some(code) = &code {
+                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+            }
+            cx.open_url(&url);
+        });
+    (what, button)
 }
 
 fn key_page(provider: &Provider, label: &'static str) -> Option<Button> {
