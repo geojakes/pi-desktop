@@ -9,8 +9,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use pi_session::{Group, Purpose, ago, groups};
-use pi_session_protocol::{SessionInfo, SessionList, Status};
+use pi_session::{Group, Message, Purpose, ago, groups};
+use pi_session_protocol::{Position, SessionInfo, SessionList, Status};
 
 use crate::card;
 use crate::view::AppView;
@@ -31,12 +31,23 @@ struct Renaming {
     input: Entity<InputState>,
 }
 
-/// Something that ends work or loses something.
+/// Something that is not done without a question: it ends work, loses
+/// something, or can surprise.
 #[derive(Clone)]
 pub enum Asking {
     Archive(SessionInfo),
     Delete(SessionInfo),
     RemoveFolder(String),
+    Fork(Box<Fork>),
+}
+
+/// A session that goes on from another one.
+#[derive(Clone)]
+pub struct Fork {
+    pub from: SessionInfo,
+    /// The message of the user before which it ends, and where that is. Or it
+    /// has the whole conversation.
+    pub before: Option<(Position, Message)>,
 }
 
 impl Sidebar {
@@ -303,7 +314,8 @@ impl AppView {
                 .accessibility_label("Session options")
                 .dropdown_menu(move |menu, _, _| {
                     let one = || session.clone();
-                    let (a, b, c) = (one(), one(), one());
+                    let (a, b, c, d) = (one(), one(), one(), one());
+                    let rests = !session.needs_input && session.status != Status::Working;
                     let archive = if session.archived {
                         item("Restore", &view, move |v, w, cx| v.restore(&a, None, w, cx))
                     } else {
@@ -312,6 +324,14 @@ impl AppView {
                     menu.item(item("Rename", &view, move |v, w, cx| {
                         v.start_renaming(&b, w, cx)
                     }))
+                    .when(!session.archived, |menu| {
+                        let fork = item("Fork…", &view, move |v, _, _| {
+                            let from = d.clone();
+                            let fork = Fork { from, before: None };
+                            v.sidebar.asking = Some(Asking::Fork(Box::new(fork)));
+                        });
+                        menu.item(fork.disabled(!rests))
+                    })
                     .item(archive)
                     .separator()
                     .item(
@@ -416,7 +436,24 @@ impl AppView {
                     .to_owned(),
                 "Remove",
             ),
+            Asking::Fork(fork) => {
+                let (question, what) = match &fork.before {
+                    Some(_) => (
+                        "Fork from this message?".to_owned(),
+                        "A new session gets everything before this message, and the message goes \
+                         into its prompt box. The conversation goes back.",
+                    ),
+                    None => (
+                        format!("Fork “{}”?", title(&fork.from)),
+                        "A new session gets the whole conversation.",
+                    ),
+                };
+                let files = "The files in the folder stay as they are now, and both sessions work \
+                             on them.";
+                (question, format!("{what} {files}"), "Fork")
+            }
         };
+        let is_loss = !matches!(asking, Asking::Fork(_));
         card::frame(cx)
             .id("asking")
             .child(card::title(&question))
@@ -427,7 +464,7 @@ impl AppView {
                     .child(
                         Button::new("asking-yes")
                             .label(yes)
-                            .danger()
+                            .map(|yes| if is_loss { yes.danger() } else { yes.primary() })
                             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     )
                     .child(

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{Context, Task, Window};
 use pi_session::{Changes, Drafts, Picture, Room, Update};
+use pi_session_protocol::Position;
 
 use crate::pictures::Thumbnail;
 use crate::prompt::PromptBox;
@@ -16,6 +17,8 @@ type Drawn = HashMap<*const u8, (Picture, Option<Thumbnail>)>;
 pub struct OpenSession {
     pub room: Room,
     pub folder: PathBuf,
+    /// The end of what a fork has from the original.
+    pub forked_at: Option<Position>,
     /// Of the files in the folder.
     pub changes: Changes,
     pub prompt: PromptBox,

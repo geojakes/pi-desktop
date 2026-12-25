@@ -301,6 +301,15 @@ pub fn pi_session_id(journal: &mut Journal) -> Result<String, JournalError> {
     Ok(id)
 }
 
+/// The file in `dir` where Pi keeps the conversation with this id. Pi makes it
+/// when the user sends the first message.
+pub fn pi_session_file(dir: &Path, id: &str) -> Option<PathBuf> {
+    let end = format!("_{id}.jsonl");
+    let mut files = std::fs::read_dir(dir).ok()?.flatten();
+    let file = files.find(|f| f.file_name().to_string_lossy().ends_with(&end));
+    file.map(|f| f.path())
+}
+
 /// Pi's arguments after `--mode rpc`: the guard, then where Pi keeps the
 /// conversation and its id.
 pub fn pi_args(guard: &Path, session: Option<(&Path, &str)>) -> Result<Vec<String>, String> {

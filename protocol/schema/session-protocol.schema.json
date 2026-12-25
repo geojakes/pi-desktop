@@ -830,6 +830,55 @@
         "provider": {
           "description": "The id of the model provider that Pi uses for the session. Not there before Pi has told.",
           "type": "string"
+        },
+        "forkedFrom": {
+          "$ref": "#/$defs/ForkedFrom"
+        }
+      }
+    },
+    "ForkedFrom": {
+      "description": "The session that this one began as a copy of. It may be gone.",
+      "type": "object",
+      "required": [
+        "session",
+        "at"
+      ],
+      "properties": {
+        "session": {
+          "description": "Its id.",
+          "type": "string"
+        },
+        "at": {
+          "description": "The last message in this session's journal that was copied. What comes after it is this session's own.",
+          "allOf": [
+            {
+              "$ref": "#/$defs/Position"
+            }
+          ]
+        }
+      }
+    },
+    "ForkSession": {
+      "description": "The body of `POST /sessions/{id}/fork`, which makes a session that goes on from the conversation of this one, and answers 201 with its SessionInfo. Neither changes the other after that. They work in the same folder, and its files stay as they are.",
+      "type": "object",
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "description": "As in CreateSession.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "before": {
+          "description": "The record with the `message_start` of a user's message. The new session has all that is before it. Without this, it has the whole conversation, for which Pi must have nothing to do: the host answers 409 `busy` otherwise.",
+          "allOf": [
+            {
+              "$ref": "#/$defs/Position"
+            }
+          ]
         }
       }
     },

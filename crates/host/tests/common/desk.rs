@@ -156,7 +156,12 @@ impl Talk {
     pub fn new(desk: &Desk, host: &Host) -> Self {
         let request = json!({"key": "k", "workspace": {"folder": desk.dir.join("project")}});
         let request: CreateSession = serde_json::from_value(request).unwrap();
-        let session = host.create(&request).unwrap().id.to_string();
+        let session = host.create(&request).unwrap().id;
+        Self::open(host, &session)
+    }
+
+    pub fn open(host: &Host, session: &str) -> Self {
+        let session = session.to_owned();
         let (tx, updates) = channel::<Update>();
         let client = SessionClient::connect(host.clone(), &session, "test", move |u| {
             let _ = tx.send(u);

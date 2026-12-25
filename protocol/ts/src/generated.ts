@@ -559,6 +559,7 @@ export interface SessionInfo {
    * The id of the model provider that Pi uses for the session. Not there before Pi has told.
    */
   provider?: string;
+  forkedFrom?: ForkedFrom;
 }
 /**
  * Where a session works. On a device: a folder. (A gateway will use an environment and its repositories instead.)
@@ -571,6 +572,22 @@ export interface Workspace {
    * An existing folder on the host, as an absolute path.
    */
   folder: string;
+}
+/**
+ * The session that this one began as a copy of. It may be gone.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ForkedFrom".
+ */
+export interface ForkedFrom {
+  /**
+   * Its id.
+   */
+  session: string;
+  /**
+   * The last message in this session's journal that was copied. What comes after it is this session's own.
+   */
+  at: Position;
 }
 /**
  * The answer to `GET /sessions`, and each message of the WebSocket at `GET /sessions/live`: all sessions, also archived ones, the most recently changed first. The WebSocket sends it on connecting and after changes, at most once a second. Each message is complete.
@@ -1236,6 +1253,22 @@ export interface McpFailedMessage {
      */
     message: string;
   };
+}
+/**
+ * The body of `POST /sessions/{id}/fork`, which makes a session that goes on from the conversation of this one, and answers 201 with its SessionInfo. Neither changes the other after that. They work in the same folder, and its files stay as they are.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ForkSession".
+ */
+export interface ForkSession {
+  /**
+   * As in CreateSession.
+   */
+  key: string;
+  /**
+   * The record with the `message_start` of a user's message. The new session has all that is before it. Without this, it has the whole conversation, for which Pi must have nothing to do: the host answers 409 `busy` otherwise.
+   */
+  before?: Position;
 }
 /**
  * The body of `POST /sessions/{id}/files`, which looks for files in the session's folder. The answer is FoundFiles.

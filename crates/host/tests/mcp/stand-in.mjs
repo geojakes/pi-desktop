@@ -115,7 +115,10 @@ if (mode === "stdio") {
   server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 }
 
-/** Calls the tool, or the one that the text names with its arguments, and then says what that gave. */
+/**
+ * Calls the tool, or the one that the text names with its arguments, and then says what that gave. Or says all that it
+ * was told, for `recite`.
+ */
 function model({ messages }, res) {
   const text = ({ content }) => (typeof content === "string" ? content : (content ?? []).map((c) => c.text ?? "").join(""));
   const last = messages.at(-1);
@@ -127,9 +130,11 @@ function model({ messages }, res) {
   const done = messages.filter((m) => m.role === "tool").length;
   const list = messages.map((m) => /^one by one (.*)$/s.exec(text(m))?.[1]).find(Boolean);
   const next = list && JSON.parse(list)[done];
+  const said = messages.filter((m) => m.role === "user").map(text);
   const delta =
     next ? { tool_calls: [call(next, done)] } :
     all ? { tool_calls: JSON.parse(all).map(call) } :
+    text(last) === "recite" ? { content: `You said: ${said.join(", ")}.` } :
     last.role === "tool"
       ? { content: `It said: ${text(last)}` }
       : tool

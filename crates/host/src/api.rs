@@ -221,6 +221,7 @@ impl Api {
             ("POST", ["sessions", id, "files"]) => {
                 ok(200, &manager.find_files(id, &parse(request)?)?)
             }
+            ("POST", ["sessions", id, "fork"]) => ok(201, &manager.fork(id, &parse(request)?)?),
             ("GET", ["sessions", id, "changes"]) => ok(200, &manager.changes(id)?),
             ("POST", ["sessions", id, "stop"]) => ok(200, &manager.stop(id)?),
             ("DELETE", ["sessions", id]) => {

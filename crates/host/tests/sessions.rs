@@ -1611,6 +1611,9 @@ fn sessions_from_before_titles_get_theirs() {
         "provider",
         "start_commit",
         "start_changes",
+        "forked_from",
+        "forked_epoch",
+        "forked_seq",
     ] {
         let sql = format!("ALTER TABLE sessions DROP COLUMN {column}");
         db.execute_batch(&sql).unwrap();

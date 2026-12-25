@@ -176,8 +176,8 @@ pub fn review(
 }
 
 impl Transcript {
-    /// What the steps of the session changed in files, the first one first.
-    pub fn changes(&self) -> Vec<FileChange> {
+    /// What the steps changed in files, from this item on.
+    pub fn changes(&self, from: usize) -> Vec<FileChange> {
         let done = |change: &&FileChange| {
             !matches!(change.kind, ChangeKind::Planned | ChangeKind::ToWrite)
         };
@@ -185,7 +185,7 @@ impl Transcript {
             TranscriptItem::Tool { change, .. } => change.as_ref().filter(done).cloned(),
             _ => None,
         };
-        self.items.iter().filter_map(change).collect()
+        self.items.iter().skip(from).filter_map(change).collect()
     }
 }
 

@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    ApiFailure, Changes, Drafts, Effect, Host, Left, ListClient, ListUpdate, Purpose, Reply, Room,
-    SessionClient, SignIns, Starter, Update, When, provider_name,
+    ApiFailure, Changes, Drafts, Effect, Host, Left, ListClient, ListUpdate, Message, Purpose,
+    Reply, Room, SessionClient, SignIns, Starter, Update, When, provider_name,
 };
-use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, Status, Workspace};
+use pi_session_protocol::{
+    ChangeSession, CreateSession, ForkSession, Position, SessionInfo, Status, Workspace,
+};
 
 use crate::card::{self, QuestionCard};
 use crate::dock;
@@ -24,7 +26,7 @@ use crate::prompt::{self, PromptBox, StopPi};
 use crate::providers::ProvidersScreen;
 use crate::review::ReviewScreen;
 use crate::rows::Rows;
-use crate::sidebar::{self, Asking, Sidebar};
+use crate::sidebar::{self, Asking, Fork, Sidebar};
 use crate::transcript::{is_shown, render_item, render_message};
 
 const NO_MODEL: &str = "Pi has no model that it can use yet. Connect a provider, then send your \
@@ -426,9 +428,51 @@ impl AppView {
             Some(Asking::RemoveFolder(folder)) => {
                 self.on_host(move |h| h.remove_folder(&folder), window, cx);
             }
+            Some(Asking::Fork(fork)) => self.fork(*fork, window, cx),
             None => {}
         }
         cx.notify();
+    }
+
+    /// Asks before the shown session is forked at a message of the user.
+    pub fn ask_to_fork(&mut self, before: (Position, Message)) {
+        let from = self.current_session();
+        if let Some(from) = from.and_then(|id| self.sidebar.session(id)).cloned() {
+            let before = Some(before);
+            self.sidebar.asking = Some(Asking::Fork(Box::new(Fork { from, before })));
+        }
+    }
+
+    /// Makes a session that goes on from another, and shows it.
+    fn fork(&mut self, fork: Fork, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host() else { return };
+        if self.making {
+            return;
+        }
+        self.made += 1;
+        let Ok(key) = format!("{}-{}", self.client, self.made).parse() else {
+            return;
+        };
+        self.making = true;
+        self.problem = None;
+        let (before, message) = fork.before.unzip();
+        self.in_background(
+            move || host.fork(&fork.from.id, &ForkSession { key, before }),
+            |view, made, window, cx| {
+                view.making = false;
+                match made {
+                    Ok(session) => {
+                        if let Some(message) = message {
+                            view.drafts.save(&session.id, message);
+                        }
+                        view.open(session, window, cx);
+                    }
+                    Err(e) => view.problem = Some(e.to_string()),
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn current_session(&self) -> Option<&String> {
@@ -494,6 +538,7 @@ impl AppView {
         self.session = Some(OpenSession {
             room: Room::new(id, client),
             folder: info.workspace.folder.as_str().into(),
+            forked_at: info.forked_from.map(|from| from.at),
             changes: Changes::default(),
             prompt,
             drafts: self.drafts.clone(),
@@ -641,7 +686,7 @@ impl AppView {
             None => {
                 let message = chat.sending().nth(i - chat.transcript.items.len());
                 row.opacity(0.6)
-                    .children(message.map(|m| render_message(m, session, cx.theme())))
+                    .children(message.map(|m| render_message(m, None, session, cx.theme())))
             }
         }
         .into_any_element()
@@ -763,6 +808,18 @@ impl AppView {
             (None, Some(folder)) => folder.display().to_string(),
             _ => "Pi Desktop".into(),
         };
+        // The original can be gone.
+        let original = info.and_then(|info| info.forked_from.as_ref());
+        let original = original.and_then(|from| self.sidebar.session(&from.session));
+        let original = original.cloned().map(|original| {
+            Button::new("original")
+                .label("Show the original")
+                .ghost()
+                .small()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open(original.clone(), window, cx);
+                }))
+        });
         let mut line = self.status_text();
         if let Some(folder) = &folder {
             line = format!("{line} · {}", folder.display());
@@ -790,6 +847,7 @@ impl AppView {
                             .child(line),
                     ),
             )
+            .children(original)
             .children(self.changes_button(cx))
     }
 
