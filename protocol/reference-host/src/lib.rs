@@ -24,6 +24,14 @@
 //!   Commands that would replace the session are refused. A command that
 //!   arrives while Pi is stopping, starting or restarting waits until Pi is
 //!   up; commands that wait keep their arrival order.
+//! - Pi gets one message (`prompt`, `steer`, `follow_up`) at a time: the next
+//!   one, `clear_queue` or `abort` waits until Pi has answered it, for at most
+//!   two seconds. An `abort` takes back the messages that wait here
+//!   (`withdrawn`). If Pi begins or queues a message after the abort, the host
+//!   clears the queue and aborts again, with ids `host-N`. `clear_queue` and
+//!   `abort` never start Pi. This small host reads the next command of a
+//!   connection only after the ack to the one before, so an abort takes back
+//!   only what other connections sent. pi-host reads on.
 //! - Pi's dialog requests become numbered `dialog` messages with host ids.
 //!   The first valid answer wins; every client then gets `dialogClosed`.
 //!   When Pi exits, open dialogs close with reason `piExited`. A dialog
@@ -40,7 +48,7 @@
 //!   a new epoch. The session counts as working, not idle, while Pi runs a
 //!   prompt or compacts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -120,8 +128,16 @@ struct State {
     agent_running: bool,
     /// Between compaction_start and compaction_end.
     compacting: bool,
+    /// How many `abort`s have come.
+    aborts: u64,
+    /// The last message that Pi got, if it has not answered it, and when.
+    unanswered_message: Option<(String, Instant)>,
+    /// All messages that it has not answered, and whether Pi got an `abort`
+    /// since.
+    unanswered_messages: Vec<(String, bool)>,
     /// Commands that Pi has not answered yet, by host id.
-    unanswered: HashSet<String>,
+    /// With the text and `seq` of those that are prompts.
+    unanswered: HashMap<String, Option<(String, u64)>>,
     /// Pi has not answered an `abort` yet.
     aborting: bool,
     /// A command arrived while the idle stop was in progress: start Pi again
@@ -171,7 +187,10 @@ impl Host {
                 epoch_starts: Vec::new(),
                 agent_running: false,
                 compacting: false,
-                unanswered: HashSet::new(),
+                aborts: 0,
+                unanswered_message: None,
+                unanswered_messages: Vec::new(),
+                unanswered: HashMap::new(),
                 aborting: false,
                 restart_after_stop: false,
                 next_ticket: 0,
@@ -247,7 +266,11 @@ impl Host {
     /// Gives `body` the next sequence number, journals it, and sends it to
     /// every client that has resumed. Must be called with the lock held, so
     /// every client sees the same order.
-    fn emit(&self, st: &mut State, body: (&str, Value)) -> (u64, String) {
+    fn emit(&self, st: &mut State, (name, body): (&str, Value)) -> (u64, String) {
+        self.emit_fields(st, serde_json::Map::from_iter([(name.to_owned(), body)]))
+    }
+
+    fn emit_fields(&self, st: &mut State, body: serde_json::Map<String, Value>) -> (u64, String) {
         st.seq += 1;
         if st.epoch_starts.last().is_none_or(|(e, _)| *e != st.epoch) {
             let start = (st.epoch, st.seq);
@@ -256,7 +279,7 @@ impl Host {
         let mut msg = serde_json::Map::new();
         msg.insert("epoch".into(), json!(st.epoch));
         msg.insert("seq".into(), json!(st.seq));
-        msg.insert(body.0.into(), body.1);
+        msg.extend(body);
         let line = proto::encode(&Value::Object(msg));
         st.journal.push((st.seq, line.clone()));
         st.subscribers.retain(|s| s.tx.send(line.clone()).is_ok());
@@ -299,6 +322,8 @@ impl Host {
             st.agent_running = false;
             st.compacting = false;
             st.unanswered.clear();
+            st.unanswered_message = None;
+            st.unanswered_messages.clear();
             st.aborting = false;
             if st.stopping {
                 st.stopping = false;
@@ -471,11 +496,21 @@ impl Host {
             });
             return;
         }
+        let mut handled = None;
+        let mut stop_again = false;
         if kind == "response"
             && let Some(id) = record["id"].as_str()
-            && st.unanswered.remove(id)
+            && let Some(prompt) = st.unanswered.remove(id)
         {
+            handled = prompt.filter(|_| record["data"]["disposition"] == "handled");
             st.last_activity = Instant::now();
+            st.unanswered_message.take_if(|(message, _)| message == id);
+            let mut messages = st.unanswered_messages.iter();
+            if let Some(i) = messages.position(|(m, _)| m == id) {
+                let (_, stopped) = st.unanswered_messages.remove(i);
+                let disposition = &record["data"]["disposition"];
+                stop_again = stopped && (disposition == "started" || disposition == "queued");
+            }
             if record["command"] == "abort" {
                 st.aborting = false;
             }
@@ -488,7 +523,22 @@ impl Host {
         if st.agent_running || st.compacting {
             self.set_status(&mut st, Status::Working);
         }
-        self.emit(&mut st, ("record", record));
+        let mut body = serde_json::Map::from_iter([("record".to_owned(), record)]);
+        if let Some((text, seq)) = handled {
+            body.insert("prompt".into(), json!({"text": text, "seq": seq}));
+        }
+        self.emit_fields(&mut st, body);
+        if stop_again {
+            for kind in ["clear_queue", "abort"] {
+                let id = format!("host-{}", st.next_command);
+                st.next_command += 1;
+                if self.write_to_pi(&mut st, &json!({"id": id, "type": kind})) {
+                    st.unanswered.insert(id, None);
+                }
+            }
+            st.aborting = true;
+            self.cancel_dialogs(&mut st, |_| Some("cancelled"));
+        }
         match kind {
             "agent_settled" => st.agent_running = false,
             "compaction_end" => st.compacting = false,
@@ -758,6 +808,15 @@ impl Host {
             }
         }
         st.keys.insert(slot.clone(), (None, now));
+        if command.kind() == "abort" {
+            st.aborts += 1;
+            if st.unanswered_message.is_some() {
+                // A dialog may be what keeps Pi from answering.
+                st.aborting = true;
+                self.cancel_dialogs(&mut st, |_| Some("cancelled"));
+            }
+        }
+        let aborts = st.aborts;
         let ticket = st.next_ticket;
         st.next_ticket += 1;
         while st.now_serving != ticket {
@@ -774,8 +833,24 @@ impl Host {
                 format!("{kind} is not allowed: it would replace the session under the host"),
             )
         } else {
-            st = self.wait_for_pi(st);
-            if st.pi_stdin.is_none() {
+            let is_message = matches!(&*kind, "prompt" | "steer" | "follow_up");
+            let is_stop = matches!(&*kind, "clear_queue" | "abort");
+            let withdrawn = |st: &State| is_message && st.aborts != aborts;
+            if !is_stop || st.want_running && !st.stopping {
+                st = self.wait_for_pi(st, withdrawn);
+            }
+            while (is_message || is_stop)
+                && !withdrawn(&st)
+                && let Some((_, at)) = &st.unanswered_message
+                && at.elapsed() < Duration::from_secs(2)
+            {
+                drop(st);
+                thread::sleep(Duration::from_millis(2));
+                st = self.lock();
+            }
+            if withdrawn(&st) {
+                refuse("withdrawn", "Pi was stopped before it got this".into())
+            } else if st.pi_stdin.is_none() || st.stopping {
                 refuse(
                     "unavailable",
                     format!("Pi is not running (status: {})", status_name(st.status)),
@@ -784,6 +859,9 @@ impl Host {
                 let id = format!("h-{}", st.next_command);
                 st.next_command += 1;
                 st.last_activity = Instant::now();
+                let prompt = command.fields().get("message").and_then(Value::as_str);
+                let prompt = prompt.filter(|_| kind == "prompt");
+                let prompt = prompt.map(|text| (text.to_owned(), st.seq));
                 let value = Value::Object(command.with_id(&id));
                 // Pi's answer can only be emitted once this function
                 // releases the lock, after the ack is on the client's
@@ -794,8 +872,17 @@ impl Host {
                 // it (or exit, which the client sees): acknowledge it rather
                 // than invite a retry that could run it twice.
                 if self.write_to_pi(&mut st, &value) {
-                    st.unanswered.insert(id);
-                    st.aborting |= kind == "abort";
+                    if is_message {
+                        st.unanswered_message = Some((id.clone(), Instant::now()));
+                        st.unanswered_messages.push((id.clone(), false));
+                    }
+                    if kind == "abort" {
+                        st.aborting = true;
+                        for (_, stopped) in &mut st.unanswered_messages {
+                            *stopped = true;
+                        }
+                    }
+                    st.unanswered.insert(id, prompt);
                     ack
                 } else {
                     refuse("unavailable", "could not write to Pi".into())
@@ -820,11 +907,16 @@ impl Host {
     /// Makes sure Pi is up for a command: starts it again if it was stopped
     /// or had failed, and waits while it stops, starts or restarts. Returns
     /// with Pi's stdin set, or after ten seconds without it.
-    fn wait_for_pi<'a>(&'a self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    /// Also returns once the command is `withdrawn`.
+    fn wait_for_pi<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, State>,
+        withdrawn: impl Fn(&State) -> bool,
+    ) -> MutexGuard<'a, State> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut started = false;
         loop {
-            if st.pi_stdin.is_some() && !st.stopping {
+            if withdrawn(&st) || st.pi_stdin.is_some() && !st.stopping {
                 return st;
             }
             if st.stopping {

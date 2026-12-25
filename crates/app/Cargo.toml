@@ -16,3 +16,6 @@ pi-session-protocol = { path = "../../protocol/rust" }
 gpui-kit = "1.0.0"
 futures = "0.3"
 serde_json.workspace = true
+base64 = "0.22"
+# The version and formats that gpui already brings.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }

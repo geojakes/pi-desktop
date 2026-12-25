@@ -11,6 +11,9 @@
 //! and starts a separate host for them, without a launch agent.
 
 mod card;
+mod open;
+mod pictures;
+mod prompt;
 mod sidebar;
 mod transcript;
 mod view;
@@ -18,7 +21,7 @@ mod view;
 use std::path::PathBuf;
 
 use gpui_kit::*;
-use pi_session::Starter;
+use pi_session::{Drafts, Starter};
 
 const LAUNCH_AGENT: &str = "dev.pi-desktop.host";
 
@@ -26,11 +29,19 @@ fn main() {
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let folder = folder.map(|f| f.canonicalize().unwrap_or(f));
     let starter = starter();
+    let drafts = Drafts::new(starter.home.join("drafts"));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            prompt::init(cx);
+            let unsaved = drafts.clone();
+            cx.on_app_quit(move |_| {
+                unsaved.flush();
+                async {}
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -46,7 +57,7 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| view::AppView::new(starter, folder, window, cx))
+                cx.new(|cx| view::AppView::new(starter, drafts, folder, window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

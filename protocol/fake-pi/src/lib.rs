@@ -60,6 +60,23 @@ pub const RECORDINGS: &[(&str, &str)] = &[
         include_str!("../../recordings/user-bash.jsonl"),
     ),
     ("steer", include_str!("../../recordings/steer.jsonl")),
+    (
+        "queue-remove",
+        include_str!("../../recordings/queue-remove.jsonl"),
+    ),
+    (
+        "queue-stop",
+        include_str!("../../recordings/queue-stop.jsonl"),
+    ),
+    (
+        "queue-together",
+        include_str!("../../recordings/queue-together.jsonl"),
+    ),
+    (
+        "stop-early",
+        include_str!("../../recordings/stop-early.jsonl"),
+    ),
+    ("controls", include_str!("../../recordings/controls.jsonl")),
 ];
 
 /// The status key under which pi-host's guard extension reports that Pi has
@@ -372,12 +389,20 @@ mod tests {
             );
             let segs = r.segments();
             assert!(!segs.is_empty());
-            // The first segment answers a prompt with a response record.
-            let first_out = segs[0].output.iter().find_map(|(_, o)| match o {
-                Output::Record(r) => Some(r.clone()),
+            // Before anything else, Pi answers a command. In `stop-early`,
+            // that is not the first one.
+            let mut records = segs.iter().flat_map(|s| &s.output);
+            let first_out = records.find_map(|(_, o)| match o {
+                Output::Record(r) if r["type"] != "queue_update" => Some(r),
                 _ => None,
             });
             assert_eq!(first_out.unwrap()["type"], "response", "{name}");
+            let id = &segs[0].command["id"];
+            let answered = r
+                .entries
+                .iter()
+                .any(|e| matches!(e, Entry::Out { record, .. } if record["id"] == *id));
+            assert!(answered, "{name}");
         }
     }
 

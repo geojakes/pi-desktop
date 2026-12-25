@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use host_conformance::scratch_dir;
 use pi_session::{
-    ApiFailure, AssistantBlock, Chat, Connection, Host, ListClient, ListUpdate, Reply,
-    SessionClient, Starter, ToolStatus, TranscriptItem, Update,
+    ApiFailure, AssistantBlock, Chat, Connection, Controls, Host, Left, ListClient, ListUpdate,
+    Message, Picture, Reply, Room, SessionClient, Starter, ToolStatus, TranscriptItem, Update,
+    When,
 };
 use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, SessionList, Status};
 use serde_json::json;
@@ -155,11 +156,20 @@ fn alive(pid: &str) -> bool {
 
 /// A window on a session, as the app has one.
 struct Window {
-    client: SessionClient,
+    room: Room,
     updates: Receiver<Update>,
-    chat: Chat,
     /// The numbered messages since the last reset, as JSON.
     seen: Vec<serde_json::Value>,
+    /// What the user got back.
+    back: Message,
+    /// The draft that the app has on disk, with `back` in the box.
+    saved: Message,
+}
+
+impl AsRef<Room> for Window {
+    fn as_ref(&self) -> &Room {
+        &self.room
+    }
 }
 
 impl Window {
@@ -169,33 +179,70 @@ impl Window {
             let _ = tx.send(u);
         });
         Self {
-            client,
+            room: Room::new(session.id.to_string(), client),
             updates,
-            chat: Chat::new(),
             seen: Vec::new(),
+            back: Message::default(),
+            saved: Message::default(),
         }
     }
 
     fn until(&mut self, what: &str, done: impl Fn(&Chat) -> bool) {
         let deadline = Instant::now() + PATIENCE;
-        while !done(&self.chat) {
+        while !done(&self.room.chat) {
             let left = deadline.saturating_duration_since(Instant::now());
             let update = self
                 .updates
                 .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("timed out waiting: {what}\n{:#?}", self.chat));
+                .unwrap_or_else(|_| panic!("timed out waiting: {what}\n{:#?}", self.room.chat));
             match &update {
                 Update::Reset => self.seen.clear(),
                 Update::Message(m) => self.seen.push(serde_json::to_value(m).unwrap()),
                 _ => {}
             }
-            self.chat.apply(update);
+            let outcome = self.room.apply([update]);
+            self.back.add(outcome.back);
+            let draft = self.room.draft(self.back.clone());
+            if outcome.draft_changed {
+                self.saved = draft;
+            } else {
+                assert_eq!(self.saved, draft, "the app has to hear of this");
+            }
         }
     }
 
     fn prompt(&mut self, text: &str) {
-        let key = self.client.send(json!({"type": "prompt", "message": text}));
-        self.chat.prompt_sent(key, text.into());
+        self.send(text.into(), When::Soon);
+    }
+
+    fn send(&mut self, message: Message, when: When) {
+        self.room.send(message, when);
+        self.saved = self.room.draft(self.back.clone());
+    }
+
+    /// Asks Pi something and waits for the answer.
+    fn command(&mut self, command: serde_json::Value, answered: impl Fn(&Controls) -> bool) {
+        let what = command.to_string();
+        self.room.client.send(command);
+        self.until(&what, |c| answered(&c.controls));
+    }
+
+    fn start_a_tool(&mut self) {
+        self.until("loaded", |c| c.loaded);
+        self.prompt("What is in this folder?");
+        self.until("a tool runs", |c| {
+            matches!(c.transcript.items.last(), Some(TranscriptItem::Tool { .. }))
+        });
+    }
+
+    /// Has Pi run a tool, with a message to steer it and one for later.
+    fn fill_the_queue(&mut self) {
+        self.start_a_tool();
+        self.prompt("Skip the src folder");
+        self.send("Then read the README".into(), When::Later);
+        self.until("both are in the queue", |c| {
+            c.sending().next().is_none() && c.queue.messages().count() == 2
+        });
     }
 
     /// Sends a prompt and waits until Pi is done.
@@ -216,13 +263,15 @@ impl Window {
     }
 
     fn confirm(&mut self, yes: bool) {
-        let id = self.chat.questions[0].dialog.id.clone();
+        let id = self.room.chat.questions[0].dialog.id.clone();
         let reply = if yes { Reply::Yes } else { Reply::No };
-        self.client.answer(self.chat.reply(&id, &reply).unwrap());
+        self.room
+            .client
+            .answer(self.room.chat.reply(&id, &reply).unwrap());
     }
 
     fn has(&self, f: impl Fn(&TranscriptItem) -> bool) -> bool {
-        self.chat.transcript.items.iter().any(f)
+        self.room.chat.transcript.items.iter().any(f)
     }
 }
 
@@ -260,7 +309,7 @@ fn quitting_the_app_leaves_the_session_running() {
         lasting(&w.seen)[..lasting(&journaled).len()],
         lasting(&journaled)
     );
-    let items = &w.chat.transcript.items;
+    let items = &w.room.chat.transcript.items;
     assert_eq!(items[0], TranscriptItem::User("list the files here".into()));
     assert!(w.has(
         |i| matches!(i, TranscriptItem::Tool { name, status: ToolStatus::Done, output, .. }
@@ -278,6 +327,212 @@ fn quitting_the_app_leaves_the_session_running() {
     let args = &desk.pis("app")[0];
     let own = format!("sessions/{}/pi", *session.id);
     assert!(args.contains("--session-dir") && args.contains(&own));
+}
+
+#[test]
+fn one_message_can_leave_the_queue() {
+    let desk = Desk::new(&[("app", "queue-remove 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.fill_the_queue();
+    let gone = w.room.chat.queue.messages().next().unwrap();
+    assert_eq!(gone.text, "Skip the src folder");
+    w.room.unqueue(gone);
+    w.until("Pi is done", |c| c.status == Status::Idle);
+    let users = w.room.chat.transcript.items.iter().filter_map(|i| match i {
+        TranscriptItem::User(m) => Some(&*m.text),
+        _ => None,
+    });
+    let users: Vec<_> = users.collect();
+    assert_eq!(users, ["What is in this folder?", "Then read the README"]);
+    assert!(w.room.chat.is_settled() && w.back.is_empty());
+}
+
+#[test]
+fn stop_gives_the_queue_back() {
+    let desk = Desk::new(&[("app", "queue-stop 1")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.fill_the_queue();
+    let mut left = Left::default();
+    left.add(w);
+    let mut w = left.take(&session.id).expect("its queue can come back");
+    w.room.stop();
+    w.until("Pi has stopped", |c| {
+        c.status == Status::Idle && c.is_settled()
+    });
+    assert_eq!(w.back.text, "Skip the src folder\n\nThen read the README");
+    assert_eq!(w.prompts(), 1);
+    assert!(w.has(|i| is_notice(i, "Stopped.")));
+}
+
+/// Real Pi queues both before it answers either.
+#[test]
+fn two_messages_sent_together_keep_their_own_texts() {
+    let desk = Desk::new(&[("app", "queue-together 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.start_a_tool();
+    w.prompt("Skip the src folder");
+    w.prompt("Then read the README");
+    w.until("both are in the queue", |c| c.sending().next().is_none());
+    w.room.stop();
+    w.until("Pi has stopped", |c| {
+        c.status == Status::Idle && c.is_settled()
+    });
+    assert_eq!(w.back.text, "Skip the src folder\n\nThen read the README");
+}
+
+#[test]
+fn stop_takes_back_a_prompt_that_waits_for_pi() {
+    // Pi takes a second to exit, and the prompt waits for the next one.
+    let desk = Desk::new(&[("app", "chat 0 1000")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.ask("Say hello");
+    host.stop(&app.id).unwrap();
+    w.prompt("Say hello");
+    w.prompt("and goodbye");
+    std::thread::sleep(Duration::from_millis(200));
+    w.room.stop();
+    w.until("it is back", |c| c.is_settled());
+    assert_eq!(w.back.text, "Say hello\n\nand goodbye");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(w.prompts(), 1);
+    assert!(!w.has(|i| is_notice(i, "did not reach Pi")));
+}
+
+/// Pi would refuse it.
+#[test]
+fn nothing_can_be_sent_while_pi_compacts() {
+    let desk = Desk::new(&[("app", "compaction 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.until("loaded", |c| c.loaded);
+    assert!(w.room.can_send());
+    w.room.client.send(json!({"type": "compact"}));
+    w.until("Pi compacts", |c| c.is_compacting());
+    assert!(!w.room.can_send());
+    w.until("Pi is done", |c| c.status == Status::Idle);
+    assert!(w.room.can_send());
+}
+
+/// The queue is only in Pi's memory.
+#[test]
+fn a_queue_comes_back_when_pi_dies() {
+    let desk = Desk::new(&[("app", "queue-stop 1")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.fill_the_queue();
+    kill("-KILL", &desk.pi_pid("app", 0));
+    w.until("Pi is back", |c| {
+        c.status == Status::Idle && c.queue.is_empty()
+    });
+    assert_eq!(w.back.text, "Skip the src folder\n\nThen read the README");
+    // Whoever opens the session later reads what Pi did not.
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    assert!(w.has(|i| is_notice(i, "Then read the README")) && w.back.is_empty());
+}
+
+/// The user sends something and goes to another session at once.
+#[test]
+fn what_a_left_session_sent_is_not_lost() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    let mut left = Left::default();
+
+    let pid = desk.host_pid();
+    kill("-STOP", &pid);
+    w.prompt("Say hello");
+    let draft = |w: &Window| w.room.draft("and then".into()).text;
+    assert_eq!(draft(&w), "Say hello\n\nand then", "if the app dies now");
+    left.add(w);
+    kill("-CONT", &pid);
+    let w = left.get_mut(&app.id).expect("kept until it has arrived");
+    w.until("Pi is done", |c| !c.is_working());
+    assert_eq!((draft(w), w.prompts()), ("and then".into(), 1));
+    assert!(w.back.is_empty());
+    left.let_go();
+    assert!(left.get_mut(&app.id).is_none(), "nothing to wait for");
+
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    host.change(&app.id, &archive(true)).unwrap();
+    w.prompt("Say hello");
+    left.add(w);
+    let w = left.get_mut(&app.id).unwrap();
+    w.until("refused", |c| !c.is_working());
+    assert_eq!(w.back.text, "Say hello");
+}
+
+#[test]
+fn model_level_commands_and_pictures() {
+    let desk = Desk::new(&[("app", "controls 1")]);
+    let host = desk.host();
+    let session = desk.create(&host, "app");
+    let mut w = Window::open(&host, &session);
+    w.until("loaded", |c| c.loaded);
+    let ask = |what: &str| json!({"type": what});
+    w.command(ask("get_state"), |c| c.model.is_some());
+    assert_eq!(w.room.chat.controls.model.as_ref().unwrap().id, "mock-1");
+    w.command(ask("get_available_models"), |c| c.models.is_some());
+    w.room.ask("get_available_thinking_levels");
+    w.until("the levels", |c| c.controls.levels.is_some());
+    w.command(ask("get_commands"), |c| c.commands.is_some());
+    let commands = w.room.chat.controls.commands.clone().unwrap();
+    assert_eq!((commands.len(), &*commands[0].name), (3, "ask"));
+    let model = w.room.chat.controls.models.as_ref().unwrap()[1].clone();
+    let set = json!({"type": "set_model", "provider": model.provider, "modelId": model.id});
+    w.room.set(set);
+    w.until("the model", |c| c.controls.model.as_ref() == Some(&model));
+    let level = json!({"type": "set_thinking_level", "level": "high"});
+    w.command(level, |c| c.level.as_deref() == Some("high"));
+    w.room.ask("get_available_thinking_levels");
+    w.until("the levels", |c| c.controls.levels.is_some());
+    assert_eq!(w.room.chat.controls.levels.as_ref().unwrap().len(), 5);
+    let picture = Picture {
+        mime: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    };
+    let message = Message {
+        text: "What is this?".into(),
+        pictures: vec![picture],
+    };
+    w.send(message, When::Soon);
+    w.until("Pi is done", |c| !c.is_working());
+    assert!(w.has(|i| matches!(i, TranscriptItem::User(m) if m.pictures.len() == 1)));
+
+    // Another window gets the same without asking, and not what is outdated.
+    let mut late = Window::open(&host, &session);
+    late.until("loaded", |c| c.loaded);
+    let (a, b) = (&w.room.chat.controls, &late.room.chat.controls);
+    assert_eq!((&a.model, &a.level), (&b.model, &b.level));
+    assert_eq!((&a.models, &a.levels), (&b.models, &b.levels));
+    let levels = |m: &&serde_json::Value| m["record"]["command"] == "get_available_thinking_levels";
+    assert_eq!(w.seen.iter().filter(levels).count(), 2);
+    assert_eq!(late.seen.iter().filter(levels).count(), 1);
+
+    // The lists are those of one Pi. The next one is asked again, once.
+    host.stop(&session.id).unwrap();
+    w.until("stopped", |c| c.controls.models.is_none());
+    for _ in 0..2 {
+        w.seen.clear();
+        w.room.ask("get_available_models");
+        w.room.ask("get_available_models");
+        w.until("the models", |c| c.controls.models.is_some());
+        w.ask("What is this?");
+        let models = |m: &&serde_json::Value| m["record"]["command"] == "get_available_models";
+        assert_eq!(w.seen.iter().filter(models).count(), 1);
+        host.stop(&session.id).unwrap();
+        w.until("stopped", |c| c.controls.models.is_none());
+    }
 }
 
 #[test]
@@ -299,8 +554,8 @@ fn a_window_survives_the_death_of_the_host() {
         c.connection == Connection::Live && c.status == Status::Stopped
     });
     assert_ne!(desk.host_pid(), dead);
-    assert!(!w.chat.is_working());
-    assert!(w.has(|i| is_notice(i, "interrupted")), "{:#?}", w.chat);
+    assert!(!w.room.chat.is_working());
+    assert!(w.has(|i| is_notice(i, "interrupted")), "{:#?}", w.room.chat);
     wait_until("the old Pi is gone", || {
         !alive(desk.pis("app")[0].split(' ').next().unwrap())
     });
@@ -355,7 +610,7 @@ fn a_question_waits_for_the_next_window() {
 
     let mut w = Window::open(&host, &session);
     w.until("the question", |c| c.loaded && !c.questions.is_empty());
-    assert_eq!(w.chat.questions.len(), 1);
+    assert_eq!(w.room.chat.questions.len(), 1);
     w.confirm(true);
     w.until("Pi is done", |c| c.status == Status::Idle);
     assert!(w.has(
@@ -527,7 +782,7 @@ fn a_session_says_why_pi_does_not_run() {
     w.prompt("Say hello");
     w.until("refused", |c| !c.is_working());
     assert!(w.has(|i| is_notice(i, "is not there any more")));
-    assert_eq!(w.chat.status, Status::Stopped);
+    assert_eq!(w.room.chat.status, Status::Stopped);
     assert_eq!(w.prompts(), 1);
     assert!(host.list().unwrap().folders[0].missing);
 
@@ -542,7 +797,7 @@ fn a_session_says_why_pi_does_not_run() {
     assert!(
         w.has(|i| is_notice(i, "Extension x is broken")),
         "{:#?}",
-        w.chat
+        w.room.chat
     );
     let check = host.pi(true).unwrap();
     assert!(!check.ok && check.problem.is_some());
@@ -761,8 +1016,8 @@ fn an_update_waits_for_a_question_and_for_a_command() {
         "title": "Tidy up?", "message": ""});
     let records = [
         json!({"recording": 1, "scenario": "later", "pi": "1.10.0", "description": ""}),
-        json!({"t": 0, "in": {"id": "r-1", "type": "get_state"}}),
-        json!({"t": 1, "out": {"id": "r-1", "type": "response", "command": "get_state", "success": true}}),
+        json!({"t": 0, "in": {"id": "r-1", "type": "get_session_stats"}}),
+        json!({"t": 1, "out": {"id": "r-1", "type": "response", "command": "get_session_stats", "success": true}}),
         json!({"t": 2, "out": question}),
         json!({"t": 3, "in": {"type": "extension_ui_response", "id": "q", "confirmed": true}}),
     ];
@@ -775,9 +1030,9 @@ fn an_update_waits_for_a_question_and_for_a_command() {
     let first = desk.host_pid();
     let mut w = Window::open(&host, &desk.create(&host, "ask"));
     w.until("loaded", |c| c.loaded);
-    w.client.send(json!({"type": "get_state"}));
+    w.room.client.send(json!({"type": "get_session_stats"}));
     w.until("the question", |c| !c.questions.is_empty());
-    assert_eq!(w.chat.status, Status::Idle);
+    assert_eq!(w.room.chat.status, Status::Idle);
     Host::start(updated.clone()).unwrap();
     assert_eq!(desk.host_pid(), first, "a question is open");
     w.confirm(true);
@@ -785,7 +1040,8 @@ fn an_update_waits_for_a_question_and_for_a_command() {
 
     let mut b = Window::open(&host, &desk.create(&host, "bash"));
     b.until("loaded", |c| c.loaded && c.status == Status::Idle);
-    b.client
+    b.room
+        .client
         .send(json!({"type": "bash", "command": "sleep 1; echo finished"}));
     let sent = Instant::now();
     while !matches!(
@@ -984,9 +1240,11 @@ fn what_a_window_shows_of_real_sessions() {
     let mut w = open("select");
     w.prompt("Clean the build");
     w.until("a question", |c| !c.questions.is_empty());
-    let dialog = w.chat.questions[0].dialog.clone();
+    let dialog = w.room.chat.questions[0].dialog.clone();
     let choice = Reply::Value(dialog.options[0].clone());
-    w.client.answer(w.chat.reply(&dialog.id, &choice).unwrap());
+    w.room
+        .client
+        .answer(w.room.chat.reply(&dialog.id, &choice).unwrap());
     w.until("Pi is done", |c| {
         assert_ne!(c.status, Status::Restarting, "Fake Pi refused the answer");
         !c.is_working()
@@ -995,9 +1253,9 @@ fn what_a_window_shows_of_real_sessions() {
     let mut w = open("abort");
     w.prompt("Write a long essay");
     w.until("Pi writes", |c| c.transcript.items.len() > 1);
-    w.client.send(json!({"type": "abort"}));
+    w.room.client.send(json!({"type": "abort"}));
     w.until("Pi has stopped", |c| !c.is_working());
-    let notices = w.chat.transcript.items.iter();
+    let notices = w.room.chat.transcript.items.iter();
     let notices = notices.filter(|i| matches!(i, TranscriptItem::Notice(_)));
     assert_eq!(
         notices.collect::<Vec<_>>(),
@@ -1020,8 +1278,8 @@ fn what_a_window_shows_of_real_sessions() {
     let mut w = open("lines");
     w.prompt("x");
     w.until("the text", |c| !c.transcript.items.is_empty());
-    let TranscriptItem::Assistant { blocks, .. } = &w.chat.transcript.items[0] else {
-        panic!("{:#?}", w.chat.transcript.items);
+    let TranscriptItem::Assistant { blocks, .. } = &w.room.chat.transcript.items[0] else {
+        panic!("{:#?}", w.room.chat.transcript.items);
     };
     assert_eq!(blocks, &[AssistantBlock::Text(text.into())]);
 }
@@ -1211,7 +1469,7 @@ fn a_turn_can_be_stopped_when_the_folder_is_gone() {
     w.prompt("Write a long essay");
     w.until("Pi writes", |c| c.transcript.items.len() > 1);
     std::fs::rename(desk.dir.join("app"), desk.dir.join("moved")).unwrap();
-    w.client.send(json!({"type": "abort"}));
+    w.room.client.send(json!({"type": "abort"}));
     w.until("Pi has stopped", |c| !c.is_working());
     assert!(w.has(|i| is_notice(i, "Stopped.")));
     assert!(!w.has(|i| is_notice(i, "is not there any more")));
@@ -1327,7 +1585,7 @@ fn a_busy_pi_goes_once_it_is_done_with_the_old_trust_answer() {
     w.until("the question", |c| !c.questions.is_empty());
     host.trust_folder(&app.workspace.folder, false).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(w.chat.questions.len(), 1);
+    assert_eq!(w.room.chat.questions.len(), 1);
     w.confirm(true);
     w.until("done", |c| c.status == Status::Idle);
     // Nobody has to send anything for that.
@@ -1369,8 +1627,8 @@ fn an_answer_is_kept_but_never_typed_text() {
     let answer = |id: &str, key: &str, value: serde_json::Value| json!({"type": "extension_ui_response", "id": id, key: value});
     let mut records = vec![
         json!({"recording": 1, "scenario": "ask", "pi": "1.10.0", "description": ""}),
-        json!({"t": 0, "in": {"id": "r-1", "type": "get_state"}}),
-        json!({"t": 0, "out": {"id": "r-1", "type": "response", "command": "get_state", "success": true}}),
+        json!({"t": 0, "in": {"id": "r-1", "type": "get_session_stats"}}),
+        json!({"t": 0, "out": {"id": "r-1", "type": "response", "command": "get_session_stats", "success": true}}),
     ];
     let secret = "hunter2-typed-secret";
     let asked = [
@@ -1416,11 +1674,11 @@ fn an_answer_is_kept_but_never_typed_text() {
     let app = desk.create(&host, "app");
     let mut w = Window::open(&host, &app);
     w.until("loaded", |c| c.loaded);
-    w.client.send(json!({"type": "get_state"}));
+    w.room.client.send(json!({"type": "get_session_stats"}));
     for (.., reply, _) in &asked {
         w.until("a question", |c| !c.questions.is_empty());
-        let id = w.chat.questions[0].dialog.id.clone();
-        w.client.answer(w.chat.reply(&id, reply).unwrap());
+        let id = w.room.chat.questions[0].dialog.id.clone();
+        w.room.client.answer(w.room.chat.reply(&id, reply).unwrap());
         w.until("it is answered", |c| {
             c.questions.iter().all(|q| q.dialog.id != id)
         });
@@ -1428,10 +1686,16 @@ fn an_answer_is_kept_but_never_typed_text() {
     // What a window sees that opens later.
     let mut late = Window::open(&host, &app);
     late.until("loaded", |c| c.loaded);
-    let outcomes = late.chat.transcript.items.iter().filter_map(|i| match i {
-        TranscriptItem::Question { outcome, .. } => outcome.as_deref(),
-        _ => None,
-    });
+    let outcomes = late
+        .room
+        .chat
+        .transcript
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::Question { outcome, .. } => outcome.as_deref(),
+            _ => None,
+        });
     let expected: Vec<&str> = asked.iter().map(|a| a.4).collect();
     assert_eq!(outcomes.collect::<Vec<_>>(), expected);
 

@@ -10,7 +10,7 @@ use pi_session_wire as wire;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::Chat;
+use crate::{Chat, Todo};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -296,7 +296,8 @@ fn a_prompt_that_died_with_the_host_comes_back() {
     chat.prompt_sent(play.client.send(prompt), "hi".into());
     let updates = play.expect(&["lost", "connected", "message", "caught up", "accepted"]);
     let back: Vec<_> = updates.into_iter().map(|u| chat.apply(u)).collect();
-    assert_eq!(back, [None, None, None, None, Some("hi".into())]);
+    let hi = Todo::GiveBack("hi".into());
+    assert_eq!(back, [vec![], vec![], vec![], vec![], vec![hi]]);
     assert!(!chat.is_working());
 }
 

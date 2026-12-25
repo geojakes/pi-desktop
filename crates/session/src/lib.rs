@@ -6,6 +6,9 @@
 //! - [`SessionClient`] stays connected to one session. It resumes where it
 //!   was after a lost connection, and never delivers a command twice.
 //! - [`Chat`] turns what the client delivers into what a window shows.
+//! - [`Room`] is the two together, with the rules for what the user has sent.
+//!   [`Left`] holds the sessions that they have gone away from.
+//! - [`Drafts`] keeps what they have not sent.
 //!
 //! No UI code, so all of it is tested against pi-host and Fake Pi.
 
@@ -13,14 +16,24 @@
 
 mod chat;
 mod client;
+mod controls;
+mod drafts;
 mod events;
 mod host;
 mod list;
+mod message;
+mod room;
+mod sent;
 mod transcript;
 
-pub use chat::{Chat, Connection, Question, Reply};
+pub use chat::{Chat, Connection, Question, Reply, Todo};
 pub use client::{SessionClient, Update};
+pub use controls::{Controls, Model, SlashCommand};
+pub use drafts::Drafts;
 pub use events::{AssistantEvent, Event};
 pub use host::{ApiFailure, Host, Starter};
 pub use list::{Group, ListClient, ListUpdate, ago, groups};
+pub use message::{Message, Picture, When};
+pub use room::{Left, Outcome, Room};
+pub use sent::{Queue, Queued};
 pub use transcript::{AssistantBlock, ToolStatus, Transcript, TranscriptItem};

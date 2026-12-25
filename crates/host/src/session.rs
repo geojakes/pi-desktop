@@ -9,7 +9,7 @@
 //! The behaviour is described in `protocol/schema` and checked by the
 //! conformance suite.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
@@ -31,10 +31,27 @@ use crate::process;
 
 pub const HOST_NAME: &str = concat!("pi-host ", env!("CARGO_PKG_VERSION"));
 
+/// Commands that only ask Pi something. The journal keeps the newest answer to
+/// each. The list of models alone can take 100 KB.
+const QUESTIONS: &[&str] = &[
+    "get_available_models",
+    "get_available_thinking_levels",
+    "get_commands",
+    "get_state",
+];
 /// How long Pi gets to exit after its stdin closes.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long a command waits for Pi to start.
 const START_WAIT: Duration = Duration::from_secs(30);
+/// Commands that bring Pi a message of the user.
+const MESSAGES: &[&str] = &["prompt", "steer", "follow_up"];
+/// How long Pi gets to answer a message before it gets the next one, or is told
+/// to stop. Pi works on what it reads side by side, so without this it could
+/// stop first and then begin. It answers an extension's command only once that
+/// is done, which can take minutes: the user can say more during that time.
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// The ids of commands that no client sent begin with this.
+const HOSTS_OWN: &str = "host-";
 /// How long Pi may leave a full stdin pipe unread before it counts as hung.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// Unexpected exits count toward the restart limit for this long.
@@ -143,6 +160,58 @@ struct Client {
     closing: bool,
 }
 
+/// A command that Pi has not answered.
+struct Unanswered {
+    kind: String,
+    prompt: Option<SentPrompt>,
+    /// Pi was told to stop after it got this message. If it still begins with
+    /// it, it is told again.
+    stopped: bool,
+}
+
+impl Unanswered {
+    fn new(kind: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            prompt: None,
+            stopped: false,
+        }
+    }
+
+    fn is_message(&self) -> bool {
+        MESSAGES.contains(&&*self.kind)
+    }
+}
+
+/// A prompt that Pi got.
+struct SentPrompt {
+    text: String,
+    /// The number of the last message before it.
+    seq: u64,
+}
+
+/// A command that Pi has not got.
+struct Waiting {
+    /// Who gets the ack: more than one connection after a retry.
+    conns: Vec<u64>,
+    client: String,
+    key: String,
+    command: PiCommand,
+    /// `State::stops` when it came.
+    stops: u64,
+    /// When it became the next one.
+    first_since: Option<Instant>,
+    /// Pi was started for it.
+    asked: bool,
+}
+
+/// What to do with the next command.
+enum Step {
+    Wait(Duration),
+    Deliver,
+    Refuse(&'static str, String),
+}
+
 struct State {
     journal: Journal,
     epoch: u64,
@@ -163,8 +232,11 @@ struct State {
     turn_start: Option<u64>,
     compacting: bool,
     /// Commands that Pi has not answered yet, by host id.
-    unanswered: HashSet<String>,
-    /// Pi has an `abort` that it has not answered, which it does after the
+    unanswered: HashMap<String, Unanswered>,
+    /// The last message that Pi got, if it has not answered it, and when it
+    /// got it.
+    unanswered_message: Option<(String, Instant)>,
+    /// There is an `abort` that Pi has not answered, which it does after the
     /// turn has settled. Until then every dialog is cancelled, also new
     /// ones, so that nothing keeps the turn alive.
     aborting: bool,
@@ -193,11 +265,8 @@ struct State {
     /// Set when the journal cannot be written. Nothing may be sent that is
     /// not journaled, so the session ends.
     broken: Option<String>,
-    /// Commands reach Pi in arrival order, also when several wait for it.
-    next_ticket: u64,
-    now_serving: u64,
-    /// Keys whose first command has no ack yet.
-    in_flight: HashSet<(String, String)>,
+    /// In the order in which Pi gets them.
+    waiting: VecDeque<Waiting>,
 }
 
 pub struct Session {
@@ -241,7 +310,8 @@ impl Session {
                 pi: None,
                 turn_start: None,
                 compacting: false,
-                unanswered: HashSet::new(),
+                unanswered: HashMap::new(),
+                unanswered_message: None,
                 aborting: false,
                 last_activity: Instant::now(),
                 crashes: Vec::new(),
@@ -255,9 +325,7 @@ impl Session {
                 finished: false,
                 listening_to: None,
                 broken: None,
-                next_ticket: 0,
-                now_serving: 0,
-                in_flight: HashSet::new(),
+                waiting: VecDeque::new(),
             }),
             changed: Condvar::new(),
         });
@@ -282,6 +350,8 @@ impl Session {
         });
         let s = session.clone();
         spawn("idle", move || s.watch_idle());
+        let s = session.clone();
+        spawn("commands", move || s.pass_on_commands());
         Ok(session)
     }
 
@@ -433,6 +503,7 @@ impl Session {
             st.turn_start = None;
             st.compacting = false;
             st.unanswered.clear();
+            st.unanswered_message = None;
             st.aborting = false;
             if std::mem::take(&mut st.stopping) || st.shutdown {
                 st.set_status(Status::Stopped);
@@ -739,84 +810,139 @@ impl Session {
         self.changed.notify_all();
     }
 
-    /// Passes a command to Pi and acknowledges it. The ack is queued under
-    /// the same lock that journals Pi's output, so the client gets it before
-    /// anything the command causes.
+    /// Takes a command, which gets its ack once Pi has it, or cannot have it.
     pub fn command(&self, conn: u64, client: &str, key: &str, command: PiCommand) {
         let mut st = self.lock();
-        let slot = (client.to_owned(), key.to_owned());
-        // A retry waits for the first try's outcome.
-        while st.in_flight.contains(&slot) {
-            st = self.wait(st);
+        self.changed.notify_all();
+        let same = |w: &&mut Waiting| w.client == client && w.key == key;
+        if let Some(first) = st.waiting.iter_mut().find(same) {
+            // A retry gets what comes of the first try.
+            return first.conns.push(conn);
         }
         match st.journal.ack(client, key, proto::COMMAND_KEY_TTL) {
             Ok(None) => {}
-            Ok(Some(line)) => {
-                st.send_line(conn, line);
-                self.changed.notify_all();
-                return;
-            }
-            Err(e) => {
-                st.fail(e);
-                self.changed.notify_all();
-                return;
-            }
+            Ok(Some(line)) => return st.send_line(conn, line),
+            Err(e) => return st.fail(e),
         }
         if st.retiring || st.shutdown {
             return self.send_away(&mut st, conn);
         }
-        st.in_flight.insert(slot.clone());
-        let stops = st.stops;
-        let ticket = st.next_ticket;
-        st.next_ticket += 1;
-        while st.now_serving != ticket {
-            st = self.wait(st);
-        }
-
-        let kind = command.kind().to_owned();
-        let refuse =
-            |code: &str, error: String| json!({"ack": {"key": key, "error": error, "code": code}});
-        let ack = if proto::BLOCKED_COMMANDS.contains(&kind.as_str()) {
-            Ok(Some(refuse(
-                "blocked",
-                format!("{kind} is not allowed: it would replace the session under the host"),
-            )))
-        } else if let Some(why) = self.why_not(&st, &kind) {
-            Ok(Some(refuse("unavailable", why)))
-        } else {
-            st = self.wait_for_pi(st, stops);
-            if st.stops != stops {
-                Ok(Some(refuse(
-                    "unavailable",
-                    "the session was stopped before Pi got this".into(),
-                )))
-            } else if let Some(why) = self.why_not(&st, &kind) {
-                Ok(Some(refuse("unavailable", why)))
-            } else if st.pi_ready() {
-                self.deliver(&mut st, client, key, command).map(|ack| {
-                    ack.or_else(|| Some(refuse("unavailable", "could not write to Pi".into())))
-                })
-            } else if st.shutdown {
-                Ok(None)
-            } else {
-                let status = serde_json::to_value(st.status).unwrap_or_default();
-                Ok(Some(refuse(
-                    "unavailable",
-                    format!(
-                        "Pi is not running (status: {})",
-                        status.as_str().unwrap_or("")
-                    ),
-                )))
+        if command.kind() == "abort" {
+            if let Err(e) = st.withdraw_messages() {
+                return st.fail(e);
             }
-        };
-        match ack {
-            Ok(Some(ack)) => st.send(conn, &ack),
-            Ok(None) => self.send_away(&mut st, conn),
-            Err(e) => st.fail(e),
+            // A dialog may be what keeps Pi from answering the message that
+            // the abort waits for.
+            if st.unanswered_message.is_some() {
+                st.cancel_dialogs_to_stop();
+            }
         }
-        st.now_serving += 1;
-        st.in_flight.remove(&slot);
-        self.changed.notify_all();
+        let stops = st.stops;
+        st.waiting.push_back(Waiting {
+            conns: vec![conn],
+            client: client.into(),
+            key: key.into(),
+            command,
+            stops,
+            first_since: None,
+            asked: false,
+        });
+    }
+
+    /// Gives Pi one command after the other. The ack is queued under the same
+    /// lock that journals Pi's output, so the client gets it before anything
+    /// the command causes.
+    fn pass_on_commands(&self) {
+        let mut st = self.lock();
+        while !st.shutdown && st.broken.is_none() {
+            let Some(mut next) = st.waiting.pop_front() else {
+                st = self.wait(st);
+                continue;
+            };
+            let ack = match self.step(&mut st, &mut next) {
+                Step::Wait(time) => {
+                    st.waiting.push_front(next);
+                    st = self.wait_for(st, time);
+                    continue;
+                }
+                Step::Refuse(code, why) => Ok(refusal(&next.key, code, &why)),
+                Step::Deliver => self
+                    .deliver(&mut st, &next.client, &next.key, next.command)
+                    .map(|ack| {
+                        ack.unwrap_or_else(|| {
+                            refusal(&next.key, "unavailable", "could not write to Pi")
+                        })
+                    }),
+            };
+            match ack {
+                Ok(ack) => next.conns.iter().for_each(|c| st.send(*c, &ack)),
+                Err(e) => st.fail(e),
+            }
+            self.changed.notify_all();
+        }
+        for conn in std::mem::take(&mut st.waiting)
+            .into_iter()
+            .flat_map(|w| w.conns)
+        {
+            self.send_away(&mut st, conn);
+        }
+    }
+
+    /// Starts Pi for the command if it was stopped or had failed, and has the
+    /// command wait while Pi stops, starts or restarts. Gives up when Pi fails
+    /// again, after `START_WAIT`, or if the session was stopped since.
+    fn step(&self, st: &mut State, next: &mut Waiting) -> Step {
+        let kind = next.command.kind();
+        if proto::BLOCKED_COMMANDS.contains(&kind) {
+            let why = "is not allowed: it would replace the session under the host";
+            return Step::Refuse("blocked", format!("{kind} {why}"));
+        }
+        if next.stops != st.stops {
+            let why = "the session was stopped before Pi got this";
+            return Step::Refuse("unavailable", why.into());
+        }
+        if let Some(why) = self.why_not(st, kind) {
+            return Step::Refuse("unavailable", why);
+        }
+        if st.pi_ready() {
+            if !st.outdated || st.works() {
+                let waits = MESSAGES.contains(&kind) || matches!(kind, "clear_queue" | "abort");
+                let since = st.unanswered_message.as_ref().filter(|_| waits);
+                let left = since.map(|(_, at)| ANSWER_WAIT.saturating_sub(at.elapsed()));
+                return match left.filter(|left| !left.is_zero()) {
+                    Some(left) => Step::Wait(left),
+                    None => Step::Deliver,
+                };
+            }
+            self.ask_pi_to_stop(st);
+        }
+        // Nobody starts Pi to stop it.
+        let mut gives_up = false;
+        if matches!(kind, "clear_queue" | "abort") {
+            gives_up = st.stopping || !st.want_running;
+        } else if st.stopping {
+            st.restart_after_stop = true;
+            next.asked = true;
+        } else if !st.want_running {
+            gives_up = next.asked;
+            if !gives_up {
+                st.crashes.clear();
+                st.want_running = true;
+                next.asked = true;
+                self.changed.notify_all();
+            }
+        }
+        let since = next.first_since.get_or_insert_with(Instant::now);
+        let left = START_WAIT.saturating_sub(since.elapsed());
+        if gives_up || left.is_zero() {
+            let status = serde_json::to_value(st.status).unwrap_or_default();
+            let status = status.as_str().unwrap_or_default();
+            return Step::Refuse(
+                "unavailable",
+                format!("Pi is not running (status: {status})"),
+            );
+        }
+        Step::Wait(left)
     }
 
     /// Why this command must not go to Pi. A Pi that runs can always be told
@@ -853,61 +979,36 @@ impl Session {
         st.journal
             .save_ack(client, key, &proto::encode(&ack), proto::COMMAND_KEY_TTL)?;
         st.last_activity = Instant::now();
-        let aborts = command.kind() == "abort";
+        let kind = command.kind().to_owned();
         let prompt = match (command.kind(), command.fields().get("message")) {
-            ("prompt", Some(Value::String(text))) => Some(text.clone()),
+            ("prompt", Some(Value::String(text))) => Some(SentPrompt {
+                text: text.clone(),
+                seq,
+            }),
             _ => None,
         };
         if st.write_to_pi(&Value::Object(command.with_id(&id))) {
-            st.unanswered.insert(id);
-            if prompt.is_some() {
-                st.prompt = prompt;
+            if let Some(prompt) = &prompt {
+                st.prompt = Some(prompt.text.clone());
             }
-            if aborts {
-                st.aborting = true;
-                for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
-                    st.cancel_dialog(&id, "cancelled");
+            let command = Unanswered {
+                prompt,
+                ..Unanswered::new(&kind)
+            };
+            if command.is_message() {
+                st.unanswered_message = Some((id.clone(), Instant::now()));
+            }
+            if kind == "abort" {
+                for message in st.unanswered.values_mut() {
+                    message.stopped = message.is_message();
                 }
+                st.cancel_dialogs_to_stop();
             }
+            st.unanswered.insert(id, command);
             return Ok(Some(ack));
         }
         st.journal.forget_ack(client, key)?;
         Ok(None)
-    }
-
-    /// Makes sure Pi is up: starts it if it was stopped or had failed, and
-    /// waits while it stops, starts or restarts. Gives up when Pi fails
-    /// again, after `START_WAIT`, or if the session is stopped after the
-    /// `stops`th time.
-    fn wait_for_pi<'a>(&self, mut st: Guard<'a>, stops: u64) -> Guard<'a> {
-        let deadline = Instant::now() + START_WAIT;
-        let mut asked = false;
-        while st.stops == stops && !st.shutdown && st.broken.is_none() {
-            if st.pi_ready() {
-                if !st.outdated || st.works() {
-                    break;
-                }
-                self.ask_pi_to_stop(&mut st);
-            }
-            if st.stopping {
-                st.restart_after_stop = true;
-                asked = true;
-            } else if !st.want_running {
-                if asked {
-                    break;
-                }
-                st.crashes.clear();
-                st.want_running = true;
-                asked = true;
-                self.changed.notify_all();
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            st = self.wait_for(st, left);
-        }
-        st
     }
 
     /// Answers a dialog, or tells the client why not.
@@ -926,7 +1027,7 @@ impl Session {
 impl State {
     /// Pi has something to do, or waits for an answer.
     fn is_busy(&self) -> bool {
-        self.works() || !self.in_flight.is_empty()
+        self.works() || !self.waiting.is_empty()
     }
 
     /// Like `is_busy`, but without the commands that Pi has not got.
@@ -938,6 +1039,24 @@ impl State {
 
     fn pi_ready(&self) -> bool {
         self.pi.as_ref().is_some_and(|pi| pi.stdin.is_some())
+    }
+
+    /// Takes back the messages that Pi has not got, because the user stops it.
+    /// These acks are kept: a retry must not run a message after all.
+    fn withdraw_messages(&mut self) -> Result<(), JournalError> {
+        let (messages, others) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|w| MESSAGES.contains(&w.command.kind()));
+        self.waiting = others;
+        let messages: VecDeque<Waiting> = messages;
+        for w in messages {
+            let ack = refusal(&w.key, "withdrawn", "Pi was stopped before it got this");
+            let line = proto::encode(&ack);
+            self.journal
+                .save_ack(&w.client, &w.key, &line, proto::COMMAND_KEY_TTL)?;
+            w.conns.iter().for_each(|c| self.send(*c, &ack));
+        }
+        Ok(())
     }
 
     /// Ends the session: the journal cannot be trusted any more.
@@ -1109,13 +1228,22 @@ impl State {
         if method == "setStatus" && record["statusKey"] == DIALOGS_KEY {
             return self.pi_closed_its_dialogs();
         }
+        let mut handled = None;
+        let mut begins_after_stop = false;
         if kind == "response"
             && let Some(id) = record["id"].as_str()
-            && self.unanswered.remove(id)
+            && let Some(command) = self.unanswered.remove(id)
         {
+            let disposition = &record["data"]["disposition"];
+            begins_after_stop =
+                command.stopped && (disposition == "started" || disposition == "queued");
+            handled = command.prompt.filter(|_| disposition == "handled");
             self.last_activity = Instant::now();
+            self.unanswered_message
+                .take_if(|(message, _)| message == id);
             if record["command"] == "abort" {
-                self.aborting = false;
+                let mut left = self.unanswered.values();
+                self.aborting = left.any(|c| c.kind == "abort");
             }
         }
         match kind.as_str() {
@@ -1138,7 +1266,11 @@ impl State {
         if self.turn_start.is_some() || self.compacting {
             self.set_status(Status::Working);
         }
+        let command = record["command"].as_str().unwrap_or_default().to_owned();
         let change = match kind.as_str() {
+            "response" if QUESTIONS.contains(&&*command) && record["success"] == true => {
+                Change::Answer(&command)
+            }
             "message_update" | "tool_execution_update" => Change::Delta,
             "agent_settled" => match self.turn_start.take() {
                 Some(from) => Change::TurnSettled { from },
@@ -1150,7 +1282,20 @@ impl State {
             self.compacting = false;
         }
         let ends = matches!(kind.as_str(), "agent_settled" | "compaction_end");
-        self.emit("record", record, change);
+        let mut body = serde_json::Map::from_iter([("record".to_owned(), record)]);
+        if let Some(prompt) = handled {
+            // Nothing else in the journal says that the user sent it.
+            let prompt = json!({"text": prompt.text, "seq": prompt.seq});
+            body.insert("prompt".into(), prompt);
+        }
+        let outdates = matches!(change, Change::Answer(_));
+        self.emit_fields(body, change);
+        if outdates {
+            self.prune();
+        }
+        if begins_after_stop {
+            self.stop_pi_again();
+        }
         if ends {
             self.last_activity = Instant::now();
             if self.turn_start.is_none() && !self.compacting {
@@ -1158,6 +1303,34 @@ impl State {
             }
             self.prune();
         }
+    }
+
+    /// Closes the open dialogs, and those that open until Pi has stopped.
+    fn cancel_dialogs_to_stop(&mut self) {
+        self.aborting = true;
+        for id in self
+            .dialogs
+            .iter()
+            .map(|d| d.id.clone())
+            .collect::<Vec<_>>()
+        {
+            self.cancel_dialog(&id, "cancelled");
+        }
+    }
+
+    /// Pi took so long to answer a message that the user's stop came first.
+    /// What waits in this host was sent after that stop, so it stays.
+    fn stop_pi_again(&mut self) {
+        for kind in ["clear_queue", "abort"] {
+            let id = match self.journal.next_number("last_command") {
+                Ok(n) => format!("{HOSTS_OWN}{n}"),
+                Err(e) => return self.fail(e),
+            };
+            if self.write_to_pi(&json!({"id": id, "type": kind})) {
+                self.unanswered.insert(id, Unanswered::new(kind));
+            }
+        }
+        self.cancel_dialogs_to_stop();
     }
 
     fn open_dialog(&mut self, record: &Value) {
@@ -1356,7 +1529,7 @@ impl State {
             .min()
             .unwrap_or(self.journal.last_seq());
         if self.broken.is_none()
-            && let Err(e) = self.journal.prune_deltas(seen)
+            && let Err(e) = self.journal.prune(seen)
         {
             self.fail(e);
         }
@@ -1378,6 +1551,10 @@ fn set_nonblocking(fd: &impl AsFd) -> std::io::Result<()> {
     let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
     fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     Ok(())
+}
+
+fn refusal(key: &str, code: &str, why: &str) -> Value {
+    json!({"ack": {"key": key, "error": why, "code": code}})
 }
 
 fn error(message: &str) -> Value {
