@@ -2,7 +2,37 @@
 
 A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-Phase **L1**, the local chat app, and phase **L2**, signing in to model providers, are done. Phase **L3**, the Mac release, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures, slash commands and file names after `@`. Where Pi changes a file, you see what changed. "Changes" shows all that is different in the folder since the session started. "Fork" makes a new session that goes on from an earlier message or from the end. A question that an extension asks while nobody is there is declined after 30 minutes. Under "Model providers", you connect a provider with an API key or an account. Under "MCP servers", you give Pi more tools.
+It is made by its own authors, not by those of Pi. **There is no release yet**: the Mac release (phase L3) is in progress. [TESTING.md](TESTING.md) says how to try it now.
+
+![The app with a session](docs/l3/diff.png)
+
+## For users
+
+**You need** a Mac with Apple silicon and macOS 15 or newer, and [Pi](https://pi.dev) 1.10 for the terminal, which the app runs. The app says so if Pi is missing or does not fit.
+
+**Install:** open the disk image and drag Pi Desktop to Applications.
+
+**Start:**
+
+1. If Pi has no model yet, the app shows "Connect a model to start". Use an API key or an account. "Model providers" at the bottom left has them later. Pi in the terminal uses the same sign-ins.
+2. Choose "Add folder" and pick a project. Write to Pi in the box at the bottom.
+3. You can quit the app while Pi works. Pi carries on, and the app shows the rest when you come back.
+
+**What it does:** many sessions side by side, listed by folder. Messages while Pi works, pictures, slash commands, and file names after `@`. The changes of each step, and under "Changes" all that is different in the folder since the session started. "Fork" makes a new session that goes on from an earlier message or from the end; the files stay as they are. If an extension asks something while nobody is there, it is declined after 30 minutes. "MCP servers" gives Pi more tools.
+
+**What is stored where**
+
+| Place | What |
+|---|---|
+| `~/Library/Application Support/Pi Desktop` | Your sessions, drafts and logs. Only you can read them. |
+| The macOS Keychain | API keys and MCP keys that you gave to the app. |
+| `~/.pi/agent` | Pi's own settings, sign-ins and MCP servers, shared with Pi in the terminal. |
+
+Nothing is sent to the makers of the app. What you write goes to the model provider that you chose.
+
+**Remove it:** drag the app to the Trash. Its background process ends within two minutes, once no session works, and does not come back. Pi in the terminal keeps working, also with the keys from the Keychain. To delete your sessions too, delete the first folder in the table.
+
+**If something is wrong:** Help > Copy Diagnostics puts versions and recent errors on the clipboard, without keys, prompts, replies or file contents. Help > Report a Problem opens the [issues](https://github.com/geojakes/pi-desktop/issues).
 
 ## Layout
 
@@ -20,6 +50,7 @@ Phase **L1**, the local chat app, and phase **L2**, signing in to model provider
 | `crates/host/` | `pi-host`: runs the Pi sessions of this device. Each session is saved in a SQLite journal, so it outlives the app and the host. |
 | `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `ListClient` the list of sessions, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |
 | `crates/app/` | The GPUI app. |
+| `assets/`, `scripts/` | The icon, and what makes the Mac app and its disk image. |
 
 ## Checks
 
@@ -32,6 +63,12 @@ protocol/ts/node_modules/.bin/tsc -p protocol/recorder   # the Pi extensions of 
 ```
 
 No test calls a real model or a real cloud. On Linux, building the app needs `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev`.
+
+## Releases
+
+`./scripts/macos-app.sh` and `./scripts/macos-dmg.sh` make the app and its disk image. CI does so for every pull request, signed ad hoc, and installs the image on macOS 15, the oldest that the app runs on.
+
+The workflow "Release draft" signs and notarizes them, and puts them in a draft of a release. It runs only when started by hand on `main`, and stops without the certificate and the notary key; `.github/workflows/release.yml` names the secrets. A draft is not public. Somebody has to publish it by hand.
 
 ## pi-host
 

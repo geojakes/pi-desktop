@@ -24,6 +24,8 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
+# Comes with gpui-kit's `syntect`. For the licences of its syntaxes.
+two-face = { version = "0.4", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The versions that gpui already brings.
