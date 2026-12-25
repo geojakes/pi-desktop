@@ -307,7 +307,7 @@ impl AppView {
         session.room.send(message, when);
         session.prompt.clear(window, cx);
         session.save(cx);
-        self.show_the_end();
+        self.rows.show_the_end();
         cx.notify();
     }
 

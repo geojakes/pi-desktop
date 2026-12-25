@@ -20,6 +20,9 @@ base64 = "0.22"
 # The version and formats that gpui already brings.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The versions that gpui already brings.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }

@@ -15,6 +15,7 @@ mod dock;
 mod open;
 mod pictures;
 mod prompt;
+mod rows;
 mod sidebar;
 mod transcript;
 mod view;

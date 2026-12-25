@@ -562,4 +562,48 @@ mod tests {
             Some(&TranscriptItem::Notice("Error: No API key".into()))
         );
     }
+
+    /// The window draws again only what `take_changed` names.
+    #[test]
+    fn names_every_item_that_changed() {
+        let mut t = Transcript::new();
+        let mut before: Vec<TranscriptItem> = Vec::new();
+        let (mut steps, mut spared) = (0, 0);
+        let mut check = |t: &mut Transcript, what: &str| {
+            let from = t.take_changed();
+            assert_eq!(t.items[..from], before[..from], "{what}");
+            steps += 1;
+            spared += usize::from(from == t.items.len());
+            before = t.items.clone();
+        };
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocol/recordings");
+        for file in std::fs::read_dir(dir).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            for line in text.lines() {
+                let line: Value = serde_json::from_str(line).unwrap();
+                if let Some(out) = line.get("out") {
+                    t.apply(&out.clone().into());
+                    check(&mut t, &out.to_string());
+                }
+            }
+            t.ask("q", "Sure?", "");
+            check(&mut t, "ask");
+            t.push_notice("Pi has stopped");
+            check(&mut t, "notice");
+            t.close_question("q", "Declined");
+            check(&mut t, "close_question");
+            t.insert(t.items.len() - 1, TranscriptItem::Notice("late".into()));
+            check(&mut t, "insert");
+            let start = r#"{"type":"tool_execution_start","toolCallId":"x","toolName":"bash"}"#;
+            apply_all(&mut t, &[r#"{"type":"agent_start"}"#, start]);
+            t.push_notice("after it");
+            check(&mut t, "tool");
+            t.cut_off();
+            check(&mut t, "cut_off");
+        }
+        assert!(
+            steps > 300 && spared > 50,
+            "{steps} steps, {spared} without a change"
+        );
+    }
 }

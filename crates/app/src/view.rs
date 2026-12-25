@@ -20,8 +20,9 @@ use crate::card::{self, QuestionCard};
 use crate::dock;
 use crate::open::OpenSession;
 use crate::prompt::{self, PromptBox, StopPi};
+use crate::rows::Rows;
 use crate::sidebar::{self, Asking, Sidebar};
-use crate::transcript::{is_shown, render_item};
+use crate::transcript::{is_shown, render_item, render_message};
 
 const NO_MODEL: &str = "Pi has no model that it can use yet. Run `pi` in a terminal, type /login \
                         and sign in. Then send your message again.";
@@ -49,8 +50,7 @@ pub struct AppView {
     /// Keeps the sidebar up to date.
     _list: Option<(ListClient, Task<()>)>,
     card: Option<QuestionCard>,
-    /// The items of the transcript, and then the messages on their way.
-    rows: ListState,
+    pub rows: Rows,
 }
 
 enum HostState {
@@ -99,7 +99,7 @@ impl AppView {
             sidebar: Sidebar::new(),
             _list: None,
             card: None,
-            rows: new_rows(),
+            rows: Rows::new(),
         };
         view.start_host(window, cx);
         // The times in the sidebar go on.
@@ -431,7 +431,7 @@ impl AppView {
         self.problem = None;
         self.trust = None;
         self.sidebar.asking = None;
-        self.rows = new_rows();
+        self.rows = Rows::new();
         if let Some(session) = self.left.take(&id) {
             session.prompt.focus(window, cx);
             self.session = Some(session);
@@ -507,45 +507,21 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn show_the_end(&self) {
-        self.rows.set_follow_mode(FollowMode::Tail);
-    }
-
-    /// Has the list measure again what has changed. Only what is in view is
-    /// drawn, so a long conversation costs no more than a short one.
-    fn update_rows(&mut self) {
-        let Some(session) = &mut self.session else {
-            return self.rows.reset(0);
-        };
-        let chat = &mut session.room.chat;
-        let changed = chat.transcript.take_changed();
-        let new = chat.transcript.items.len() + chat.sending().count();
-        let old = self.rows.item_count();
-        if new < old {
-            self.rows.splice(new..old, 0);
-        }
-        self.rows
-            .remeasure_items(changed.min(new.min(old))..new.min(old));
-        if new > old {
-            self.rows.splice(old..old, new - old);
-        }
-    }
-
-    fn row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = &self.session else {
             return div().into_any_element();
         };
-        let theme = cx.theme();
         let chat = &session.room.chat;
         let row = div().w_full().pb_3();
         match chat.transcript.items.get(i) {
-            Some(item) if is_shown(item) => row.child(render_item(i, item, session, theme)),
+            Some(item) if is_shown(item) => {
+                row.child(render_item(i, item, session, &mut self.rows, cx))
+            }
             Some(_) => div(),
             None => {
                 let message = chat.sending().nth(i - chat.transcript.items.len());
-                let item = message.map(|m| pi_session::TranscriptItem::User(m.clone()));
-                let item = item.map(|item| render_item(i, &item, session, theme));
-                row.opacity(0.6).children(item)
+                row.opacity(0.6)
+                    .children(message.map(|m| render_message(m, session, cx.theme())))
             }
         }
         .into_any_element()
@@ -795,12 +771,12 @@ impl AppView {
             });
         };
         let chat = &session.room.chat;
-        if self.rows.item_count() == 0 {
+        if self.rows.list.item_count() == 0 {
             let text = "Pi runs in the folder above. Ask it something to start.";
             return area.when(chat.loaded, |area| area.p_4().child(hint(text)));
         }
         let row = cx.processor(|this, i, _, cx| this.row(i, cx));
-        area.child(list(self.rows.clone(), row).size_full().px_4().pt_4())
+        area.child(self.rows.draw(row))
     }
 
     /// Why the session can only be read now, and what may help.
@@ -843,7 +819,11 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update_rows();
+        if let Some(session) = &mut self.session {
+            let chat = &mut session.room.chat;
+            let sending = chat.sending().count();
+            self.rows.update(&mut chat.transcript, sending, cx);
+        }
         let session = self.session.as_ref();
         let question = session.and_then(|s| {
             let first = s.room.chat.questions.first()?;
@@ -889,13 +869,6 @@ impl Render for AppView {
             .child(sidebar)
             .child(main)
     }
-}
-
-/// Shows the end, and stays there when more comes, until the user scrolls up.
-fn new_rows() -> ListState {
-    let rows = ListState::new(0, ListAlignment::Top, px(400.));
-    rows.set_follow_mode(FollowMode::Tail);
-    rows
 }
 
 /// The sessions that are not archived, the latest first.
