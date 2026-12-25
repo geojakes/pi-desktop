@@ -5,7 +5,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pi_session_protocol::{ApiError, ApiProblem, CreateSession, PiCheck, SessionInfo, SessionList};
+use pi_session_protocol::{
+    ApiError, ApiProblem, ChangeFolder, ChangeSession, CreateSession, Folder, PiCheck, SessionInfo,
+    SessionList,
+};
 use pi_session_wire as wire;
 use serde::Deserialize;
 
@@ -104,6 +107,11 @@ impl Host {
         }
     }
 
+    /// Replaces a host of another build, if it is not busy.
+    pub(crate) fn update(&self) -> Result<(), ApiFailure> {
+        self.run_starter(false).map(|_| ())
+    }
+
     pub(crate) fn socket(&self) -> &Path {
         &self.socket
     }
@@ -112,10 +120,37 @@ impl Host {
         format!("/sessions/{session}/live")
     }
 
-    /// The most recently changed first.
+    /// Also the archived ones, the most recently changed first.
     pub fn sessions(&self) -> Result<Vec<SessionInfo>, ApiFailure> {
-        self.call::<SessionList>("GET", "/sessions", "")
-            .map(|l| l.sessions)
+        self.list().map(|l| l.sessions)
+    }
+
+    /// The sessions and folders. [`crate::ListClient`] says when they change.
+    pub fn list(&self) -> Result<SessionList, ApiFailure> {
+        self.call("GET", "/sessions", "")
+    }
+
+    /// Renames, archives or restores a session.
+    pub fn change(&self, session: &str, change: &ChangeSession) -> Result<SessionInfo, ApiFailure> {
+        let body = serde_json::to_string(change).expect("serializes");
+        self.call("PATCH", &format!("/sessions/{session}"), &body)
+    }
+
+    /// Lists a folder.
+    pub fn add_folder(&self, path: &str) -> Result<Folder, ApiFailure> {
+        self.call("POST", "/folders", &folder_body(path, None)?)
+    }
+
+    /// Changes the user's answer about the folder's own Pi settings.
+    pub fn trust_folder(&self, path: &str, trust: bool) -> Result<Folder, ApiFailure> {
+        self.call("PATCH", "/folders", &folder_body(path, Some(trust))?)
+    }
+
+    /// Takes a folder off the list and archives its sessions. The folder
+    /// itself is not touched.
+    pub fn remove_folder(&self, path: &str) -> Result<(), ApiFailure> {
+        self.call::<serde_json::Value>("DELETE", "/folders", &folder_body(path, None)?)
+            .map(|_| ())
     }
 
     pub fn create(&self, request: &CreateSession) -> Result<SessionInfo, ApiFailure> {
@@ -165,6 +200,17 @@ impl Host {
         }
         serde_json::from_slice(&answer).map_err(|e| ApiFailure::Unreachable(e.to_string()))
     }
+}
+
+fn folder_body(path: &str, trust: Option<bool>) -> Result<String, ApiFailure> {
+    let path = path.parse().map_err(|_| {
+        ApiFailure::Refused(ApiProblem {
+            code: "invalid".into(),
+            message: "The folder has no name.".into(),
+            resources: Vec::new(),
+        })
+    })?;
+    Ok(serde_json::to_string(&ChangeFolder { path, trust }).expect("serializes"))
 }
 
 pub(crate) fn is_gone(e: &std::io::Error) -> bool {

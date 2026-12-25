@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -217,6 +218,21 @@ impl Journal {
             .prepare_cached("SELECT seq, line FROM records WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
         let rows = q.query_map(params![seq, limit as u64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The user's first message in the conversation.
+    pub fn first_prompt(&self) -> Result<Option<String>> {
+        const SQL: &str = "SELECT line ->> '$.record.message.content' FROM records
+            WHERE line ->> '$.record.type' = 'message_start'
+              AND line ->> '$.record.message.role' = 'user'
+            ORDER BY seq LIMIT 1";
+        let content: Option<String> = self.db.query_row(SQL, [], |r| r.get(0)).optional()?;
+        Ok(content.map(|content| {
+            // Either a text, or a list of texts and pictures.
+            let parts = serde_json::from_str::<Vec<Value>>(&content).unwrap_or_default();
+            let text = parts.iter().find_map(|p| p["text"].as_str());
+            text.map_or(content.clone(), str::to_owned)
+        }))
     }
 
     pub fn has_epoch(&self, epoch: u64) -> Result<bool> {

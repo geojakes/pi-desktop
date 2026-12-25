@@ -301,6 +301,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 launch: Box::new(move || Ok(launch.clone())),
                 start_now: true,
                 observer: None,
+                refuse: None,
                 idle_timeout: o.idle_timeout,
                 max_restarts: o.max_restarts.unwrap_or(5),
             },

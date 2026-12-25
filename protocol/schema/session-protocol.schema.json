@@ -31,6 +31,15 @@
     },
     "retired": {
       "$ref": "#/$defs/Retired"
+    },
+    "changeSession": {
+      "$ref": "#/$defs/ChangeSession"
+    },
+    "folder": {
+      "$ref": "#/$defs/Folder"
+    },
+    "changeFolder": {
+      "$ref": "#/$defs/ChangeFolder"
     }
   },
   "$defs": {
@@ -588,6 +597,32 @@
             "piExited",
             "stopped"
           ]
+        },
+        "answer": {
+          "description": "For `answered`: what the client chose. Text typed into an input or editor dialog is left out, because it can be a password or a key and the journal is kept on disk.",
+          "allOf": [
+            {
+              "$ref": "#/$defs/GivenAnswer"
+            }
+          ]
+        }
+      }
+    },
+    "GivenAnswer": {
+      "description": "One of the three is set.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "confirmed": {
+          "description": "The answer to a confirm dialog.",
+          "type": "boolean"
+        },
+        "value": {
+          "description": "The chosen option of a select dialog.",
+          "type": "string"
+        },
+        "cancelled": {
+          "type": "boolean"
         }
       }
     },
@@ -746,11 +781,20 @@
         "needsInput": {
           "description": "A dialog waits for an answer.",
           "type": "boolean"
+        },
+        "title": {
+          "description": "The name the user gave the session, else the one an extension gave it, else the first line of the first prompt. Not there before the first prompt.",
+          "type": "string"
+        },
+        "archived": {
+          "description": "Set aside: its commands are refused with `unavailable` until it is restored.",
+          "type": "boolean",
+          "default": false
         }
       }
     },
     "SessionList": {
-      "description": "The answer to `GET /sessions`: the most recently changed session first.",
+      "description": "The answer to `GET /sessions`, and each message of the WebSocket at `GET /sessions/live`: all sessions, also archived ones, the most recently changed first. The WebSocket sends it on connecting and after changes, at most once a second. Each message is complete.",
       "type": "object",
       "required": [
         "sessions"
@@ -760,6 +804,13 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/SessionInfo"
+          }
+        },
+        "folders": {
+          "description": "Local hosts only: the folders in the sidebar, by path.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Folder"
           }
         }
       }
@@ -784,6 +835,66 @@
         },
         "trust": {
           "description": "The user's answer to the trust question: whether Pi may load the settings, extensions and skills that the folder brings along. The host remembers it for the folder. Without it, the host answers 409 `trustNeeded` if somebody has to decide.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ChangeSession": {
+      "description": "The body of `PATCH /sessions/{id}`, which answers with the changed SessionInfo.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "description": "The user's name for the session. Empty: back to the automatic one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "archived": {
+          "description": "True stops the session's Pi and sets the session aside. False restores it, and its folder to the list.",
+          "type": "boolean"
+        },
+        "trust": {
+          "description": "With `archived: false`: as in CreateSession, for a folder that was removed from the list. Without it, the host can answer 409 `trustNeeded`.",
+          "type": "boolean"
+        }
+      }
+    },
+    "Folder": {
+      "description": "A folder in the sidebar of a local host.",
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "missing": {
+          "description": "It is not there any more. Its sessions can be read, but their commands are refused.",
+          "type": "boolean",
+          "default": false
+        },
+        "trust": {
+          "description": "The user's answer to the trust question, if they gave one in the app.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ChangeFolder": {
+      "description": "The body of `POST /folders` (list a folder), `PATCH /folders` (change the trust answer) and `DELETE /folders` (take it off the list, forget the trust answer and archive its sessions). Files in the folder are never touched. The first two answer with the Folder.",
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trust": {
+          "description": "For `PATCH`. An idle Pi is stopped, so that the answer counts from its next start; a busy one keeps going.",
           "type": "boolean"
         }
       }

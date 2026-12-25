@@ -1,5 +1,7 @@
-//! The window: one session, and what stands in the way of having one.
+//! The window: one session beside the list of all, and what stands in the way
+//! of having one.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
@@ -9,11 +11,15 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use pi_session::{ApiFailure, Chat, Connection, Host, Reply, SessionClient, Starter, Update};
-use pi_session_protocol::{CreateSession, SessionInfo, Status, Workspace};
+use pi_session::{
+    ApiFailure, Chat, Connection, Host, ListClient, ListUpdate, Reply, SessionClient, Starter,
+    Update,
+};
+use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, Status, Workspace};
 use serde_json::json;
 
 use crate::card::{self, QuestionCard};
+use crate::sidebar::{self, Asking, Sidebar};
 use crate::transcript::{is_shown, render_item};
 
 const NO_MODEL: &str = "Pi has no model that it can use yet. Run `pi` in a terminal, type /login \
@@ -35,6 +41,13 @@ pub struct AppView {
     making: bool,
     trust: Option<TrustQuestion>,
     session: Option<OpenSession>,
+    /// Sessions that were open, until what was sent to them has arrived.
+    leaving: Vec<OpenSession>,
+    /// What the user has written and not sent in the other sessions.
+    texts: HashMap<String, String>,
+    pub sidebar: Sidebar,
+    /// Keeps the sidebar up to date.
+    _list: Option<(ListClient, Task<()>)>,
     card: Option<QuestionCard>,
     input: Entity<InputState>,
     scroll: ScrollHandle,
@@ -58,10 +71,17 @@ struct OpenSession {
     _updates: Task<()>,
 }
 
-/// A folder with its own Pi settings, before the first session in it.
+/// A folder with its own Pi settings, which the user has not decided on.
 struct TrustQuestion {
-    request: CreateSession,
+    then: AfterTrust,
+    folder: String,
     resources: Vec<String>,
+}
+
+/// What the user wanted when the question came up.
+enum AfterTrust {
+    Create(CreateSession),
+    Restore(SessionInfo),
 }
 
 impl AppView {
@@ -98,11 +118,26 @@ impl AppView {
             making: false,
             trust: None,
             session: None,
+            leaving: Vec::new(),
+            texts: HashMap::new(),
+            sidebar: Sidebar::new(),
+            _list: None,
             card: None,
             input,
             scroll: ScrollHandle::new(),
         };
         view.start_host(window, cx);
+        // The times in the sidebar go on.
+        cx.spawn(async move |this, cx| {
+            let minute = std::time::Duration::from_secs(60);
+            loop {
+                cx.background_executor().timer(minute).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         view
     }
 
@@ -130,7 +165,7 @@ impl AppView {
         let starter = self.starter.clone();
         let start = move || {
             let host = Host::start(starter)?;
-            let sessions = host.sessions()?;
+            let sessions = open_sessions(&host)?;
             Ok((host, sessions))
         };
         type Started = Result<(Host, Vec<SessionInfo>), ApiFailure>;
@@ -143,6 +178,7 @@ impl AppView {
                         return;
                     }
                 };
+                view.watch_list(host.clone(), window, cx);
                 view.host = HostState::Ready(host);
                 view.check_pi(window, cx);
                 match view.folder.clone() {
@@ -158,7 +194,30 @@ impl AppView {
         cx.notify();
     }
 
-    fn host(&self) -> Option<Host> {
+    fn watch_list(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        let (tx, mut rx) = unbounded::<ListUpdate>();
+        let client = ListClient::connect(host, move |update| {
+            let _ = tx.unbounded_send(update);
+        });
+        let updates = cx.spawn_in(window, async move |this, cx| {
+            while let Some(update) = rx.next().await {
+                // While the host is away, the open session says so.
+                let ListUpdate::List(list) = update else {
+                    continue;
+                };
+                let applied = this.update(cx, |view, cx| {
+                    view.sidebar.list = list;
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        });
+        self._list = Some((client, updates));
+    }
+
+    pub fn host(&self) -> Option<Host> {
         match &self.host {
             HostState::Ready(host) => Some(host.clone()),
             _ => None,
@@ -197,7 +256,7 @@ impl AppView {
         }
     }
 
-    fn new_session(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_session(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.made += 1;
         let key = format!("{}-{}", self.client, self.made);
         let folder = folder.display().to_string();
@@ -231,7 +290,8 @@ impl AppView {
                     Ok(session) => view.open(session, window, cx),
                     Err(ApiFailure::Refused(p)) if p.code == "trustNeeded" => {
                         view.trust = Some(TrustQuestion {
-                            request,
+                            folder: request.workspace.folder.to_string(),
+                            then: AfterTrust::Create(request),
                             resources: p.resources,
                         });
                     }
@@ -245,36 +305,176 @@ impl AppView {
     }
 
     fn answer_trust(&mut self, trust: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(question) = self.trust.take() {
-            let trust = Some(trust);
-            let request = CreateSession {
-                trust,
-                ..question.request
-            };
-            self.create(request, window, cx);
+        let trust = Some(trust);
+        match self.trust.take().map(|question| question.then) {
+            Some(AfterTrust::Create(request)) => {
+                self.create(CreateSession { trust, ..request }, window, cx);
+            }
+            Some(AfterTrust::Restore(session)) => self.restore(&session, trust, window, cx),
+            None => {}
         }
     }
 
+    /// Has the host do something. The sidebar then shows what changed.
+    pub fn on_host(
+        &mut self,
+        work: impl FnOnce(&Host) -> Result<(), ApiFailure> + Send + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host() else { return };
+        self.problem = None;
+        self.in_background(
+            move || work(&host),
+            |view, done, _, _| {
+                if let Err(e) = done {
+                    view.problem = Some(e.to_string());
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn rename(&mut self, session: String, name: &str, window: &Window, cx: &mut Context<Self>) {
+        // The host shortens it further.
+        let name: String = name.chars().take(200).collect();
+        let Ok(name) = name.parse() else { return };
+        let change = ChangeSession {
+            title: Some(name),
+            archived: None,
+            trust: None,
+        };
+        self.on_host(move |h| h.change(&session, &change).map(|_| ()), window, cx);
+    }
+
+    /// Archives a session, after a question if Pi is at work.
+    pub fn archive(&mut self, session: &SessionInfo, window: &Window, cx: &mut Context<Self>) {
+        // As it is now, not when the menu was opened.
+        let now = self.sidebar.session(&session.id).unwrap_or(session);
+        if now.needs_input || now.status == Status::Working {
+            self.sidebar.asking = Some(Asking::Archive(now.clone()));
+        } else {
+            self.archive_now(session.id.to_string(), window, cx);
+        }
+    }
+
+    fn archive_now(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+        let change = ChangeSession {
+            title: None,
+            archived: Some(true),
+            trust: None,
+        };
+        self.on_host(move |h| h.change(&id, &change).map(|_| ()), window, cx);
+    }
+
+    /// Restores an archived session and shows it.
+    pub fn restore(
+        &mut self,
+        session: &SessionInfo,
+        trust: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host() else { return };
+        self.problem = None;
+        self.trust = None;
+        let id = session.id.to_string();
+        let change = ChangeSession {
+            title: None,
+            archived: Some(false),
+            trust,
+        };
+        let session = session.clone();
+        self.in_background(
+            move || host.change(&id, &change),
+            |view, done, window, cx| match done {
+                Ok(session) => {
+                    view.sidebar.archived = false;
+                    view.open(session, window, cx);
+                }
+                Err(ApiFailure::Refused(p)) if p.code == "trustNeeded" => {
+                    view.trust = Some(TrustQuestion {
+                        folder: session.workspace.folder.to_string(),
+                        then: AfterTrust::Restore(session),
+                        resources: p.resources,
+                    });
+                }
+                Err(e) => view.problem = Some(e.to_string()),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Does what the user was asked about.
+    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.sidebar.asking.take() {
+            Some(Asking::Archive(s)) => self.archive_now(s.id.to_string(), window, cx),
+            Some(Asking::Delete(s)) => {
+                let id = s.id.to_string();
+                if self.current_session() == Some(&id) {
+                    self.leave(window, cx);
+                }
+                self.leaving.retain(|s| s.id != id);
+                self.texts.remove(&id);
+                self.on_host(move |h| h.delete(&id), window, cx);
+            }
+            Some(Asking::RemoveFolder(folder)) => {
+                self.on_host(move |h| h.remove_folder(&folder), window, cx);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    pub fn current_session(&self) -> Option<&String> {
+        self.session.as_ref().map(|s| &s.id)
+    }
+
+    pub fn is_making(&self) -> bool {
+        self.making || self.host().is_none()
+    }
+
+    pub fn focus_prompt(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// Shows a session. This must not make Pi start or do anything.
-    fn open(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host() else { return };
         let id = info.id.to_string();
-        self.card = None;
+        if self.current_session() == Some(&id) {
+            return self.focus_prompt(window, cx);
+        }
+        self.leave(window, cx);
         self.problem = None;
+        self.trust = None;
+        self.sidebar.asking = None;
         self.scroll = ScrollHandle::new();
+        let text = self.texts.remove(&id).unwrap_or_default();
+        self.set_text(&text, window, cx);
+        self.focus_prompt(window, cx);
+        if let Some(i) = self.leaving.iter().position(|s| s.id == id) {
+            self.session = Some(self.leaving.remove(i));
+            // Draws the card, if there is a question.
+            return self.apply(&id, Vec::new(), window, cx);
+        }
         let (tx, mut rx) = unbounded::<Update>();
         let client = SessionClient::connect(host, &id, &self.client, move |update| {
             let _ = tx.unbounded_send(update);
         });
         // Updates come from the client's thread. All that are there are
         // applied before the window is drawn again.
+        let of = id.clone();
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
                 while let Ok(more) = rx.try_recv() {
                     batch.push(more);
                 }
-                let applied = this.update_in(cx, |view, window, cx| view.apply(batch, window, cx));
+                let applied =
+                    this.update_in(cx, |view, window, cx| view.apply(&of, batch, window, cx));
                 if applied.is_err() {
                     break;
                 }
@@ -288,28 +488,59 @@ impl AppView {
             renewing: false,
             _updates: updates,
         });
-        self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
-    fn apply(&mut self, updates: Vec<Update>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the session that is shown, and keeps what was not sent in it.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.card = None;
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let text = self.input.read(cx).value().to_string();
+        self.set_text("", window, cx);
+        self.texts.insert(session.id.clone(), text);
+        if session.chat.sending().is_some() {
+            self.leaving.push(session);
+        }
+    }
+
+    fn set_text(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.input.update(cx, |input, cx| {
+            // `insert` leaves the cursor after the text.
+            input.set_value("", window, cx);
+            input.insert(text, window, cx);
+        });
+    }
+
+    fn apply(
+        &mut self,
+        id: &str,
+        updates: Vec<Update>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_session().is_none_or(|current| current != id) {
+            return self.apply_to_left(id, updates);
+        }
         let Some(session) = &mut self.session else {
             return;
         };
         // Someone who scrolled up to read stays there.
         let follow = self.scroll.offset().y <= px(40.) - self.scroll.max_offset().y;
-        for update in updates {
-            let Some(text) = session.chat.apply(update) else {
-                continue;
-            };
-            // The prompt did not reach Pi, so the user gets it back.
-            self.input.update(cx, |input, cx| {
-                // Before what they have typed since.
-                let typed = input.value();
-                let both = format!("{text} {typed}");
-                input.set_value(both.trim_end().to_owned(), window, cx);
-            });
+        // The prompts that did not reach Pi: the user gets them back.
+        let back: Vec<_> = updates
+            .into_iter()
+            .filter_map(|u| session.chat.apply(u))
+            .collect();
+        for text in back {
+            let typed = self.input.read(cx).value().to_string();
+            self.set_text(&before(&text, &typed), window, cx);
         }
+        let Some(session) = &self.session else {
+            return;
+        };
         let first = session.chat.questions.first().map(|q| &q.dialog);
         if self.card.as_ref().map(|c| c.id()) != first.map(|d| d.id.as_str()) {
             self.card = first.map(|d| QuestionCard::new(d.clone(), window, cx));
@@ -318,6 +549,21 @@ impl AppView {
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    /// Updates of a session that the user has left. What did not reach Pi is
+    /// there when they come back.
+    fn apply_to_left(&mut self, id: &str, updates: Vec<Update>) {
+        let Some(session) = self.leaving.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        for update in updates {
+            if let Some(text) = session.chat.apply(update) {
+                let typed = self.texts.entry(id.to_owned()).or_default();
+                *typed = before(&text, typed);
+            }
+        }
+        self.leaving.retain(|s| s.chat.sending().is_some());
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -387,7 +633,7 @@ impl AppView {
         }
     }
 
-    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -406,7 +652,7 @@ impl AppView {
                 view.in_background(
                     move || {
                         let folder = folder.canonicalize().unwrap_or(folder);
-                        host.sessions().map(|sessions| (folder, sessions))
+                        open_sessions(&host).map(|sessions| (folder, sessions))
                     },
                     |view, found, window, cx| match found {
                         Ok((folder, sessions)) => view.open_folder(&folder, sessions, window, cx),
@@ -436,11 +682,17 @@ impl AppView {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let folder = self.session.as_ref().map(|s| s.folder.clone());
-        let title = match &folder {
-            Some(folder) => folder.display().to_string(),
-            None => "Pi Desktop".into(),
+        let info = self.current_session();
+        let info = info.and_then(|id| self.sidebar.session(id));
+        let title = match (info, &folder) {
+            (Some(info), _) => sidebar::title(info),
+            (None, Some(folder)) => folder.display().to_string(),
+            _ => "Pi Desktop".into(),
         };
-        let busy = self.making || self.host().is_none();
+        let mut line = self.status_text();
+        if let Some(folder) = &folder {
+            line = format!("{line} · {}", folder.display());
+        }
         h_flex()
             .gap_3()
             .px_4()
@@ -461,24 +713,8 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(self.status_text()),
+                            .child(line),
                     ),
-            )
-            .children(folder.map(|folder| {
-                Button::new("new")
-                    .label("New session")
-                    .disabled(busy)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.new_session(&folder, window, cx)
-                        }),
-                    )
-            }))
-            .child(
-                Button::new("open")
-                    .label("Open folder")
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
             )
     }
 
@@ -529,7 +765,7 @@ impl AppView {
     }
 
     fn trust_card(&self, question: &TrustQuestion, cx: &mut Context<Self>) -> Stateful<Div> {
-        let folder = question.request.workspace.folder.as_str();
+        let folder = &question.folder;
         card::frame(cx)
             .id("trust")
             .child(card::title(&format!("Do you trust {folder}?")))
@@ -611,8 +847,40 @@ impl AppView {
         }))
     }
 
-    fn footer(&self, session: &OpenSession, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Why the session can only be read now, and what may help.
+    fn read_only(&self, session: &OpenSession, cx: &mut Context<Self>) -> Option<Div> {
+        let row = |text: String| {
+            h_flex()
+                .gap_3()
+                .p_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let info = self.sidebar.session(&session.id)?;
+        let folder = info.workspace.folder.as_str();
+        if info.archived {
+            let info = info.clone();
+            let restore = Button::new("restore").label("Restore").on_click(
+                cx.listener(move |this, _, window, cx| this.restore(&info, None, window, cx)),
+            );
+            return Some(row("This session is archived.".into()).child(restore));
+        }
+        let missing = self.sidebar.is_missing(folder);
+        missing.then(|| {
+            row(format!(
+                "{folder} is not there any more, so Pi cannot work on this. \
+                 It goes on if you put the folder back."
+            ))
+        })
+    }
+
+    fn footer(&self, session: &OpenSession, cx: &mut Context<Self>) -> Div {
         let working = session.chat.is_working();
+        if let Some(why) = self.read_only(session, cx).filter(|_| !working) {
+            return why;
+        }
         h_flex()
             .gap_2()
             .p_3()
@@ -670,16 +938,39 @@ impl Render for AppView {
             Some(card.render(first, s.chat.questions.len(), cx))
         });
         let trust = self.trust.as_ref().map(|q| self.trust_card(q, cx));
-        let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+        let asking = self.sidebar.asking.as_ref();
+        let asking = asking.map(|a| self.render_asking(a, cx));
+        let main = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .child(self.header(cx))
             .child(self.banners(cx))
             .child(self.transcript(cx))
             .children(trust)
+            .children(asking)
             .children(question)
-            .children(session.map(|s| self.footer(s, cx)))
+            .children(session.map(|s| self.footer(s, cx)));
+        let sidebar = self.render_sidebar(cx);
+        let theme = cx.theme();
+        h_flex()
+            .size_full()
+            .items_start()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(sidebar)
+            .child(main)
     }
+}
+
+/// A prompt that comes back, before what the user has typed since.
+fn before(text: &str, typed: &str) -> String {
+    format!("{text} {typed}").trim_end().to_owned()
+}
+
+/// The sessions that are not archived, the latest first.
+fn open_sessions(host: &Host) -> Result<Vec<SessionInfo>, ApiFailure> {
+    let mut sessions = host.sessions()?;
+    sessions.retain(|s| !s.archived);
+    Ok(sessions)
 }

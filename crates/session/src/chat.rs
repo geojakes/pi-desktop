@@ -1,10 +1,12 @@
 //! What a window shows of a session: the transcript, open questions, and
 //! what Pi is doing.
 
-use pi_session_protocol::{Answer, Dialog, DialogClosedReason, HostMessage, Status, StatusMessage};
+use pi_session_protocol::{
+    Answer, Dialog, DialogClosedReason, GivenAnswer, HostMessage, Status, StatusMessage,
+};
 use serde_json::Value;
 
-use crate::client::Update;
+use crate::client::{Position, Update};
 use crate::events::Event;
 use crate::transcript::Transcript;
 
@@ -54,6 +56,18 @@ impl Reply {
         answer
     }
 
+    /// What another window answered, or this one before it was closed. The
+    /// host does not tell what was typed.
+    fn of(answer: &GivenAnswer) -> Option<Self> {
+        match (answer.confirmed, &answer.value, answer.cancelled) {
+            (Some(true), ..) => Some(Self::Yes),
+            (Some(false), ..) => Some(Self::No),
+            (_, Some(value), _) => Some(Self::Value(value.clone())),
+            (.., Some(true)) => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+
     /// What the transcript says of it.
     fn shown(&self) -> String {
         match self {
@@ -72,10 +86,10 @@ struct Sent {
     text: String,
     /// Once the host has told: Pi's id for it, and the message after which it
     /// went to Pi.
-    taken: Option<(String, u64)>,
-    /// What happened before the host told, by message number. After a lost
+    taken: Option<(String, Position)>,
+    /// What happened before the host told, by message. After a lost
     /// connection, this can include all that became of the prompt.
-    seen: Vec<(u64, Fate)>,
+    seen: Vec<(Position, Fate)>,
 }
 
 /// What can decide what became of a prompt.
@@ -93,10 +107,10 @@ enum Fate {
 impl Sent {
     /// Whether that settles it, and if so, whether the user gets the text
     /// back.
-    fn settled_by(&self, seq: u64, fate: &Fate) -> Option<bool> {
+    fn settled_by(&self, at: Position, fate: &Fate) -> Option<bool> {
         let (mine, after) = self.taken.as_ref()?;
         match fate {
-            _ if seq <= *after => None,
+            _ if at <= *after => None,
             Fate::Turn => Some(false),
             Fate::Done(id) => (id == mine).then_some(false),
             Fate::Refused(id) => (id == mine).then_some(true),
@@ -118,8 +132,8 @@ pub struct Chat {
     pub needs_model: bool,
     compacting: bool,
     sent: Option<Sent>,
-    /// The number of the latest message.
-    seq: u64,
+    /// The latest message.
+    at: Position,
 }
 
 impl Default for Chat {
@@ -139,7 +153,7 @@ impl Chat {
             needs_model: false,
             compacting: false,
             sent: None,
-            seq: 0,
+            at: (0, 0),
         }
     }
 
@@ -173,20 +187,20 @@ impl Chat {
     fn settle(&mut self, fate: Fate) -> Option<String> {
         let sent = self.sent.as_mut()?;
         if sent.taken.is_none() {
-            sent.seen.push((self.seq, fate));
+            sent.seen.push((self.at, fate));
             return None;
         }
-        let back = sent.settled_by(self.seq, &fate)?;
+        let back = sent.settled_by(self.at, &fate)?;
         self.sent.take().map(|s| s.text).filter(|_| back)
     }
 
-    fn accepted(&mut self, id: String, after: Option<u64>) -> Option<String> {
+    fn accepted(&mut self, id: String, after: Option<Position>) -> Option<String> {
         let sent = self.sent.as_mut()?;
         // A host that does not say when: what was seen is not about this
         // prompt, as far as anybody can tell.
-        sent.taken = Some((id, after.unwrap_or(self.seq)));
+        sent.taken = Some((id, after.unwrap_or(self.at)));
         let mut seen = sent.seen.iter();
-        let back = seen.find_map(|(seq, fate)| sent.settled_by(*seq, fate))?;
+        let back = seen.find_map(|(at, fate)| sent.settled_by(*at, fate))?;
         self.sent.take().map(|s| s.text).filter(|_| back)
     }
 
@@ -250,8 +264,8 @@ impl Chat {
     }
 
     fn message(&mut self, message: HostMessage) -> Option<String> {
-        if let Some((_, seq)) = message.position() {
-            self.seq = seq;
+        if let Some(at) = message.position() {
+            self.at = at;
         }
         match message {
             HostMessage::RecordMessage(m) => return self.record(m.record.into_value()),
@@ -270,10 +284,9 @@ impl Chat {
                 let i = self.questions.iter().position(|q| q.dialog.id == *id);
                 let answer = i.and_then(|i| self.questions.remove(i).answer);
                 let how = match m.dialog_closed.reason {
-                    DialogClosedReason::Answered => match answer {
-                        Some(answer) => answer,
-                        None => "Answered".into(),
-                    },
+                    DialogClosedReason::Answered => answer
+                        .or_else(|| Some(Reply::of(m.dialog_closed.answer.as_ref()?)?.shown()))
+                        .unwrap_or_else(|| "Answered".into()),
                     DialogClosedReason::TimedOut => "No answer in time".into(),
                     DialogClosedReason::Withdrawn => "Not needed any more".into(),
                     DialogClosedReason::Cancelled => "Cancelled".into(),
@@ -402,7 +415,7 @@ mod tests {
         let accepted = Update::Accepted {
             key: "k-1".into(),
             id: "h-7".into(),
-            after: Some(1),
+            after: Some((1, 1)),
         };
         f.0.apply(accepted);
         // Somebody else's command.
@@ -419,7 +432,7 @@ mod tests {
         f.0.apply(Update::Accepted {
             key: "k-3".into(),
             id: "h-8".into(),
-            after: Some(f.1),
+            after: Some((1, f.1)),
         });
         let taken = json!({"type":"response","id":"h-8","command":"prompt","success":true,
             "data":{"disposition":"started"}});
@@ -488,11 +501,36 @@ mod tests {
             let ack = Update::Accepted {
                 key: "k-1".into(),
                 id: "h-7".into(),
-                after,
+                after: after.map(|seq| (1, seq)),
             };
             let got = f.0.apply(ack);
             assert_eq!(got.as_deref(), expected, "{messages:?} {after:?}");
             assert_eq!(f.0.sending().is_some(), waiting, "{messages:?} {after:?}");
+        }
+    }
+
+    /// The host's files came back from a backup while a prompt waited: the
+    /// numbers start lower again, in a later epoch.
+    #[test]
+    fn a_later_epoch_settles_a_prompt_also_with_lower_numbers() {
+        for late_ack in [false, true] {
+            let mut f = Feed(Chat::new(), 89);
+            f.send(json!({"status": "idle"}));
+            f.0.prompt_sent("k-1".into(), "hi".into());
+            let accepted = Update::Accepted {
+                key: "k-1".into(),
+                id: "h-7".into(),
+                after: Some((1, 90)),
+            };
+            let stopped = json!({"epoch": 2, "seq": 4, "status": "stopped"});
+            let stopped = Update::Message(serde_json::from_value(stopped).unwrap());
+            let mut updates = [accepted, stopped];
+            if late_ack {
+                updates.reverse();
+            }
+            let [first, second] = updates;
+            assert_eq!(f.0.apply(first), None);
+            assert_eq!(f.0.apply(second).as_deref(), Some("hi"));
         }
     }
 

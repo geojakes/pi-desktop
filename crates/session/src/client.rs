@@ -21,6 +21,10 @@ const RESEND_FOR: Duration = Duration::from_secs(proto::COMMAND_KEY_TTL.as_secs(
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LAST_RETRY: Duration = Duration::from_secs(5);
 
+/// Where a message is in a journal: its epoch and its number. A later epoch
+/// comes after, also if its numbers are lower because the host lost some.
+pub type Position = (u64, u64);
+
 /// What happens in a session, in order.
 #[derive(Debug, Clone)]
 pub enum Update {
@@ -34,11 +38,11 @@ pub enum Update {
     CaughtUp,
     /// A command went to Pi; `id` is in Pi's response to it. If the
     /// connection was lost in between, this comes after all that the command
-    /// did: it went to Pi after the message numbered `after`.
+    /// did: it went to Pi after the message `after`.
     Accepted {
         key: String,
         id: String,
-        after: Option<u64>,
+        after: Option<Position>,
     },
     /// A command will not run.
     Refused { key: String, problem: String },
@@ -313,7 +317,7 @@ impl<F: FnMut(Update)> Connection<F> {
                 Some(id) => Update::Accepted {
                     key,
                     id,
-                    after: ack.seq,
+                    after: ack.epoch.zip(ack.seq),
                 },
                 None => Update::Refused {
                     key,

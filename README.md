@@ -2,7 +2,7 @@
 
 A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-Phase **L1**, the local chat app, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). Still to come in L1: the sidebar with all sessions, a full prompt box, and rules for questions that nobody answers.
+Phase **L1**, the local chat app, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. Still to come in L1: a full prompt box, and rules for questions that nobody answers.
 
 ## Layout
 
@@ -18,7 +18,7 @@ Phase **L1**, the local chat app, is in progress. The app chats with your instal
 | `protocol/conformance/` | The host conformance suite: drives any host as a black box. |
 | `crates/wire/` | `pi-session-wire`: the session API's HTTP and WebSocket over a Unix socket, for both sides. |
 | `crates/host/` | `pi-host`: runs the Pi sessions of this device. Each session is saved in a SQLite journal, so it outlives the app and the host. |
-| `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |
+| `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `ListClient` the list of sessions, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |
 | `crates/app/` | The GPUI app. |
 
 ## Checks
@@ -42,7 +42,9 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 
 - **In the background.** `start` makes sure that `serve` runs, and prints where it listens. It runs a copy in the home folder, so the app can be moved or replaced. On macOS that is a launch agent, which `launchd` starts again after a crash or a login. A new version of the app replaces an older host once no session is busy.
 - **Home folder.** `host.db` (the list of sessions, and which folders you trust), `sessions/` (for each session its journal and Pi's own session file), `host.sock`, `host.log`. The app uses `~/Library/Application Support/Pi Desktop`.
-- **Trust.** Pi's RPC mode cannot ask whether to trust a project with its own Pi settings. pi-host finds those files, and refuses to make a session until the client says whether to use them. An answer already given in terminal Pi counts.
+- **Trust.** Pi's RPC mode cannot ask whether to trust a project with its own Pi settings. pi-host finds those files, and refuses to make a session until the client says whether to use them. An answer already given in terminal Pi counts. A changed answer does not interrupt Pi, but Pi stops as soon as it is done, and the next one starts with it.
+- **Titles.** A session is called what the user named it, else what an extension named it, else the first line of its first prompt. A name also goes to Pi, now or when it starts next.
+- **Typed answers.** The journal keeps what was chosen in a question, but never text that was typed into one: it can be a password.
 - **Lazy.** Opening a session does not start Pi. The first command does.
 - **Journal.** Everything a client is told is written to the journal first. A restarted host continues it in a new epoch: same journal id, same numbering, and recent command keys are still recognised. One host at a time can use a journal.
 - **Power cuts.** The start of an epoch is synced to disk before any client hears of it, and epochs are numbered by the clock. So a journal that lost its tail, or was restored from a backup, never passes for the one a client knew. Later records may be lost in a power cut; the next epoch replaces them.
@@ -61,10 +63,13 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 
 | Request | What it does |
 |---|---|
-| `GET /sessions` | All sessions, the last changed first. |
+| `GET /sessions` | All sessions, the last changed first, and the listed folders. |
+| `GET /sessions/live` | A WebSocket that sends the same list now and after changes, at most once a second. |
 | `POST /sessions` `{key, workspace: {folder}, trust?}` | Makes a session. The same key gives the same session. Status 409 with the code `trustNeeded` and the files in question if the user must decide first. |
 | `GET /sessions/{id}/live` | A WebSocket that speaks the session protocol below, one message per frame. |
 | `POST /sessions/{id}/stop` | Stops the session's Pi. |
+| `PATCH /sessions/{id}` `{title?, archived?, trust?}` | Renames, archives or restores a session. An archived one can be read, but takes no commands. |
+| `GET`, `POST`, `PATCH`, `DELETE /folders` `{path, trust?}` | The folders in the sidebar: list them, add one, change the trust answer, take one off the list, which archives its sessions. |
 | `DELETE /sessions/{id}` | Deletes the session and its files, never the project. |
 | `GET /host`, `GET /host/pi`, `POST /host/retire` | The host's build, which Pi it runs, and making way for a newer host. |
 
@@ -83,14 +88,14 @@ host -> client  {"epoch":1,"seq":1,"status":"starting"}
 host -> client  {"epoch":1,"seq":2,"status":"idle"}
 host -> client  {"caughtUp":{"epoch":1,"seq":2}}
 client -> host  {"command":{"type":"prompt","message":"list the files here"},"key":"k-1"}
-host -> client  {"ack":{"key":"k-1","id":"h-1"}}
+host -> client  {"ack":{"key":"k-1","id":"h-1","epoch":1,"seq":2}}
 host -> client  {"epoch":1,"seq":3,"record":{"id":"h-1","type":"response","command":"prompt","success":true,...}}
 host -> client  {"epoch":1,"seq":4,"status":"working"}
 host -> client  {"epoch":1,"seq":5,"record":{"type":"agent_start"}}
 ...
 host -> client  {"epoch":1,"seq":40,"dialog":{"id":"d-1","method":"confirm","title":"Run this command?"}}
 client -> host  {"answer":{"dialog":"d-1","confirmed":true}}
-host -> client  {"epoch":1,"seq":41,"dialogClosed":{"id":"d-1","reason":"answered"}}
+host -> client  {"epoch":1,"seq":41,"dialogClosed":{"id":"d-1","reason":"answered","answer":{"confirmed":true}}}
 ```
 
 A client that resumes with another journal's id (a new host, a lost journal) gets `"reset":true` and the whole journal again. A refused command's ack carries `error` and a `code`; only `unavailable` is worth retrying, with the same key.

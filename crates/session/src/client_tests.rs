@@ -219,7 +219,7 @@ fn a_command_without_an_ack_is_sent_again() {
     let updates = play.expect(&["lost", "connected", "caught up", "accepted"]);
     let Some(Update::Accepted {
         key: accepted,
-        after: Some(2),
+        after: Some((1, 2)),
         ..
     }) = updates.last()
     else {

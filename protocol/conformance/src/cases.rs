@@ -860,7 +860,7 @@ fn dialog_is_resent_and_first_answer_wins(h: &Harness) {
     );
 
     b.send(&json!({"answer": {"dialog": id, "confirmed": true}}));
-    let closed = json!({"id": id, "reason": "answered"});
+    let closed = json!({"id": id, "reason": "answered", "answer": {"confirmed": true}});
     assert_eq!(
         b.until(|m| m.get("dialogClosed").is_some()).last().unwrap()["dialogClosed"],
         closed
@@ -983,14 +983,19 @@ fn answer_dialog(recording: &str, prompt: &str, answer: Value, h: &Harness) -> V
     );
     let msgs = c.until(|m| m.get("dialog").is_some());
     let id = msgs.last().unwrap()["dialog"]["id"].clone();
-    let mut answer = answer;
-    answer["dialog"] = id;
-    c.send(&json!({ "answer": answer }));
+    let mut message = answer.clone();
+    message["dialog"] = id;
+    c.send(&json!({ "answer": message }));
     let rest = c.until(|m| record_type(m) == "agent_settled" || m["status"] == "restarting");
     assert_ne!(
         rest.last().unwrap()["status"],
         "restarting",
         "Pi did not get the answer that was sent (Fake Pi exits on a wrong id or answer)"
+    );
+    let closed = rest.iter().find_map(|m| m.get("dialogClosed")).unwrap();
+    assert_eq!(
+        closed["answer"], answer,
+        "other clients see what was chosen"
     );
     rest
 }

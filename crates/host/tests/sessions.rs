@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use host_conformance::scratch_dir;
 use pi_session::{
-    ApiFailure, AssistantBlock, Chat, Connection, Host, Reply, SessionClient, Starter, ToolStatus,
-    TranscriptItem, Update,
+    ApiFailure, AssistantBlock, Chat, Connection, Host, ListClient, ListUpdate, Reply,
+    SessionClient, Starter, ToolStatus, TranscriptItem, Update,
 };
-use pi_session_protocol::{CreateSession, SessionInfo, Status};
+use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, SessionList, Status};
 use serde_json::json;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -523,9 +523,13 @@ fn a_session_says_why_pi_does_not_run() {
     w.until("stopped", |c| c.status == Status::Stopped);
 
     std::fs::rename(desk.dir.join("app"), desk.dir.join("moved")).unwrap();
+    // Its past can be read, but Pi is not started in a missing folder.
     w.prompt("Say hello");
-    w.until("failed", |c| c.status == Status::Failed && !c.is_working());
+    w.until("refused", |c| !c.is_working());
     assert!(w.has(|i| is_notice(i, "is not there any more")));
+    assert_eq!(w.chat.status, Status::Stopped);
+    assert_eq!(w.prompts(), 1);
+    assert!(host.list().unwrap().folders[0].missing);
 
     // Pi itself fails, and says something about it.
     std::fs::rename(desk.dir.join("moved"), desk.dir.join("app")).unwrap();
@@ -819,6 +823,7 @@ fn bare_session(dir: &Path, env: &[(&str, &str)]) -> std::sync::Arc<pi_host::ses
         pi_version: None,
         start_now: false,
         observer: None,
+        refuse: None,
         idle_timeout: None,
         max_restarts: 0,
     };
@@ -1019,4 +1024,434 @@ fn what_a_window_shows_of_real_sessions() {
         panic!("{:#?}", w.chat.transcript.items);
     };
     assert_eq!(blocks, &[AssistantBlock::Text(text.into())]);
+}
+
+fn archive(archived: bool) -> ChangeSession {
+    ChangeSession {
+        archived: Some(archived),
+        title: None,
+        trust: None,
+    }
+}
+
+fn rename(title: &str) -> ChangeSession {
+    serde_json::from_value(json!({ "title": title })).unwrap()
+}
+
+/// Waits for a list that satisfies `done`.
+fn list_until(
+    lists: &Receiver<ListUpdate>,
+    what: &str,
+    done: impl Fn(&SessionList) -> bool,
+) -> SessionList {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lists.recv_timeout(left) {
+            Ok(ListUpdate::List(list)) if done(&list) => return list,
+            Ok(_) => {}
+            Err(_) => panic!("timed out waiting: {what}"),
+        }
+    }
+}
+
+#[test]
+fn the_sidebar_hears_of_every_change() {
+    let desk = Desk::new(&[("app", "tool-call 3"), ("other", "chat 0")]);
+    let host = desk.host();
+    let (tx, lists) = channel();
+    let _list = ListClient::connect(host.clone(), move |u| {
+        let _ = tx.send(u);
+    });
+    let list = list_until(&lists, "a list", |_| true);
+    assert!(list.sessions.is_empty() && list.folders.is_empty());
+
+    let app = desk.create(&host, "app");
+    let list = list_until(&lists, "the session", |l| l.sessions.len() == 1);
+    assert_eq!(list.sessions[0].title, None);
+    assert_eq!(
+        list.folders[0].path,
+        app.workspace.folder.to_string().parse().unwrap()
+    );
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("list the files here\nand sort them");
+    let list = list_until(&lists, "work", |l| l.sessions[0].status == Status::Working);
+    assert_eq!(
+        list.sessions[0].title.as_deref(),
+        Some("list the files here")
+    );
+    list_until(&lists, "rest", |l| l.sessions[0].status == Status::Idle);
+
+    // The latest prompt is first. Making a session counts too.
+    desk.create(&host, "other");
+    let titles = |l: &SessionList| -> Vec<Option<String>> {
+        l.sessions.iter().map(|s| s.title.clone()).collect()
+    };
+    let list = list_until(&lists, "two sessions", |l| l.sessions.len() == 2);
+    assert_eq!(titles(&list), [None, Some("list the files here".into())]);
+
+    std::fs::rename(desk.dir.join("other"), desk.dir.join("moved")).unwrap();
+    list_until(&lists, "the folder is missing", |l| l.folders[1].missing);
+    host.change(&app.id, &rename("Files")).unwrap();
+    list_until(&lists, "the name", |l| {
+        titles(l).contains(&Some("Files".into()))
+    });
+    // The client comes back after the host.
+    desk.kill_host();
+    list_until(&lists, "the list is true", |l| {
+        l.sessions.iter().all(|s| s.status == Status::Stopped)
+    });
+    host.delete(&app.id).unwrap();
+    list_until(&lists, "one is gone", |l| l.sessions.len() == 1);
+}
+
+#[test]
+fn pi_learns_the_name_of_a_session() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.ask("Say hello");
+    host.change(&app.id, &rename("  My greeting \n")).unwrap();
+    // Fake Pi only says that it got the command.
+    w.until("Pi is told", |c| {
+        let mut items = c.transcript.items.iter();
+        items.any(|i| is_notice(i, "set_session_name"))
+    });
+    host.stop(&app.id).unwrap();
+    w.until("stopped", |c| c.status == Status::Stopped);
+    w.ask("Say hello");
+    assert!(!desk.pis("app")[1].contains("--name"), "it was told");
+
+    // While Pi is stopped, its next start tells it, once.
+    for (title, name) in [("Hello", "--name Hello"), ("", "--name Say hello")] {
+        host.stop(&app.id).unwrap();
+        w.until("stopped", |c| c.status == Status::Stopped);
+        host.change(&app.id, &rename(title)).unwrap();
+        w.ask("Say hello");
+        let last = desk.pis("app").pop().unwrap();
+        assert!(
+            last.ends_with(name) || last.contains(&format!("{name} ")),
+            "{last}"
+        );
+    }
+    assert_eq!(
+        host.sessions().unwrap()[0].title.as_deref(),
+        Some("Say hello")
+    );
+    host.stop(&app.id).unwrap();
+    w.until("stopped", |c| c.status == Status::Stopped);
+    w.ask("Say hello");
+    assert!(!desk.pis("app").pop().unwrap().contains("--name"));
+}
+
+#[test]
+fn an_archived_session_rests() {
+    let desk = Desk::new(&[("app", "chat 8")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Say hello");
+    w.until("runs", |c| c.transcript.running);
+    assert!(host.change(&app.id, &archive(true)).unwrap().archived);
+    w.until("stopped", |c| c.status == Status::Stopped);
+    // It can be read, but not used.
+    let mut late = Window::open(&host, &app);
+    late.until("loaded", |c| c.loaded);
+    assert_eq!(late.prompts(), 1);
+    late.prompt("Say hello");
+    late.until("refused", |c| !c.is_working());
+    assert!(late.has(|i| is_notice(i, "archived")));
+    assert_eq!(desk.pis("app").len(), 1);
+
+    assert!(!host.change(&app.id, &archive(false)).unwrap().archived);
+    late.ask("Say hello");
+    assert_eq!(late.prompts(), 2);
+}
+
+/// A prompt waits for Pi to exit, to go to the next one. A stop also ends that.
+#[test]
+fn a_stop_is_also_for_prompts_that_wait() {
+    // Pi takes a second to exit.
+    let desk = Desk::new(&[("app", "chat 0 1000")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    type Act = fn(&Host, &SessionInfo);
+    let stops: [Act; 3] = [
+        |host, app| drop(host.stop(&app.id).unwrap()),
+        |host, app| drop(host.change(&app.id, &archive(true)).unwrap()),
+        |host, app| host.remove_folder(&app.workspace.folder).unwrap(),
+    ];
+    for (i, stop) in stops.iter().enumerate() {
+        w.ask("Say hello");
+        host.stop(&app.id).unwrap();
+        w.prompt("Say hello");
+        std::thread::sleep(Duration::from_millis(200));
+        stop(&host, &app);
+        w.until("the prompt is refused", |c| !c.is_working());
+        w.until("stopped", |c| c.status == Status::Stopped);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((desk.pis("app").len(), w.prompts()), (i + 1, i + 1));
+        assert_eq!(host.sessions().unwrap()[0].status, Status::Stopped);
+        host.change(&app.id, &archive(false)).unwrap();
+    }
+    // What comes after a stop starts Pi, as before.
+    w.ask("Say hello");
+}
+
+#[test]
+fn a_turn_can_be_stopped_when_the_folder_is_gone() {
+    let desk = Desk::new(&[("app", "abort 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Write a long essay");
+    w.until("Pi writes", |c| c.transcript.items.len() > 1);
+    std::fs::rename(desk.dir.join("app"), desk.dir.join("moved")).unwrap();
+    w.client.send(json!({"type": "abort"}));
+    w.until("Pi has stopped", |c| !c.is_working());
+    assert!(w.has(|i| is_notice(i, "Stopped.")));
+    assert!(!w.has(|i| is_notice(i, "is not there any more")));
+}
+
+/// Lists of the first version had no titles.
+#[test]
+fn sessions_from_before_titles_get_theirs() {
+    let desk = Desk::new(&[("app", "chat 0"), ("new", "chat 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    Window::open(&host, &app).ask("Say hello\nand goodbye");
+    desk.create(&host, "new");
+    desk.kill_host();
+    let db = rusqlite::Connection::open(desk.starter.home.join("host.db")).unwrap();
+    for column in [
+        "archived",
+        "user_name",
+        "pi_name",
+        "first_prompt",
+        "untold_name",
+        "told_name",
+    ] {
+        let sql = format!("ALTER TABLE sessions DROP COLUMN {column}");
+        db.execute_batch(&sql).unwrap();
+    }
+    db.execute_batch("DELETE FROM folders; PRAGMA user_version = 1")
+        .unwrap();
+    drop(db);
+
+    let host = desk.host();
+    let sessions = host.sessions().unwrap();
+    let title = |id: &str| {
+        sessions
+            .iter()
+            .find(|s| *s.id == *id)
+            .unwrap()
+            .title
+            .clone()
+    };
+    // Fake Pi says what was recorded, whatever it is asked.
+    assert_eq!(title(&app.id).as_deref(), Some("Say hello"));
+    assert_eq!(sessions.iter().filter(|s| s.title.is_none()).count(), 1);
+}
+
+#[test]
+fn folders_in_the_sidebar() {
+    let desk = Desk::new(&[("app", "chat 0"), ("empty", "chat 0")]);
+    let settings = desk.dir.join("app/.pi/settings.json");
+    std::fs::create_dir(desk.dir.join("app/.pi")).unwrap();
+    std::fs::write(&settings, "{}").unwrap();
+    let host = desk.host();
+    let path = |name: &str| desk.dir.join(name).display().to_string();
+    let listed = || -> Vec<(String, Option<bool>)> {
+        let folders = host.list().unwrap().folders;
+        folders
+            .iter()
+            .map(|f| (f.path.to_string(), f.trust))
+            .collect()
+    };
+    // Also under another name for the same folder.
+    host.add_folder(&path("empty")).unwrap();
+    host.add_folder(&path("app/../empty")).unwrap();
+    assert_eq!(listed(), [(path("empty"), None)]);
+    assert!(host.add_folder(&path("nowhere")).is_err());
+    let unlisted = host.trust_folder(&path("app"), true).unwrap_err();
+    assert!(matches!(unlisted, ApiFailure::Refused(p) if p.code == "notFound"));
+
+    let app = host.create(&desk.request("app", "a", Some(false))).unwrap();
+    let mut w = Window::open(&host, &app);
+    w.ask("Say hello");
+    // The next Pi gets the new answer.
+    assert_eq!(
+        host.trust_folder(&path("app"), true).unwrap().trust,
+        Some(true)
+    );
+    w.until("stopped", |c| c.status == Status::Stopped);
+    w.ask("Say hello");
+    let pis = desk.pis("app");
+    assert!(
+        pis[0].contains("--no-approve") && pis[1].contains(" --approve"),
+        "{pis:?}"
+    );
+
+    host.remove_folder(&path("app")).unwrap();
+    assert_eq!(listed(), [(path("empty"), None)]);
+    assert!(settings.exists(), "its files stay");
+    w.until("stopped", |c| c.status == Status::Stopped);
+    assert!(host.sessions().unwrap()[0].archived);
+    // Coming back, it is a folder that nobody has answered for.
+    let ApiFailure::Refused(asks) = host.change(&app.id, &archive(false)).unwrap_err() else {
+        panic!()
+    };
+    assert_eq!(asks.code, "trustNeeded");
+    assert_eq!(asks.resources, [settings.display().to_string()]);
+    let restore = ChangeSession {
+        trust: Some(true),
+        ..archive(false)
+    };
+    assert!(!host.change(&app.id, &restore).unwrap().archived);
+    assert_eq!(listed(), [(path("app"), Some(true)), (path("empty"), None)]);
+}
+
+/// A new trust answer does not interrupt anything, but holds right after.
+#[test]
+fn a_busy_pi_goes_once_it_is_done_with_the_old_trust_answer() {
+    let desk = Desk::new(&[("app", "dialog 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    host.trust_folder(&app.workspace.folder, false).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(w.chat.questions.len(), 1);
+    w.confirm(true);
+    w.until("done", |c| c.status == Status::Idle);
+    // Nobody has to send anything for that.
+    w.until("stopped", |c| c.status == Status::Stopped);
+    assert_eq!(desk.pis("app").len(), 1);
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    let pis = desk.pis("app");
+    assert!(pis.len() == 2 && pis[1].contains("--no-approve"), "{pis:?}");
+}
+
+/// A prompt can be there the moment that Pi is done.
+#[test]
+fn the_next_prompt_never_goes_to_a_pi_with_the_old_trust_answer() {
+    let desk = Desk::new(&[("app", "dialog 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    for round in 1..=5 {
+        w.prompt("Clean the build");
+        w.until("the question", |c| !c.questions.is_empty());
+        let pis = desk.pis("app");
+        assert_eq!(pis.len(), round, "{pis:?}");
+        host.trust_folder(&app.workspace.folder, round % 2 == 0)
+            .unwrap();
+        w.confirm(true);
+        w.until("done", |c| c.questions.is_empty() && !c.is_working());
+    }
+}
+
+#[test]
+fn an_answer_is_kept_but_never_typed_text() {
+    let desk = Desk::new(&[("app", "ask.jsonl 0")]);
+    let ask = |id: &str, method: &str| {
+        json!({"type": "extension_ui_request", "id": id, "method": method,
+            "title": method, "options": ["red", "blue"]})
+    };
+    let answer = |id: &str, key: &str, value: serde_json::Value| json!({"type": "extension_ui_response", "id": id, key: value});
+    let mut records = vec![
+        json!({"recording": 1, "scenario": "ask", "pi": "1.10.0", "description": ""}),
+        json!({"t": 0, "in": {"id": "r-1", "type": "get_state"}}),
+        json!({"t": 0, "out": {"id": "r-1", "type": "response", "command": "get_state", "success": true}}),
+    ];
+    let secret = "hunter2-typed-secret";
+    let asked = [
+        ("confirm", "confirmed", json!(false), Reply::No, "No"),
+        (
+            "select",
+            "value",
+            json!("blue"),
+            Reply::Value("blue".into()),
+            "blue",
+        ),
+        (
+            "input",
+            "value",
+            json!(secret),
+            Reply::Value(secret.into()),
+            "Answered",
+        ),
+        (
+            "editor",
+            "value",
+            json!(secret),
+            Reply::Value(secret.into()),
+            "Answered",
+        ),
+        (
+            "input",
+            "cancelled",
+            json!(true),
+            Reply::Cancel,
+            "Cancelled",
+        ),
+    ];
+    for (i, (method, key, value, ..)) in asked.iter().enumerate() {
+        let id = format!("q-{i}");
+        records.push(json!({"t": 0, "out": ask(&id, method)}));
+        records.push(json!({"t": 0, "in": answer(&id, key, value.clone())}));
+    }
+    let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(desk.dir.join("app/ask.jsonl"), lines).unwrap();
+
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    w.client.send(json!({"type": "get_state"}));
+    for (.., reply, _) in &asked {
+        w.until("a question", |c| !c.questions.is_empty());
+        let id = w.chat.questions[0].dialog.id.clone();
+        w.client.answer(w.chat.reply(&id, reply).unwrap());
+        w.until("it is answered", |c| {
+            c.questions.iter().all(|q| q.dialog.id != id)
+        });
+    }
+    // What a window sees that opens later.
+    let mut late = Window::open(&host, &app);
+    late.until("loaded", |c| c.loaded);
+    let outcomes = late.chat.transcript.items.iter().filter_map(|i| match i {
+        TranscriptItem::Question { outcome, .. } => outcome.as_deref(),
+        _ => None,
+    });
+    let expected: Vec<&str> = asked.iter().map(|a| a.4).collect();
+    assert_eq!(outcomes.collect::<Vec<_>>(), expected);
+
+    // Nor is it anywhere else in pi-host's folder.
+    fn files(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else if path.is_file() {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    files(&desk.starter.home, &mut found);
+    assert!(found.iter().any(|f| f.ends_with("journal.db")));
+    for file in found {
+        let bytes = std::fs::read(&file).unwrap();
+        let hit = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
+        assert!(!hit, "{} has the typed text", file.display());
+    }
 }
