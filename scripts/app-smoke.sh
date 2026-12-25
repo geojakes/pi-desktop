@@ -2,7 +2,8 @@
 # Starts the app the way a user does, and checks that it works with its host:
 #   - it starts pi-host and makes a session in the folder it is given;
 #   - pi-host and the session outlive the app;
-#   - started again, the app opens that session and does not make another.
+#   - started again, the app opens that session and does not make another;
+#   - a crash is in the app's own log, and the next start knows of it.
 #
 # Usage: scripts/app-smoke.sh APP_PROGRAM FAKE_PI [SCREENSHOT.png]
 # Needs a screen (on Linux: run it under xvfb-run) and curl.
@@ -71,5 +72,18 @@ if [ -n "$SHOT" ]; then
   sleep 2
   if [ "$(uname)" = Darwin ]; then screencapture -x "$SHOT"; else import -window root "$SHOT"; fi || echo "no screenshot"
 fi
+stop
+[ ! -e "$PI_DESKTOP_HOME/app.crashed" ] || { echo "quitting counts as a crash"; exit 1; }
+
+# As macOS starts it, with nowhere to write to.
+"$APP" >/dev/null 2>&1 & PID=$!
+wait_for "the app to open the session" connected 3
+kill -SEGV "$PID"
+wait "$PID" 2>/dev/null || true
+grep -q "pi-desktop: crashed: SIGSEGV" "$PI_DESKTOP_HOME/app.log" || { echo "the crash is not in the log"; exit 1; }
+[ -e "$PI_DESKTOP_HOME/app.crashed" ] || { echo "the crash left no mark"; exit 1; }
+start
+wait_for "the app to open the session" connected 4
+[ ! -e "$PI_DESKTOP_HOME/app.crashed" ] || { echo "the mark of the crash stays"; exit 1; }
 stop
 echo "The app works with its host."

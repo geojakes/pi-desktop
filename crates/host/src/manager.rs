@@ -653,6 +653,10 @@ impl Manager {
             .collect()
     }
 
+    pub fn has_clients(&self) -> bool {
+        self.presence.nobody_since().is_none()
+    }
+
     /// Stops taking work if there is none. False if a session is busy.
     pub fn retire(&self) -> bool {
         let _one_at_a_time = self.retiring.lock().unwrap_or_else(|e| e.into_inner());

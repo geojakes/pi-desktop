@@ -7,6 +7,8 @@
 
 #![cfg(unix)]
 
+pub mod panics;
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;

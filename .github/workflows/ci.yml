@@ -45,6 +45,8 @@ jobs:
       - run: cargo test --workspace
       - name: A key in the real Keychain
         run: cargo test -p pi-host --test providers -- --ignored
+      - name: The app is deleted, with a real launch agent
+        run: cargo test -p pi-host --test sessions -- --ignored
       - name: Build Pi Desktop.app
         run: ./scripts/macos-app.sh
       - name: Start the app
@@ -97,6 +99,8 @@ jobs:
       - run: cargo test --workspace
       - name: A key in the real Keychain
         run: cargo test -p pi-host --test providers -- --ignored
+      - name: The app is deleted, with a real launch agent
+        run: cargo test -p pi-host --test sessions -- --ignored
       - name: Build Pi Desktop.app for Apple silicon, as build.yml does
         run: |
           rustup target add aarch64-apple-darwin

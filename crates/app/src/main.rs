@@ -10,10 +10,13 @@
 //! Environment, for tests: `PI_DESKTOP_HOME` keeps the sessions elsewhere,
 //! and starts a separate host for them, without a launch agent.
 
+mod about;
 mod card;
 mod change;
+mod crash;
 mod dock;
 mod mcp;
+mod menu;
 mod open;
 mod pictures;
 mod prompt;
@@ -35,6 +38,7 @@ fn main() {
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let folder = folder.map(|f| f.canonicalize().unwrap_or(f));
     let starter = starter();
+    let crashed = crash::watch(&starter.home);
     let drafts = Drafts::new(starter.home.join("drafts"));
 
     gpui_kit::application()
@@ -48,12 +52,6 @@ fn main() {
                 async {}
             })
             .detach();
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1080.), px(720.)), cx)),
                 titlebar: Some(TitlebarOptions {
@@ -63,18 +61,43 @@ fn main() {
                 ..Default::default()
             };
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| view::AppView::new(starter, drafts, folder, window, cx))
+                cx.new(|cx| view::AppView::new(starter, drafts, folder, crashed, window, cx))
             });
-            cx.spawn(async move |_| {
-                // Else the app would go on with nothing to see.
-                if let Err(e) = opened.await {
-                    eprintln!("pi-desktop: cannot open a window: {e:#}");
-                    std::process::exit(1);
-                }
+            cx.spawn(async move |cx| {
+                let (window, view) = match opened.await {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        // Else the app would go on with nothing to see.
+                        eprintln!("pi-desktop: cannot open a window: {e:#}");
+                        if cfg!(target_os = "macos") {
+                            show_alert(&format!("{e:#}"));
+                        }
+                        std::process::exit(1);
+                    }
+                };
+                cx.update(|cx| {
+                    menu::init(window, &view, cx);
+                    // The About window alone is of no use.
+                    cx.on_window_closed(move |cx, closed| {
+                        if closed == window.window_id() {
+                            cx.quit();
+                        }
+                    })
+                    .detach();
+                });
             })
             .detach();
             cx.activate(true);
         });
+}
+
+/// Tells why there is no window, to a user who started the app in Finder.
+fn show_alert(why: &str) {
+    const SHOW: &str = "on run argv
+        display alert \"Pi Desktop can't open its window\" message (item 1 of argv) as critical giving up after 60
+    end run";
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    let _ = cmd.args(["-e", SHOW, why]).status();
 }
 
 /// How to start this device's host. The program is next to the app's own.

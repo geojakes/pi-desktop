@@ -535,7 +535,8 @@ impl Session {
                 self.changed.notify_all();
                 continue;
             }
-            eprintln!("pi-host: {why}");
+            // Pi's own words stay out of the log: they can quote anything.
+            eprintln!("pi-host: {}", why.lines().next().unwrap_or_default());
             let now = Instant::now();
             st.crashes.retain(|t| now - *t < CRASH_WINDOW);
             st.crashes.push(now);
@@ -615,7 +616,6 @@ impl Session {
         spawn("pi-stderr", move || {
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line);
-                eprintln!("pi: {line}");
                 let mut st = session.lock();
                 if st.epoch == epoch {
                     st.keep_stderr(&line);
@@ -701,9 +701,10 @@ impl Session {
                     st.on_record(record);
                     self.changed.notify_all();
                 }
+                // What it says stays out of the log: it can be a part of a reply.
                 _ => eprintln!(
-                    "pi-host: ignoring a line from Pi that is not a record: {}",
-                    String::from_utf8_lossy(&line[..line.len().min(200)])
+                    "pi-host: ignoring a line from Pi that is not a record ({} bytes)",
+                    line.len()
                 ),
             }
         }

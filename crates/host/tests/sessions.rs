@@ -1029,6 +1029,113 @@ fn an_update_replaces_an_idle_host_and_leaves_a_busy_one() {
     }
 }
 
+/// There is no uninstaller: the user drags the app to the Trash.
+#[test]
+fn the_host_ends_once_the_app_is_deleted() {
+    let mut desk = Desk::new(&[("app", "dialog 0")]);
+    let app = desk.dir.join("app-of-the-user");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi-host"), &app).unwrap();
+    desk.starter.pi_host = app.clone();
+    let look = ["--look-for-app-ms", "50"].map(String::from);
+    desk.starter.serve_args.extend(look);
+    let host = desk.host();
+    let pid = desk.host_pid();
+    let stays = |why: &str| {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(alive(&pid), "{why}");
+    };
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    stays("the app is there");
+    std::fs::rename(&app, desk.dir.join("in the Trash")).unwrap();
+    stays("a window is open");
+    let room = w.room;
+    drop(w.updates);
+    drop(room);
+    stays("Pi asks something");
+    let mut w = Window::open(&host, &host.sessions().unwrap()[0]);
+    w.until("the question", |c| !c.questions.is_empty());
+    w.confirm(true);
+    w.until("done", |c| c.status == Status::Idle);
+    drop(w);
+    wait_until("the host has gone", || !alive(&pid));
+
+    // The user changes their mind.
+    std::fs::rename(desk.dir.join("in the Trash"), &app).unwrap();
+    assert_eq!(desk.host().sessions().unwrap().len(), 1);
+}
+
+/// The same, with the launch agent that would start the host again. It is
+/// added to the user's own, so this only runs when asked for.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "adds a launch agent for a moment"]
+fn launchd_does_not_start_the_host_of_a_deleted_app() {
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let app = desk.dir.join("app-of-the-user");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi-host"), &app).unwrap();
+    desk.starter.pi_host = app.clone();
+    let label = format!("dev.pi-desktop.test-{}", std::process::id());
+    desk.starter.launch_agent = Some(label.clone());
+    let look = ["--look-for-app-ms", "50"].map(String::from);
+    desk.starter.serve_args.extend(look);
+    let agents = std::env::home_dir().unwrap().join("Library/LaunchAgents");
+    let file = agents.join(format!("{label}.plist"));
+    let uid = Command::new("id").arg("-u").output().unwrap().stdout;
+    let service = format!("gui/{}/{label}", String::from_utf8(uid).unwrap().trim());
+    let job = || {
+        let out = Command::new("launchctl").args(["print", &service]).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+
+    let host = desk.host();
+    let pid = desk.host_pid();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.ask("Say hello");
+    drop(w);
+    assert!(file.exists());
+    assert!(job().contains(&format!("pid = {pid}\n")), "{}", job());
+    // launchd starts a host again that did not end by itself.
+    kill("-KILL", &pid);
+    wait_until("launchd has started it again", || desk.host_pid() != pid);
+    let pid = desk.host_pid();
+
+    std::fs::remove_file(&app).unwrap();
+    wait_until("the host has gone", || !alive(&pid));
+    // launchd waits up to ten seconds before it starts something again.
+    std::thread::sleep(Duration::from_secs(15));
+    let after = job();
+    let _ = Command::new("launchctl")
+        .args(["bootout", &service])
+        .status();
+    assert!(!after.contains("pid = "), "{after}");
+    assert!(!file.exists());
+}
+
+/// What Pi writes can be a part of a prompt or a reply, or a key.
+#[test]
+fn the_log_does_not_quote_pi() {
+    let desk = Desk::new(&[("app", "chat 0")]);
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\n\
+                  echo sk-one; echo sk-two >&2; exit 1\n";
+    write_program(&desk.dir.join("pi"), script);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.until("Pi has failed", |c| c.status == Status::Failed);
+    // The user does get to see it.
+    let shown = format!("{:?}", w.seen);
+    assert!(shown.contains("sk-two"), "{shown}");
+    let log = desk.starter.home.join("host.log");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("Pi stopped unexpectedly"), "{text}");
+    assert!(text.contains("(6 bytes)"), "{text}");
+    assert!(!text.contains("sk-"), "{text}");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = log.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 /// Pi can be idle and still have something to do.
 #[test]
 fn an_update_waits_for_a_question_and_for_a_command() {

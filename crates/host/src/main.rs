@@ -29,7 +29,7 @@ mod unix {
     use pi_host::presence::{Presence, UNATTENDED};
     use pi_host::process::{self, stop_leftover_pi};
     use pi_host::session::{Config, PiLaunch, Session};
-    use pi_host::{api, serve, start};
+    use pi_host::{api, removed, serve, start};
     use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
 
@@ -65,7 +65,9 @@ options of serve and session:
                         any client connected (default: 30 minutes)
   --max-restarts N      give up after N crashes in a minute (default 5)
 
-option of serve:
+options of serve:
+  --look-for-app-ms N   look every N ms whether the app has been deleted, and
+                        end if so (default: a minute)
   --security-tool PATH  what keeps API keys, called as macOS's `security` is
                         (default: that one on macOS, and Pi's auth.json elsewhere)
 
@@ -90,11 +92,13 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         max_restarts: Option<u32>,
         unattended_timeout: Option<Duration>,
         security_tool: Option<PathBuf>,
+        look_for_app: Option<Duration>,
         /// What follows `--`.
         rest: Vec<String>,
     }
 
     pub fn main() {
+        pi_session_wire::panics::log("pi-host", |_| {});
         let mut args = std::env::args().skip(1);
         match args.next().as_deref() {
             Some("session") => {
@@ -170,6 +174,9 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 "--unattended-timeout-ms" => {
                     o.unattended_timeout = Some(Duration::from_millis(number(value())))
                 }
+                "--look-for-app-ms" => {
+                    o.look_for_app = Some(Duration::from_millis(number(value())))
+                }
                 "--max-restarts" => {
                     o.max_restarts = Some(number(value()).try_into().unwrap_or(u32::MAX))
                 }
@@ -211,7 +218,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         writeln!(&lock, "{}", std::process::id())?;
         let listener = serve::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
         let manager = Manager::new(manager::Options {
-            home,
+            home: home.clone(),
             pi_bin: o.pi_bin,
             login_env: o.login_env,
             idle_timeout: Some(o.idle_timeout.unwrap_or(IDLE_TIMEOUT)),
@@ -235,6 +242,14 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
             retire,
         });
         std::thread::spawn(move || api::serve(api, listener));
+        {
+            let (stop, manager) = (stop.clone(), manager.clone());
+            let look = o.look_for_app.unwrap_or(removed::LOOK);
+            std::thread::spawn(move || {
+                removed::wait(&manager, &home, look);
+                let _ = stop.send(());
+            });
+        }
         std::thread::spawn(move || {
             signals.forever().next();
             let _ = stop.send(());
