@@ -5,13 +5,14 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::harness;
-use host_conformance::{Client, Launch, RunningHost, is_delta, lasting, record_type};
+use host_conformance::{
+    Client, Launch, RunningHost, is_delta, lasting, record_type, write_program,
+};
 use serde_json::{Value, json};
 
 fn prompt(text: &str) -> Value {
@@ -43,8 +44,7 @@ fn position(m: &Value) -> (u64, u64) {
 
 fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, text).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&path, text);
     path
 }
 

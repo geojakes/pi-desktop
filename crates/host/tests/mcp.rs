@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use host_conformance::scratch_dir;
+use host_conformance::{scratch_dir, write_program};
 use pi_session::{
     Host, McpClient, McpIntent, McpServers, McpStep, McpUpdate, Room, SessionClient, Starter,
     Update, When, new_server,
@@ -83,7 +83,7 @@ impl Desk {
         // It looks for `mcp.json` itself.
         let pi_host = dir.join("pi-host");
         let program = env!("CARGO_BIN_EXE_pi-host");
-        write_program(&pi_host, &format!("#!/bin/sh\n{env} '{program}' \"$@\"\n"));
+        write_program(&pi_host, format!("#!/bin/sh\n{env} '{program}' \"$@\"\n"));
         let starter = Starter {
             pi_host,
             home: dir.join("home"),
@@ -193,11 +193,6 @@ fn runs(pid: &str) -> bool {
         .trim()
         .to_owned();
     !stat.is_empty() && !stat.starts_with('Z')
-}
-
-fn write_program(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -650,6 +645,24 @@ fn a_sign_in_that_is_being_renewed_is_not_lost() {
     let mut both = desk.terminal();
     both.retain(|(name, _)| name == "my-web");
     assert_eq!(both, [("my-web".into(), "connected".into())]);
+}
+
+#[test]
+fn a_host_that_stops_ends_a_sign_in() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let url = format!("http://127.0.0.1:{}/mcp", desk.port);
+    screen.add(new_server("my-web", &url).unwrap());
+    screen.state("my-web", State::NeedsSignIn);
+    screen.begin("my-web", McpIntent::SignIn);
+    screen.page();
+    assert_eq!(desk.helpers("login"), 1);
+    // The window is still open, and asks for the list after the sign-in.
+    desk.stop();
+    wait_until("no Pi is left", || {
+        desk.helpers("login") + desk.helpers("list") == 0
+    });
 }
 
 #[test]

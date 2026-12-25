@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use host_conformance::scratch_dir;
+use host_conformance::{scratch_dir, write_program};
 use pi_session::{
     ApiFailure, AssistantBlock, Chat, Connection, Controls, Host, Left, ListClient, ListUpdate,
     Message, Picture, Reply, Room, SessionClient, Starter, ToolStatus, TranscriptItem, Update,
@@ -58,8 +58,7 @@ impl Desk {
             fake.display()
         );
         let pi = dir.join("pi");
-        std::fs::write(&pi, script).unwrap();
-        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&pi, script);
         let starter = Starter {
             pi_host: env!("CARGO_BIN_EXE_pi-host").into(),
             home: dir.join("home"),
@@ -849,8 +848,7 @@ fn pi_has_the_login_shells_umask() {
     let mut desk = Desk::new(&[("app", "chat 0")]);
     let script = |name: &str, text: String| {
         let path = desk.dir.join(name);
-        std::fs::write(&path, text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, text);
         path
     };
     let shell = script("shell", "#!/bin/sh\numask 027\neval \"$4\"\n".into());
@@ -952,18 +950,15 @@ fn a_host_retires_also_when_the_asker_has_gone() {
 /// Another build of pi-host: the same program with other bytes.
 fn other_build(dir: &Path) -> PathBuf {
     let path = dir.join("other-pi-host");
-    std::fs::copy(env!("CARGO_BIN_EXE_pi-host"), &path).unwrap();
+    let mut program = std::fs::read(env!("CARGO_BIN_EXE_pi-host")).unwrap();
+    if !cfg!(target_os = "macos") {
+        program.extend(b"other");
+    }
+    write_program(&path, program);
     if cfg!(target_os = "macos") {
         let sign = ["--force", "--sign", "-", "--identifier", "other"];
         let done = Command::new("codesign").args(sign).arg(&path).status();
         assert!(done.unwrap().success());
-    } else {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        f.write_all(b"other").unwrap();
     }
     path
 }

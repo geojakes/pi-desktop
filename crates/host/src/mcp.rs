@@ -499,8 +499,8 @@ impl Pi {
             .stderr(Stdio::piped())
             .process_group(0);
         process::with_umask(&mut cmd, self.found.umask);
-        let mut child = cmd
-            .spawn()
+        let busy = self.is_renewing();
+        let (mut child, _listed) = process::start(&mut cmd, busy.clone())
             .map_err(|e| format!("Pi could not start: {e}"))?;
         let mut out = BufReader::new(child.stdout.take().expect("piped"));
         let mut problems = child.stderr.take().expect("piped");
@@ -513,7 +513,6 @@ impl Pi {
             });
             let ended = &ended;
             let pid = Pid::from_raw(child.id() as i32);
-            let busy = self.is_renewing();
             scope.spawn(move || {
                 while !ended.load(Ordering::SeqCst) {
                     if stop.load(Ordering::SeqCst) && process::kill_unless(pid, &*busy) {

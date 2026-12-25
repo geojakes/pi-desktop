@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use host_conformance::scratch_dir;
+use host_conformance::{scratch_dir, write_program};
 use pi_session::{
     Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Purpose, Room,
     SessionClient, SignIns, Starter, Step, Trouble, TroubleKind, Update, When, describe, now_ms,
@@ -367,11 +367,6 @@ impl Drop for Desk {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-}
-
-fn write_program(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {

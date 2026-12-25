@@ -1,9 +1,9 @@
 //! Finding, naming and killing processes.
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -169,9 +169,41 @@ pub fn with_umask(cmd: &mut Command, mode: Option<Mode>) {
 /// Tells that a helper must not be killed now.
 pub type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The helpers that [`run`] is waiting for, to kill when the host has to stop
-/// before they are done.
-static HELPERS: Mutex<Vec<(Pid, Busy)>> = Mutex::new(Vec::new());
+/// The helpers that are running, to kill when the host has to stop before they
+/// are done.
+static HELPERS: Mutex<Helpers> = Mutex::new(Helpers {
+    running: Vec::new(),
+    is_over: false,
+});
+
+struct Helpers {
+    running: Vec<(Pid, Busy)>,
+    /// The host stops: no new one may start.
+    is_over: bool,
+}
+
+/// Keeps a helper among [`HELPERS`].
+pub struct Listed(Pid);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        helpers.running.retain(|(pid, _)| *pid != self.0);
+    }
+}
+
+/// Starts a helper that leads a process group of its own. A host that stops
+/// kills it, but not while it is `busy`.
+pub fn start(cmd: &mut Command, busy: Busy) -> io::Result<(Child, Listed)> {
+    let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+    if helpers.is_over {
+        return Err(io::Error::other("pi-host is stopping"));
+    }
+    let child = cmd.spawn()?;
+    let pid = Pid::from_raw(child.id() as i32);
+    helpers.running.push((pid, busy));
+    Ok((child, Listed(pid)))
+}
 
 pub struct Finished {
     pub success: bool,
@@ -203,15 +235,9 @@ pub fn run_unless(
         });
     }
     with_umask(cmd, None);
-    let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{name}: {e}"))?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    let (mut child, listed) = start(cmd, busy.clone()).map_err(|e| format!("{name}: {e}"))?;
     let pid = Pid::from_raw(child.id() as i32);
-    helpers.push((pid, busy.clone()));
-    drop(helpers);
 
     let mut out = child.stdout.take().expect("piped");
     let (send, output) = mpsc::channel();
@@ -241,9 +267,7 @@ pub fn run_unless(
             }
         }
     };
-    let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
-    helpers.retain(|(other, _)| *other != pid);
-    drop(helpers);
+    drop(listed);
     let Some(status) = status else {
         return Err(format!(
             "{name} did not finish within {} seconds",
@@ -260,13 +284,13 @@ pub fn run_unless(
     })
 }
 
-/// Kills the helpers that are running. One that stays busy is left to end by
+/// Kills the helpers that are running, and lets no new one start. One that stays busy is left to end by
 /// itself.
 pub fn stop_helpers() {
     let deadline = Instant::now() + BUSY_WAIT;
-    // No new one starts from here on.
-    let helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
-    for (pid, busy) in &*helpers {
+    let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+    helpers.is_over = true;
+    for (pid, busy) in &helpers.running {
         while !kill_unless(*pid, &**busy) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
