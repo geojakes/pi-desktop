@@ -178,7 +178,12 @@ impl Api {
                 move || manager.renew_all()
             };
             let pi = manager.pi.get(false);
-            return manager.mcp.serve(pi, receiver, sender, trusted, changed);
+            let folders = {
+                let manager = manager.clone();
+                move || manager.folder_paths()
+            };
+            let mcp = &manager.mcp;
+            return mcp.serve(pi, receiver, sender, trusted, folders, changed);
         }
         if let ("POST", ["host", "retire"]) = (request.method.as_str(), &path[..]) {
             let retired = self.manager.retire();

@@ -1,7 +1,7 @@
 //! Finding, naming and killing processes.
 
 use std::collections::HashSet;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -215,13 +215,15 @@ pub struct Finished {
 /// output counts only up to its exit: a background process that it leaves
 /// may hold the pipe open.
 pub fn run(cmd: &mut Command, limit: Duration) -> Result<Finished, String> {
-    run_unless(cmd, limit, || false, Arc::new(|| false))
+    run_unless(cmd, "", limit, || false, Arc::new(|| false))
 }
 
 /// Like [`run`], but kills the program, with all that it has started, also when
-/// `needless` says so. It is never killed while it is `busy`.
+/// `needless` says so. It is never killed while it is `busy`. It can read a
+/// short `input`.
 pub fn run_unless(
     cmd: &mut Command,
+    input: &str,
     limit: Duration,
     needless: impl Fn() -> bool,
     busy: Busy,
@@ -236,10 +238,16 @@ pub fn run_unless(
         });
     }
     with_umask(cmd, None);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let (mut child, listed) = start(cmd, busy.clone()).map_err(|e| format!("{name}: {e}"))?;
     let pid = Pid::from_raw(child.id() as i32);
 
+    // This fits into the pipe, so it does not wait.
+    let _ = child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(input.as_bytes());
     let mut out = child.stdout.take().expect("piped");
     let (send, output) = mpsc::channel();
     thread::spawn(move || {
@@ -327,7 +335,7 @@ mod tests {
         let begun = Instant::now();
         let busy: Busy = Arc::new(move || begun.elapsed() < Duration::from_secs(1));
         let cmd = &mut Command::new("sleep");
-        let ended = run_unless(cmd.arg("60"), Duration::from_secs(20), || true, busy);
+        let ended = run_unless(cmd.arg("60"), "", Duration::from_secs(20), || true, busy);
         assert!(ended.is_err() && begun.elapsed() >= Duration::from_secs(1));
 
         // It begins in the moment before it is held still.

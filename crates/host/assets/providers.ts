@@ -83,6 +83,7 @@ class Helper {
   private readonly saved = new Set<string>();
   private listing: Promise<void> = Promise.resolve();
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly closed = new AbortController();
 
   constructor(private readonly send: Send) {
     this.timer = setInterval(() => {
@@ -93,8 +94,9 @@ class Helper {
   take(message: any) {
     if (message.watch) {
       this.list();
-      // What could not be deleted the last time.
-      this.listing = this.listing.then(async () => void (await sweepKeychain()));
+      // What could not be deleted the last time. Nobody waits for it, because
+      // it can wait for the user to unlock the Keychain.
+      void sweepKeychain(undefined, this.closed.signal);
     } else if (message.connect)
       this.start(message.connect.provider, (id, signal) =>
         message.connect.with === "account" ? this.signIn(id, signal) : this.connect(id, signal),
@@ -106,6 +108,7 @@ class Helper {
 
   async close() {
     clearInterval(this.timer);
+    this.closed.abort();
     this.work?.stop.abort();
     await this.work?.done;
     await this.runtime?.settleCredentialWrites();
@@ -234,7 +237,7 @@ class Helper {
     } catch (error) {
       // It may be saved all the same: Pi then failed to load its models.
       if (storedKey(id) !== saved) {
-        await sweepKeychain();
+        await sweepKeychain(id);
         throw error;
       }
     }
@@ -279,7 +282,7 @@ class Helper {
       // This one means that it is saved, and that only its models are missing.
       // What is stored does not tell: another Pi can have changed it meanwhile.
       if (!(error instanceof CredentialSynchronizationError)) {
-        await sweepKeychain();
+        await sweepKeychain(id);
         if (patience.aborted && !signal.aborted) throw new Error("This took too long. Try again.");
         throw new Error(withoutTokens(text(error)));
       }
@@ -487,7 +490,7 @@ async function addToKeychain(account: string, name: string, key: string) {
     tool.stdin.end(command);
   });
   // The tool does not say whether that worked. This is what Pi will do.
-  const read = await security("find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w");
+  const read = await security(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"]);
   if (read.said.trim() !== key) {
     throw new Error("The key could not be saved in the Keychain. Is it locked?");
   }
@@ -501,10 +504,11 @@ function doubt(account: string | undefined) {
 }
 
 /**
- * Deletes the noted items that `auth.json` does not use. Returns the one of
- * this provider that is still there. It is tried again the next time.
+ * Deletes the noted items that `auth.json` does not use: those of this
+ * provider, or all. Returns the one of this provider that is still there. It is
+ * tried again the next time.
  */
-async function sweepKeychain(id?: string) {
+async function sweepKeychain(id?: string, signal?: AbortSignal) {
   if (!securityTool) return undefined;
   let left: string | undefined;
   try {
@@ -512,23 +516,31 @@ async function sweepKeychain(id?: string) {
     const path = join(getAgentDir(), "auth.json");
     // If this cannot be read, nothing is deleted.
     const inUse = statSync(path, { throwIfNoEntry: false }) ? JSON.stringify(JSON.parse(readFileSync(path, "utf8"))) : "";
-    for (const account of items) {
+    // Before anything is waited for: later, a note can be a new one.
+    const unused = items.filter((account) => {
+      if (id && providerOf(account) !== id) return false;
       const note = join(DOUBTFUL_ITEMS, account);
       const owner = Number(readFileSync(note, "utf8"));
-      if (owner !== process.pid && isRunning(owner)) continue;
-      if (!inUse.includes(`'${account}'`)) {
-        const { code } = await security("delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account);
-        if (code !== 0 && code !== ITEM_NOT_FOUND) {
-          if (account.slice(0, account.lastIndexOf(".")) === id) left = account;
-          continue;
-        }
-      }
+      if (owner !== process.pid && isRunning(owner)) return false;
+      if (!inUse.includes(`'${account}'`)) return true;
       rmSync(note, { force: true });
+      return false;
+    });
+    for (const account of unused) {
+      const { code } = await security(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account], signal);
+      if (code === 0 || code === ITEM_NOT_FOUND) rmSync(join(DOUBTFUL_ITEMS, account), { force: true });
+      else if (id) left = account;
+      // Nobody answers. The next one would ask again.
+      if (typeof code !== "number") break;
     }
   } catch {
     // Nothing was ever noted, or another helper is doing the same.
   }
   return left;
+}
+
+function providerOf(account: string) {
+  return account.slice(0, account.lastIndexOf("."));
 }
 
 function isRunning(pid: number) {
@@ -542,9 +554,9 @@ function isRunning(pid: number) {
 
 const ITEM_NOT_FOUND = 44;
 
-function security(...args: string[]) {
+function security(args: string[], signal?: AbortSignal) {
   return new Promise<{ code: unknown; said: string }>((resolve) => {
-    execFile(securityTool!, args, { timeout: 60_000 }, (error, said) => {
+    execFile(securityTool!, args, { timeout: 60_000, signal }, (error, said) => {
       resolve({ code: error ? (error.code ?? "stopped") : 0, said: error ? "" : said });
     });
   });

@@ -3,13 +3,15 @@
 //! terminal works without the app. `assets/providers.ts` does the same for
 //! the model providers.
 
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::process;
+use crate::process::{self, Finished};
 
 const SERVICE: &str = "Pi Desktop";
 /// The user may have to unlock the Keychain first.
@@ -20,15 +22,17 @@ pub struct Keychain {
     /// Elsewhere than on macOS there is none, and Pi's file has the keys.
     pub tool: Option<PathBuf>,
     /// A file here for each item that this has made, with its [`Note`].
-    pub notes: PathBuf,
-    /// Held from before an item is made until `mcp.json` has it.
-    pub changing: Mutex<()>,
+    notes: PathBuf,
+    /// The items whose server is being added.
+    making: Mutex<HashSet<String>>,
+    /// Held by who deletes what is not used any more.
+    sweeping: Mutex<()>,
 }
 
 /// What is known of an item. After it comes the `mcp.json` that the item is for.
 #[derive(Clone, Copy, PartialEq)]
 enum Note {
-    /// It is being made or taken out.
+    /// It is being made.
     Doubtful,
     /// That file has used it.
     Used,
@@ -44,19 +48,36 @@ impl Note {
     }
 }
 
-impl Keychain {
-    pub fn lock(&self) -> MutexGuard<'_, ()> {
-        self.changing.lock().unwrap_or_else(|e| e.into_inner())
-    }
+/// The items for one new server. None of them is deleted while this lives.
+pub struct Making<'a> {
+    keychain: &'a Keychain,
+    config: &'a Path,
+    accounts: Vec<String>,
+}
 
-    /// Returns what goes into `config` for the secret. [`Keychain::sweep`] has
-    /// to follow, once the file is written or not.
-    pub fn keep(&self, config: &Path, server: &str, secret: &str) -> Result<String, String> {
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        let mut making = locked(&self.keychain.making);
+        for account in &self.accounts {
+            making.remove(account);
+        }
+    }
+}
+
+impl Making<'_> {
+    /// Returns what goes into `config` for the secret. `stop` ends the wait for
+    /// a user who does not unlock the Keychain.
+    pub fn keep(
+        &mut self,
+        server: &str,
+        secret: &str,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
         // The tool shows any other as hex.
         if secret.is_empty() || !secret.chars().all(|c| matches!(c, ' '..='~')) {
             return Err("A key can have only letters, digits and signs in it.".into());
         }
-        let Some(tool) = &self.tool else {
+        let Some(tool) = &self.keychain.tool else {
             // Pi reads `$` as a variable and `!` at the start as a command.
             let secret = secret.replace('$', "$$");
             let is_command = secret.starts_with('!');
@@ -67,8 +88,6 @@ impl Keychain {
             });
         };
         let account = format!("mcp.{server}.{}", random().map_err(|e| e.to_string())?);
-        self.note(&account, Note::Doubtful, config)
-            .map_err(|e| e.to_string())?;
         let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
         // On stdin, because every program can see the arguments of others.
         let line = format!(
@@ -78,49 +97,52 @@ impl Keychain {
         if line.len() > 4000 {
             return Err("This key is too long.".into());
         }
-        let mut adding = Command::new(tool)
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("The Keychain cannot be used: {e}"))?;
-        let _ = adding
-            .stdin
-            .take()
-            .expect("piped")
-            .write_all(line.as_bytes());
-        let _ = adding.wait();
+        locked(&self.keychain.making).insert(account.clone());
+        self.accounts.push(account.clone());
+        self.keychain
+            .note(&account, Note::Doubtful, self.config)
+            .map_err(|e| e.to_string())?;
+        run(tool, &["-i"], &line, stop)?;
         // The tool does not say whether that worked. This is what Pi will do.
-        let mut find = Command::new(tool);
-        find.args(["find-generic-password", "-s", SERVICE, "-a", &account, "-w"]);
-        let found = process::run(find.stderr(Stdio::null()), LIMIT)?;
+        let find = ["find-generic-password", "-s", SERVICE, "-a", &account, "-w"];
+        let found = run(tool, &find, "", stop)?;
         if found.stdout.trim_end_matches('\n') != secret {
             return Err("The key could not be saved in the Keychain. Is it locked?".into());
         }
-        Ok(self.command(tool, &account))
+        Ok(command(tool, &account))
     }
+}
 
-    fn command(&self, tool: &Path, account: &str) -> String {
-        let tool = tool.display();
-        format!("!{tool} find-generic-password -s '{SERVICE}' -a '{account}' -w")
-    }
-
-    /// Notes the items that this text of `config` uses, before they are taken
-    /// out of it.
-    pub fn doubt_all(&self, config: &Path, text: &str) {
-        for part in text.split(" -a 'mcp.").skip(1) {
-            let Some((rest, _)) = part.split_once("' -w") else {
-                continue;
-            };
-            let account = format!("mcp.{rest}");
-            if let Some(tool) = &self.tool
-                && is_name(&account)
-                && text.contains(&self.command(tool, &account))
-            {
-                let _ = self.note(&account, Note::Doubtful, config);
-            }
+impl Keychain {
+    pub fn new(tool: Option<PathBuf>, notes: PathBuf) -> Self {
+        Self {
+            tool,
+            notes,
+            making: Mutex::default(),
+            sweeping: Mutex::default(),
         }
+    }
+
+    /// For a new server in `config`. [`Keychain::sweep`] has to follow if it
+    /// does not get there.
+    pub fn making<'a>(&'a self, config: &'a Path) -> Making<'a> {
+        Making {
+            keychain: self,
+            config,
+            accounts: Vec::new(),
+        }
+    }
+
+    /// The items of this app that a text of `mcp.json` uses.
+    pub fn items_in(&self, text: &str) -> Vec<String> {
+        let Some(tool) = &self.tool else {
+            return Vec::new();
+        };
+        let accounts = text.split(" -a 'mcp.").skip(1).filter_map(|part| {
+            let account = format!("mcp.{}", part.split_once("' -w")?.0);
+            (is_name(&account) && text.contains(&command(tool, &account))).then_some(account)
+        });
+        accounts.collect()
     }
 
     fn note(&self, account: &str, note: Note, config: &Path) -> std::io::Result<()> {
@@ -128,54 +150,105 @@ impl Keychain {
         std::fs::write(self.notes.join(account), note.text(config))
     }
 
-    /// Deletes the items for `config` that it does not use, also because Pi in
-    /// the terminal has removed their server. If there is no such file, it may
-    /// come back, so what it has used stays. What cannot be deleted is tried
-    /// again the next time. False if something is left.
-    pub fn sweep(&self, config: &Path) -> bool {
-        let Some(tool) = &self.tool else { return true };
-        let Ok(noted) = std::fs::read_dir(&self.notes) else {
-            return true;
+    /// Deletes the items for `config` that nothing uses any more, also because
+    /// Pi in the terminal has removed their server. What cannot be deleted is
+    /// tried again the next time. This can wait for the user to unlock the
+    /// Keychain. `projects` are the folders whose servers may use them, too.
+    pub fn sweep(&self, config: &Path, projects: &[PathBuf]) {
+        // Another one that waits would only ask the user once more.
+        let Ok(_sweeping) = self.sweeping.try_lock() else {
+            return;
         };
+        let noted = std::fs::read_dir(&self.notes).into_iter().flatten();
+        let accounts = noted
+            .flatten()
+            .map(|note| note.file_name().to_string_lossy().into_owned())
+            .filter(|account| is_name(account));
+        let accounts = accounts.collect();
+        self.delete_unused(accounts, config, projects, &AtomicBool::new(false));
+    }
+
+    /// Deletes those of these items that nothing uses. False if one is left
+    /// that should be gone.
+    pub fn delete_unused(
+        &self,
+        accounts: Vec<String>,
+        config: &Path,
+        projects: &[PathBuf],
+        stop: &AtomicBool,
+    ) -> bool {
+        let Some(tool) = &self.tool else { return true };
+        // Before the files are read: what is not here now is in `config` if its
+        // server was added.
+        let making = locked(&self.making).clone();
         let in_use = match std::fs::read_to_string(config) {
             // Only a file that says all.
             Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_ok() => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
             _ => return false,
         };
+        let uses = |text: &str, account: &str| text.contains(&format!("'{account}'"));
+        // People move servers there.
+        let in_projects = |account: &str| {
+            projects.iter().any(|folder| {
+                match std::fs::read_to_string(folder.join(".pi/mcp.json")) {
+                    Ok(text) => uses(&text, account),
+                    Err(e) => e.kind() != ErrorKind::NotFound,
+                }
+            })
+        };
         let mut all_gone = true;
-        for note in noted.flatten() {
-            let account = note.file_name().to_string_lossy().into_owned();
-            if !is_name(&account) {
+        for account in accounts {
+            let known = std::fs::read_to_string(self.notes.join(&account)).ok();
+            let is_doubtful = known == Some(Note::Doubtful.text(config));
+            let is_ours = known.is_none_or(|k| is_doubtful || k == Note::Used.text(config));
+            if making.contains(&account) || !is_ours {
                 continue;
             }
-            let known = std::fs::read_to_string(note.path()).unwrap_or_default();
-            let was_used = known == Note::Used.text(config);
-            if !was_used && known != Note::Doubtful.text(config) {
-                // For another file.
+            let is_used = in_use.as_ref().map(|text| uses(text, &account));
+            // If there is no such file, it may come back.
+            let may_be_used = is_used.unwrap_or(!is_doubtful) || in_projects(&account);
+            let deleted = if may_be_used {
+                None
+            } else {
+                let delete = ["delete-generic-password", "-s", SERVICE, "-a", &account];
+                Some(run(tool, &delete, "", stop))
+            };
+            if let Some(Ok(done)) = &deleted
+                && matches!(done.code, Some(0 | ITEM_NOT_FOUND))
+            {
+                let _ = std::fs::remove_file(self.notes.join(&account));
                 continue;
             }
-            let is_used = in_use.as_ref().map(|t| t.contains(&format!("'{account}'")));
-            if is_used == Some(true) {
-                if !was_used {
-                    let _ = self.note(&account, Note::Used, config);
-                }
-                continue;
+            if is_used.is_some() {
+                let _ = self.note(&account, Note::Used, config);
             }
-            if is_used.is_some() || !was_used {
-                let mut delete = Command::new(tool);
-                delete.args(["delete-generic-password", "-s", SERVICE, "-a", &account]);
-                let deleted = process::run(delete.stderr(Stdio::null()), LIMIT);
-                let code = deleted.ok().and_then(|d| d.code);
-                if !matches!(code, Some(0 | ITEM_NOT_FOUND)) {
-                    all_gone = false;
-                    continue;
-                }
-                let _ = std::fs::remove_file(note.path());
+            all_gone &= deleted.is_none();
+            if matches!(deleted, Some(Err(_))) {
+                // Nobody answers. The next one would ask again.
+                break;
             }
         }
         all_gone
     }
+}
+
+fn command(tool: &Path, account: &str) -> String {
+    let tool = tool.display();
+    format!("!{tool} find-generic-password -s '{SERVICE}' -a '{account}' -w")
+}
+
+/// The tool asks the user to unlock the Keychain, and waits.
+fn run(tool: &Path, args: &[&str], input: &str, stop: &AtomicBool) -> Result<Finished, String> {
+    let mut cmd = Command::new(tool);
+    cmd.args(args).stderr(Stdio::null());
+    let needless = || stop.load(Ordering::SeqCst);
+    process::run_unless(&mut cmd, input, LIMIT, needless, Arc::new(|| false))
+        .map_err(|_| "The Keychain did not answer. Unlock it, and try again.".into())
+}
+
+fn locked<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Of an item that this has made. Nothing in it is special to a shell.
@@ -196,12 +269,9 @@ mod tests {
 
     #[test]
     fn without_a_keychain_pi_reads_the_key_as_it_is() {
-        let keychain = Keychain {
-            tool: None,
-            notes: "/no/such".into(),
-            changing: Mutex::new(()),
-        };
-        let config = Path::new("/no/such");
+        let keychain = Keychain::new(None, "/no/such".into());
+        let mut making = keychain.making(Path::new("/no/such"));
+        let mut keep = |secret| making.keep("s", secret, &AtomicBool::new(false));
         // See `resolveConfigValue` in Pi.
         for (secret, kept) in [
             ("abc", "abc"),
@@ -209,65 +279,65 @@ mod tests {
             ("!rm x", "$!rm x"),
             ("$!x", "$$!x"),
         ] {
-            assert_eq!(keychain.keep(config, "s", secret).unwrap(), kept);
+            assert_eq!(keep(secret).unwrap(), kept);
         }
         for odd in ["", "a\nb", "ü"] {
-            assert!(keychain.keep(config, "s", odd).is_err());
+            assert!(keep(odd).is_err());
         }
-        assert!(keychain.sweep(config));
     }
 
     #[test]
-    fn only_its_own_items_are_noted() {
-        let dir = std::env::temp_dir().join(format!("pi-host-keychain-{}", std::process::id()));
-        let keychain = Keychain {
-            tool: Some("/usr/bin/security".into()),
-            notes: dir.clone(),
-            changing: Mutex::new(()),
-        };
-        let own = keychain.command(Path::new("/usr/bin/security"), "mcp.a.1");
-        keychain.doubt_all(Path::new("/a"), &format!(
+    fn only_its_own_items_are_found() {
+        let tool = Path::new("/usr/bin/security");
+        let keychain = Keychain::new(Some(tool.into()), "/no/such".into());
+        let own = command(tool, "mcp.a.1");
+        let found = keychain.items_in(&format!(
             "\"{own}\" \"!security find-generic-password -s 'Mine' -a 'mcp.b.2' -w\" -a 'mcp.../x' -w"
         ));
-        let noted = std::fs::read_dir(&dir).unwrap().flatten();
-        let noted: Vec<_> = noted.map(|n| n.file_name()).collect();
-        assert_eq!(noted, ["mcp.a.1"]);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(found, ["mcp.a.1"]);
     }
 
     #[test]
-    fn an_item_goes_when_its_own_file_does_not_use_it() {
+    fn an_item_goes_when_nothing_uses_it() {
         let dir = std::env::temp_dir().join(format!("pi-host-sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let keychain = Keychain {
-            tool: Some("true".into()),
-            notes: dir.join("notes"),
-            changing: Mutex::new(()),
-        };
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".pi")).unwrap();
+        let keychain = Keychain::new(Some("true".into()), dir.join("notes"));
         let (config, other) = (dir.join("mcp.json"), dir.join("other.json"));
-        let is_noted = || dir.join("notes/mcp.a.1").exists();
+        let sweep = |config| {
+            keychain.sweep(config, std::slice::from_ref(&project));
+            dir.join("notes/mcp.a.1").exists()
+        };
         keychain.note("mcp.a.1", Note::Doubtful, &config).unwrap();
         let using = "{\"a\": \"'mcp.a.1'\"}";
         std::fs::write(&other, "{}").unwrap();
 
-        // The host died before the sweep, and the next one has another file.
-        assert!(keychain.sweep(&other) && is_noted());
+        // Its server is being added, or the host died before that, and the next
+        // one has another file.
+        locked(&keychain.making).insert("mcp.a.1".into());
+        assert!(sweep(&config));
+        locked(&keychain.making).clear();
+        assert!(sweep(&other));
         std::fs::write(&config, using).unwrap();
-        assert!(keychain.sweep(&config) && is_noted());
-        assert!(keychain.sweep(&other) && is_noted());
+        assert!(sweep(&config) && sweep(&other));
         // The file is away, or half written.
         std::fs::remove_file(&config).unwrap();
-        assert!(keychain.sweep(&config) && is_noted());
+        assert!(sweep(&config));
         std::fs::write(&config, "{").unwrap();
-        assert!(!keychain.sweep(&config) && is_noted());
-        // The server was removed in the terminal.
+        assert!(sweep(&config));
+        // The user has moved the server to a project.
         std::fs::write(&config, "{}").unwrap();
-        assert!(keychain.sweep(&config) && !is_noted());
+        std::fs::write(project.join(".pi/mcp.json"), using).unwrap();
+        assert!(sweep(&config));
+        // Pi in the terminal has removed it.
+        std::fs::remove_file(project.join(".pi/mcp.json")).unwrap();
+        assert!(!sweep(&config));
 
         // The file could not be made.
         std::fs::remove_file(&config).unwrap();
         keychain.note("mcp.a.1", Note::Doubtful, &config).unwrap();
-        assert!(keychain.sweep(&config) && !is_noted());
+        assert!(!sweep(&config));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -807,18 +807,25 @@ fn keys_are_in_the_keychain_and_pi_reads_them_there() {
     assert!(!written.contains(&hex("secret-")));
 
     // What fails leaves nothing behind.
+    let is_as_before = || wait_until("only the old keys are there", || desk.kept() == kept);
     let again = keyed("keyed", "secret-other");
     assert!(screen.want("keyed", McpIntent::Add(Box::new(again))).1);
-    assert_eq!(desk.kept(), kept);
+    is_as_before();
     // The header is in the Keychain by the time the token is refused.
     let half = keyed("half", "secret-\u{fc}");
     assert!(screen.want("half", McpIntent::Add(Box::new(half))).1);
-    assert_eq!(desk.kept(), kept);
+    is_as_before();
+    screen.add(plain("no-key", "true"));
 
     // Pi in the terminal does not need the app.
     drop(screen);
     desk.stop();
-    let all = ["keyed", "notes"].map(|n| (n.to_owned(), "connected".to_owned()));
+    let all = [
+        ("keyed", "connected"),
+        ("notes", "connected"),
+        ("no-key", "failed"),
+    ];
+    let all = all.map(|(name, state)| (name.to_owned(), state.to_owned()));
     assert_eq!(desk.terminal(), all);
 
     let host = desk.host();
@@ -833,14 +840,18 @@ fn keys_are_in_the_keychain_and_pi_reads_them_there() {
     assert!(desk.read("agent/mcp.json")["mcpServers"]["more"].is_null());
     let (text, problem) = screen.want("notes", McpIntent::Remove);
     assert!(problem && text.contains("still in your Keychain"), "{text}");
-    screen.wait("it is gone", |s| s.list.iter().flatten().count() == 1);
     assert_eq!(desk.kept(), kept);
+    let told = screen.want("no-key", McpIntent::Remove);
+    assert_eq!(told, ("Removed no-key.".into(), false));
+    screen.wait("it is gone", |s| s.list.iter().flatten().count() == 1);
 
     std::fs::remove_file(&locked).unwrap();
     drop(screen);
     let mut screen = Screen::open(&host, None);
     screen.state("keyed", State::Connected);
-    assert_eq!(desk.kept(), ["Bearer secret-$token", "secret-team"]);
+    wait_until("the old key is gone", || {
+        desk.kept() == ["Bearer secret-$token", "secret-team"]
+    });
     assert!(!screen.want("keyed", McpIntent::Remove).1);
     assert!(desk.kept().is_empty());
 
@@ -852,8 +863,83 @@ fn keys_are_in_the_keychain_and_pi_reads_them_there() {
     desk.in_terminal(&["remove", "keyed"]);
     let mut screen = Screen::open(&host, None);
     screen.wait("it is gone", |s| s.list == Some(vec![]));
-    assert!(desk.kept().is_empty());
+    wait_until("its keys are gone", || desk.kept().is_empty());
     assert!(!desk.dir.join("deleted-in-use").exists());
+}
+
+/// macOS asks the user to unlock the Keychain, and the tool waits for that.
+#[test]
+fn nothing_else_waits_for_the_keychain() {
+    let desk = Desk::with(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let new = |name: &str| {
+        let typed = Typed {
+            name: name.into(),
+            target: "true".into(),
+            more: vec![("NOTES_KEY".into(), "secret-notes".into())],
+            ..Typed::default()
+        };
+        new_server(&typed).unwrap()
+    };
+    let waiting = |command: &str| {
+        let ps = Command::new("ps").args(["-axo", "args="]).output().unwrap();
+        let tool = format!("{}/security {command}", desk.dir.display());
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|l| l.contains(&tool))
+            .count()
+    };
+    screen.add(new("old"));
+    screen.state("old", State::Failed);
+    drop(screen);
+    desk.in_terminal(&["remove", "old"]);
+    let asks = desk.dir.join("asks");
+    std::fs::write(&asks, "").unwrap();
+
+    // Its key is to be deleted.
+    let begun = Instant::now();
+    let mut screen = Screen::open(&host, None);
+    screen.wait("the list", |s| s.list == Some(vec![]));
+    wait_until("it asks", || waiting("delete") == 1);
+    // A second window does not make it ask twice.
+    let other = Screen::open(&host, None);
+    let add = McpIntent::Add(Box::new(new("new")));
+    screen.begin("new", add.clone());
+    wait_until("it asks", || waiting("-i") == 1);
+    let message = screen.shown.cancel();
+    screen.send(message);
+    screen.wait("the end", |s| s.step.is_none());
+    assert_eq!(waiting("-i"), 0);
+    assert!(begun.elapsed() < Duration::from_secs(30), "nobody waits");
+    assert_eq!(waiting("delete"), 1);
+    assert_eq!(desk.read("agent/mcp.json"), json!({"mcpServers": {}}));
+
+    // The host stops.
+    screen.begin("new", add);
+    wait_until("it asks", || waiting("-i") == 1);
+    desk.stop();
+    wait_until("no tool is left", || waiting("") == 0);
+    drop((screen, other));
+
+    std::fs::remove_file(&asks).unwrap();
+    assert_eq!(desk.kept(), ["secret-notes"]);
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    wait_until("the old key is gone", || desk.kept().is_empty());
+
+    // Removing says what is left, and can be cancelled.
+    screen.add(new("new"));
+    screen.state("new", State::Failed);
+    wait_until("nothing is asked", || waiting("") == 0);
+    std::fs::write(&asks, "").unwrap();
+    screen.begin("new", McpIntent::Remove);
+    wait_until("it asks", || waiting("delete") == 1);
+    let message = screen.shown.cancel();
+    screen.send(message);
+    let (text, problem) = screen.finish();
+    assert!(problem && text.contains("still in your Keychain"), "{text}");
+    assert_eq!(desk.read("agent/mcp.json"), json!({"mcpServers": {}}));
 }
 
 /// Elsewhere than on a Mac, Pi's file has them.
@@ -861,6 +947,11 @@ fn keys_are_in_the_keychain_and_pi_reads_them_there() {
 #[cfg(not(target_os = "macos"))]
 fn without_a_keychain_pi_reads_the_keys_in_its_file() {
     let desk = Desk::new();
+    // As Pi makes it.
+    let empty = r#"{"mcpServers": {}}"#;
+    std::fs::write(desk.config(), empty).unwrap();
+    let readable = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(desk.config(), readable).unwrap();
     let mut screen = Screen::open(&desk.host(), None);
     let typed = Typed {
         name: "keyed".into(),

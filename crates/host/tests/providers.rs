@@ -540,6 +540,25 @@ fn a_key_that_could_not_be_deleted_is_not_forgotten() {
 
     std::fs::remove_file(&locked).unwrap();
     drop(screen);
+
+    // macOS asks the user to unlock it, and the tool waits for that.
+    let asks = desk.dir.join("asks");
+    std::fs::write(&asks, "").unwrap();
+    let waiting = || {
+        let ps = Command::new("ps").args(["-axo", "args="]).output().unwrap();
+        let tool = format!("{}/security delete", desk.dir.display());
+        String::from_utf8_lossy(&ps.stdout).contains(&tool)
+    };
+    let mut screen = Screen::open(&host);
+    wait_until("it asks", waiting);
+    let begun = Instant::now();
+    assert!(screen.connect("bad").0.contains("did not accept this key"));
+    assert!(begun.elapsed() < Duration::from_secs(30), "nobody waits");
+    assert!(waiting());
+    drop(screen);
+    wait_until("no tool is left", || !waiting());
+    std::fs::remove_file(&asks).unwrap();
+
     let mut screen = Screen::open(&host);
     wait_until("the key is deleted", || desk.kept().is_empty());
     // The one in use stays, of course.

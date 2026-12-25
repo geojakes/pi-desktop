@@ -4,6 +4,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
 with open(here + "/security.log", "a") as log: log.write(json.dumps(args) + "\n")
 if os.path.exists(here + "/locked"): sys.exit(36)
+# The user is asked to unlock it, and does not answer.
+if os.path.exists(here + "/asks"): time.sleep(600)
 def used(account):
     files = [here + "/agent/auth.json", here + "/agent/mcp.json"]
     return any(os.path.exists(f) and account in open(f).read() for f in files)

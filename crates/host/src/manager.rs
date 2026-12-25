@@ -124,11 +124,10 @@ impl Manager {
             folder: folder.clone(),
             security_tool: options.security_tool.clone(),
         };
-        let keychain = Arc::new(Keychain {
-            tool: options.security_tool.clone(),
-            notes: options.home.join("mcp-items"),
-            changing: Mutex::new(()),
-        });
+        let keychain = Arc::new(Keychain::new(
+            options.security_tool.clone(),
+            options.home.join("mcp-items"),
+        ));
         let pi = Arc::new(PiFinder::new(options.pi_bin.clone(), options.login_env));
         Ok(Arc::new(Self {
             options,
@@ -466,6 +465,14 @@ impl Manager {
     }
 
     /// The user's answer in the app about what the folder brings along.
+    pub fn folder_paths(&self) -> Vec<PathBuf> {
+        let folders = self.index.folders().unwrap_or_default();
+        folders
+            .iter()
+            .map(|f| PathBuf::from(f.path.as_str()))
+            .collect()
+    }
+
     pub fn trust(&self, folder: &Path) -> Option<bool> {
         self.index.trust(folder.to_str()?).ok().flatten()
     }
