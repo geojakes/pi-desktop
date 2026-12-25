@@ -1305,7 +1305,12 @@ fn a_commands_dialog_outlives_the_turn(h: &Harness) {
     c.send(&json!({"answer": {"dialog": id, "confirmed": true}}));
     let rest = c.until(|m| m["record"]["id"] == ack["id"]);
     assert_eq!(closed(&rest), [(id, "answered".into())]);
+    // It is no message of the conversation, so the host says what was sent.
+    let handled = json!({"text": "/ask", "seq": ack["seq"]});
+    assert_eq!(rest.last().unwrap()["prompt"], handled);
     seen.extend(rest);
+    let with_prompt = seen.iter().filter(|m| m.get("prompt").is_some());
+    assert_eq!(with_prompt.count(), 1);
     assert_clean(&host, &seen[1]["epoch"], &seen);
 }
 

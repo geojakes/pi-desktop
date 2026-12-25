@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 use crate::events::{AssistantEvent, Event};
+use crate::message::Message;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssistantBlock {
@@ -31,7 +32,7 @@ pub enum ToolStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptItem {
-    User(String),
+    User(Message),
     Assistant {
         blocks: Vec<AssistantBlock>,
         streaming: bool,
@@ -89,7 +90,9 @@ impl Transcript {
             }
             Event::MessageStart { message } => match role(message) {
                 Some("user") => {
-                    self.items.push(TranscriptItem::User(text_of(message)));
+                    self.items.push(TranscriptItem::User(Message::from_content(
+                        &message["content"],
+                    )));
                     true
                 }
                 Some("assistant") => {
@@ -364,19 +367,6 @@ fn append(blocks: &mut Vec<AssistantBlock>, index: usize, delta: &str, thinking:
 
 fn role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
-}
-
-/// Text of a user message: `content` is a string or a list of blocks.
-fn text_of(message: &Value) -> String {
-    match message.get("content") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 fn blocks_of(message: &Value) -> Vec<AssistantBlock> {

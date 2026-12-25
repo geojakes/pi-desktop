@@ -31,6 +31,14 @@ use crate::process;
 
 pub const HOST_NAME: &str = concat!("pi-host ", env!("CARGO_PKG_VERSION"));
 
+/// Commands that only ask Pi something. The journal keeps the newest answer to
+/// each. The list of models alone can take 100 KB.
+const QUESTIONS: &[&str] = &[
+    "get_available_models",
+    "get_available_thinking_levels",
+    "get_commands",
+    "get_state",
+];
 /// How long Pi gets to exit after its stdin closes.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long a command waits for Pi to start.
@@ -143,6 +151,13 @@ struct Client {
     closing: bool,
 }
 
+/// A prompt that Pi got.
+struct SentPrompt {
+    text: String,
+    /// The number of the last message before it.
+    seq: u64,
+}
+
 struct State {
     journal: Journal,
     epoch: u64,
@@ -163,7 +178,7 @@ struct State {
     turn_start: Option<u64>,
     compacting: bool,
     /// Commands that Pi has not answered yet, by host id.
-    unanswered: HashSet<String>,
+    unanswered: HashMap<String, Option<SentPrompt>>,
     /// Pi has an `abort` that it has not answered, which it does after the
     /// turn has settled. Until then every dialog is cancelled, also new
     /// ones, so that nothing keeps the turn alive.
@@ -241,7 +256,7 @@ impl Session {
                 pi: None,
                 turn_start: None,
                 compacting: false,
-                unanswered: HashSet::new(),
+                unanswered: HashMap::new(),
                 aborting: false,
                 last_activity: Instant::now(),
                 crashes: Vec::new(),
@@ -855,14 +870,17 @@ impl Session {
         st.last_activity = Instant::now();
         let aborts = command.kind() == "abort";
         let prompt = match (command.kind(), command.fields().get("message")) {
-            ("prompt", Some(Value::String(text))) => Some(text.clone()),
+            ("prompt", Some(Value::String(text))) => Some(SentPrompt {
+                text: text.clone(),
+                seq,
+            }),
             _ => None,
         };
         if st.write_to_pi(&Value::Object(command.with_id(&id))) {
-            st.unanswered.insert(id);
-            if prompt.is_some() {
-                st.prompt = prompt;
+            if let Some(prompt) = &prompt {
+                st.prompt = Some(prompt.text.clone());
             }
+            st.unanswered.insert(id, prompt);
             if aborts {
                 st.aborting = true;
                 for id in st.dialogs.iter().map(|d| d.id.clone()).collect::<Vec<_>>() {
@@ -1109,10 +1127,12 @@ impl State {
         if method == "setStatus" && record["statusKey"] == DIALOGS_KEY {
             return self.pi_closed_its_dialogs();
         }
+        let mut handled = None;
         if kind == "response"
             && let Some(id) = record["id"].as_str()
-            && self.unanswered.remove(id)
+            && let Some(prompt) = self.unanswered.remove(id)
         {
+            handled = prompt.filter(|_| record["data"]["disposition"] == "handled");
             self.last_activity = Instant::now();
             if record["command"] == "abort" {
                 self.aborting = false;
@@ -1138,7 +1158,11 @@ impl State {
         if self.turn_start.is_some() || self.compacting {
             self.set_status(Status::Working);
         }
+        let command = record["command"].as_str().unwrap_or_default().to_owned();
         let change = match kind.as_str() {
+            "response" if QUESTIONS.contains(&&*command) && record["success"] == true => {
+                Change::Answer(&command)
+            }
             "message_update" | "tool_execution_update" => Change::Delta,
             "agent_settled" => match self.turn_start.take() {
                 Some(from) => Change::TurnSettled { from },
@@ -1150,7 +1174,17 @@ impl State {
             self.compacting = false;
         }
         let ends = matches!(kind.as_str(), "agent_settled" | "compaction_end");
-        self.emit("record", record, change);
+        let mut body = serde_json::Map::from_iter([("record".to_owned(), record)]);
+        if let Some(prompt) = handled {
+            // Nothing else in the journal says that the user sent it.
+            let prompt = json!({"text": prompt.text, "seq": prompt.seq});
+            body.insert("prompt".into(), prompt);
+        }
+        let outdates = matches!(change, Change::Answer(_));
+        self.emit_fields(body, change);
+        if outdates {
+            self.prune();
+        }
         if ends {
             self.last_activity = Instant::now();
             if self.turn_start.is_none() && !self.compacting {
@@ -1356,7 +1390,7 @@ impl State {
             .min()
             .unwrap_or(self.journal.last_seq());
         if self.broken.is_none()
-            && let Err(e) = self.journal.prune_deltas(seen)
+            && let Err(e) = self.journal.prune(seen)
         {
             self.fail(e);
         }

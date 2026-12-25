@@ -60,6 +60,15 @@ pub const RECORDINGS: &[(&str, &str)] = &[
         include_str!("../../recordings/user-bash.jsonl"),
     ),
     ("steer", include_str!("../../recordings/steer.jsonl")),
+    (
+        "queue-remove",
+        include_str!("../../recordings/queue-remove.jsonl"),
+    ),
+    (
+        "queue-stop",
+        include_str!("../../recordings/queue-stop.jsonl"),
+    ),
+    ("controls", include_str!("../../recordings/controls.jsonl")),
 ];
 
 /// The status key under which pi-host's guard extension reports that Pi has

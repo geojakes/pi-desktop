@@ -40,7 +40,7 @@
 //!   a new epoch. The session counts as working, not idle, while Pi runs a
 //!   prompt or compacts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -121,7 +121,8 @@ struct State {
     /// Between compaction_start and compaction_end.
     compacting: bool,
     /// Commands that Pi has not answered yet, by host id.
-    unanswered: HashSet<String>,
+    /// With the text and `seq` of those that are prompts.
+    unanswered: HashMap<String, Option<(String, u64)>>,
     /// Pi has not answered an `abort` yet.
     aborting: bool,
     /// A command arrived while the idle stop was in progress: start Pi again
@@ -171,7 +172,7 @@ impl Host {
                 epoch_starts: Vec::new(),
                 agent_running: false,
                 compacting: false,
-                unanswered: HashSet::new(),
+                unanswered: HashMap::new(),
                 aborting: false,
                 restart_after_stop: false,
                 next_ticket: 0,
@@ -247,7 +248,11 @@ impl Host {
     /// Gives `body` the next sequence number, journals it, and sends it to
     /// every client that has resumed. Must be called with the lock held, so
     /// every client sees the same order.
-    fn emit(&self, st: &mut State, body: (&str, Value)) -> (u64, String) {
+    fn emit(&self, st: &mut State, (name, body): (&str, Value)) -> (u64, String) {
+        self.emit_fields(st, serde_json::Map::from_iter([(name.to_owned(), body)]))
+    }
+
+    fn emit_fields(&self, st: &mut State, body: serde_json::Map<String, Value>) -> (u64, String) {
         st.seq += 1;
         if st.epoch_starts.last().is_none_or(|(e, _)| *e != st.epoch) {
             let start = (st.epoch, st.seq);
@@ -256,7 +261,7 @@ impl Host {
         let mut msg = serde_json::Map::new();
         msg.insert("epoch".into(), json!(st.epoch));
         msg.insert("seq".into(), json!(st.seq));
-        msg.insert(body.0.into(), body.1);
+        msg.extend(body);
         let line = proto::encode(&Value::Object(msg));
         st.journal.push((st.seq, line.clone()));
         st.subscribers.retain(|s| s.tx.send(line.clone()).is_ok());
@@ -471,10 +476,12 @@ impl Host {
             });
             return;
         }
+        let mut handled = None;
         if kind == "response"
             && let Some(id) = record["id"].as_str()
-            && st.unanswered.remove(id)
+            && let Some(prompt) = st.unanswered.remove(id)
         {
+            handled = prompt.filter(|_| record["data"]["disposition"] == "handled");
             st.last_activity = Instant::now();
             if record["command"] == "abort" {
                 st.aborting = false;
@@ -488,7 +495,11 @@ impl Host {
         if st.agent_running || st.compacting {
             self.set_status(&mut st, Status::Working);
         }
-        self.emit(&mut st, ("record", record));
+        let mut body = serde_json::Map::from_iter([("record".to_owned(), record)]);
+        if let Some((text, seq)) = handled {
+            body.insert("prompt".into(), json!({"text": text, "seq": seq}));
+        }
+        self.emit_fields(&mut st, body);
         match kind {
             "agent_settled" => st.agent_running = false,
             "compaction_end" => st.compacting = false,
@@ -784,6 +795,9 @@ impl Host {
                 let id = format!("h-{}", st.next_command);
                 st.next_command += 1;
                 st.last_activity = Instant::now();
+                let prompt = command.fields().get("message").and_then(Value::as_str);
+                let prompt = prompt.filter(|_| kind == "prompt");
+                let prompt = prompt.map(|text| (text.to_owned(), st.seq));
                 let value = Value::Object(command.with_id(&id));
                 // Pi's answer can only be emitted once this function
                 // releases the lock, after the ack is on the client's
@@ -794,7 +808,7 @@ impl Host {
                 // it (or exit, which the client sees): acknowledge it rather
                 // than invite a retry that could run it twice.
                 if self.write_to_pi(&mut st, &value) {
-                    st.unanswered.insert(id);
+                    st.unanswered.insert(id, prompt);
                     st.aborting |= kind == "abort";
                     ack
                 } else {

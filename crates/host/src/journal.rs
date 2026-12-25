@@ -35,7 +35,7 @@ pub enum JournalError {
 
 type Result<T> = std::result::Result<T, JournalError>;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -59,6 +59,13 @@ CREATE TABLE acks (
 CREATE TABLE open_dialogs (id TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
 
+const SCHEMA_2: &str = "
+-- The newest answer to each question about Pi, such as which models it has.
+CREATE TABLE answers (command TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
+-- Older ones that have not been deleted yet.
+CREATE TABLE outdated (seq INTEGER PRIMARY KEY);
+";
+
 pub struct Journal {
     db: Connection,
     id: String,
@@ -66,6 +73,8 @@ pub struct Journal {
     last_epoch: u64,
     /// Where the oldest settled turn that still has its deltas ends.
     oldest_settled: Option<u64>,
+    /// The first outdated answer that has not been deleted.
+    oldest_outdated: Option<u64>,
     /// Held for as long as the journal is open, so it has one writer. The
     /// last field, so that it is released last.
     _lock: Lock,
@@ -126,13 +135,16 @@ impl Journal {
         if version > SCHEMA_VERSION {
             return Err(JournalError::TooNew(path.to_owned()));
         }
-        if version == 0 {
+        if version < SCHEMA_VERSION {
             let tx = db.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            tx.execute(
-                "INSERT INTO meta VALUES ('journal_id', 'j-' || lower(hex(randomblob(16))))",
-                [],
-            )?;
+            if version == 0 {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute(
+                    "INSERT INTO meta VALUES ('journal_id', 'j-' || lower(hex(randomblob(16))))",
+                    [],
+                )?;
+            }
+            tx.execute_batch(SCHEMA_2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -146,12 +158,14 @@ impl Journal {
             r.get(0)
         })?;
         let oldest_settled = db.query_row("SELECT min(to_seq) FROM settled", [], |r| r.get(0))?;
+        let oldest_outdated = db.query_row("SELECT min(seq) FROM outdated", [], |r| r.get(0))?;
         Ok(Self {
             db,
             id,
             last_seq,
             last_epoch,
             oldest_settled,
+            oldest_outdated,
             _lock: lock,
         })
     }
@@ -186,6 +200,7 @@ impl Journal {
         tx.prepare_cached("INSERT INTO records VALUES (?1, ?2, ?3)")?
             .execute(params![seq, line, matches!(change, Change::Delta)])?;
         let mut settled = false;
+        let mut outdated: Option<u64> = None;
         match change {
             Change::None | Change::Delta => {}
             Change::DialogOpened(id) => {
@@ -198,6 +213,22 @@ impl Journal {
                 settled = true;
                 tx.execute("INSERT INTO settled VALUES (?1, ?2)", params![from, seq])?;
             }
+            Change::Answer(command) => {
+                outdated = tx
+                    .query_row(
+                        "SELECT seq FROM answers WHERE command = ?1",
+                        [command],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO answers VALUES (?1, ?2)",
+                    params![command, seq],
+                )?;
+                if let Some(old) = outdated {
+                    tx.execute("INSERT INTO outdated VALUES (?1)", [old])?;
+                }
+            }
         }
         tx.commit()?;
         if new_epoch {
@@ -207,6 +238,10 @@ impl Journal {
         self.last_epoch = epoch;
         if settled {
             self.oldest_settled.get_or_insert(seq);
+        }
+        if let Some(old) = outdated {
+            let oldest = self.oldest_outdated.get_or_insert(old);
+            *oldest = old.min(*oldest);
         }
         Ok(())
     }
@@ -255,9 +290,21 @@ impl Journal {
             .optional()?)
     }
 
-    /// Deletes the deltas of settled turns that end at or before `seen`,
-    /// the last record that every live client has.
-    pub fn prune_deltas(&mut self, seen: u64) -> Result<()> {
+    /// Deletes what nobody needs: the deltas of settled turns and outdated
+    /// answers. Only up to `seen`, the last record that every live client has.
+    pub fn prune(&mut self, seen: u64) -> Result<()> {
+        if self.oldest_outdated.is_some_and(|old| old <= seen) {
+            let tx = self.db.transaction()?;
+            tx.execute(
+                "DELETE FROM records WHERE seq IN (SELECT seq FROM outdated WHERE seq <= ?1)",
+                [seen],
+            )?;
+            tx.execute("DELETE FROM outdated WHERE seq <= ?1", [seen])?;
+            let oldest = tx.query_row("SELECT min(seq) FROM outdated", [], |r| r.get(0))?;
+            tx.commit()?;
+            self.oldest_outdated = oldest;
+        }
+
         if self.oldest_settled.is_none_or(|to| to > seen) {
             return Ok(());
         }
@@ -358,6 +405,8 @@ pub enum Change<'a> {
     TurnSettled {
         from: u64,
     },
+    /// Pi's answer to this command, which only asks. It replaces the last.
+    Answer(&'a str),
 }
 
 fn now_ms() -> i64 {
@@ -438,12 +487,55 @@ mod tests {
         j.append(2, "end", Change::None).unwrap();
         j.append(2, "settled", Change::TurnSettled { from: 3 })
             .unwrap();
-        j.prune_deltas(5).unwrap();
+        j.prune(5).unwrap();
         assert_eq!(seqs(&j), [1, 2, 3, 4, 5, 6], "a client is still reading");
-        j.prune_deltas(6).unwrap();
+        j.prune(6).unwrap();
         assert_eq!(seqs(&j), [1, 2, 3, 5, 6]);
         j.append(2, "next", Change::None).unwrap();
         assert_eq!(j.last_seq(), 7);
+        drop(j);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_newest_answer_stays() {
+        let dir = scratch("answers");
+        let path = dir.join("journal.db");
+        let mut j = Journal::open(&path).unwrap();
+        for command in ["models", "state", "models", "models"] {
+            j.append(1, "answer", Change::Answer(command)).unwrap();
+        }
+        j.append(1, "next", Change::None).unwrap();
+        j.prune(2).unwrap();
+        assert_eq!(seqs(&j), [2, 3, 4, 5], "a client has not read 3 yet");
+        drop(j);
+        let mut j = Journal::open(&path).unwrap();
+        j.prune(5).unwrap();
+        assert_eq!(seqs(&j), [2, 4, 5]);
+        drop(j);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_version_1_goes_on() {
+        let dir = scratch("version-1");
+        let path = dir.join("journal.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO meta VALUES ('journal_id', 'j-old');
+             INSERT INTO epochs VALUES (1, 1);
+             INSERT INTO records VALUES (1, 'a', 0);",
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        drop(db);
+        let mut j = Journal::open(&path).unwrap();
+        assert_eq!((j.id(), j.last_seq()), ("j-old", 1));
+        j.append(1, "b", Change::Answer("models")).unwrap();
+        j.append(1, "c", Change::Answer("models")).unwrap();
+        j.prune(3).unwrap();
+        assert_eq!(seqs(&j), [1, 3]);
         drop(j);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -317,6 +317,7 @@ export interface RecordMessage {
    */
   seq: number;
   record: PiRecord;
+  prompt?: HandledPrompt;
 }
 /**
  * One record from Pi's stdout, unchanged, with a string `type`: a `response`, a session event, or a fire-and-forget `extension_ui_request` (notify, setStatus, setWidget, setTitle, set_editor_text). Dialog requests become `dialog` messages instead.
@@ -327,6 +328,19 @@ export interface RecordMessage {
 export interface PiRecord {
   type: string;
   [k: string]: unknown;
+}
+/**
+ * Only with a response that says `handled`: the prompt it answers, such as an extension's slash command. It does not become a message of the conversation, so nothing else says that the user sent it. A client shows it after the last message at or before `seq`: the response comes only after everything the command did.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "HandledPrompt".
+ */
+export interface HandledPrompt {
+  text: string;
+  /**
+   * The `seq` of the prompt's ack.
+   */
+  seq: number;
 }
 /**
  * The session state changed.

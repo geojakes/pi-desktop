@@ -6,6 +6,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{AssistantBlock, ToolStatus, TranscriptItem};
 
+use crate::open::OpenSession;
+
 /// Leaves out what the window shows elsewhere: a tool call has an item of its
 /// own, and an open question is on the card.
 pub fn is_shown(item: &TranscriptItem) -> bool {
@@ -20,18 +22,30 @@ pub fn is_shown(item: &TranscriptItem) -> bool {
 }
 
 /// `i` is the place of the item in the transcript.
-pub fn render_item(i: usize, item: &TranscriptItem, theme: &Theme) -> AnyElement {
+pub fn render_item(
+    i: usize,
+    item: &TranscriptItem,
+    session: &OpenSession,
+    theme: &Theme,
+) -> AnyElement {
     match item {
-        TranscriptItem::User(text) => h_flex()
+        TranscriptItem::User(message) => h_flex()
             .justify_end()
             .child(
-                div()
+                v_flex()
+                    .gap_2()
                     .max_w(relative(0.8))
                     .px_3()
                     .py_2()
                     .rounded_lg()
                     .bg(theme.secondary)
-                    .child(text.clone()),
+                    .when(!message.text.is_empty(), |bubble| {
+                        bubble.child(message.text.clone())
+                    })
+                    .children(message.pictures.iter().map(|p| match session.draw(p) {
+                        Some(image) => image.render().into_any_element(),
+                        None => div().text_sm().child("(a picture)").into_any_element(),
+                    })),
             )
             .into_any_element(),
         TranscriptItem::Assistant { blocks, streaming } => {

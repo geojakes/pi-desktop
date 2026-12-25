@@ -26,7 +26,12 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 4. If an extension asks a question, it appears above the prompt box. It waits for you, also while the app is closed.
 5. Make a second session with the plus beside a folder, and switch between the two while one works. The sidebar shows which one works and which one needs your answer.
 6. Rename, archive, restore and delete a session with the three dots beside it. Deleting never touches the project.
-7. `pi -r` in a terminal does not list the app's sessions.
+7. While Pi works, type a message and press Enter: Pi reads it after the current tool. With Option+Enter it waits until Pi is done. Both show above the prompt box, and the cross takes one back.
+8. Press Esc, or Stop. Pi stops, and what it had not read is in the box again, as you wrote it.
+9. Paste a screenshot, or drop files on the window. Pictures go along with the message. Of other files, the path goes into the text.
+10. Type `/` for your skills, prompt templates and extension commands. Choose the model and the thinking level below the box.
+11. Leave a half-written message, switch sessions or quit, and come back. It is still there.
+12. `pi -r` in a terminal does not list the app's sessions.
 
 If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up, then at `~/.pi/agent/bin/pi`.
 
@@ -39,7 +44,7 @@ rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
-**What it does not do yet:** change the model, take images, or send a message while Pi works.
+**What it does not do yet:** complete file names after `@`, or sign you in to a model provider.
 
 These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran.
 
@@ -48,6 +53,8 @@ These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted 
 | ![trust](docs/l1/trust.png) | ![question](docs/l1/question.png) | ![reopened](docs/l1/reopened.png) |
 
 ![The sidebar with a session at work and one that needs an answer](docs/l1/sidebar.png)
+
+![The prompt box while Pi works, with two messages in the queue and a picture](docs/l1/prompt.png)
 
 ## 2. Automated tests
 
@@ -58,11 +65,11 @@ cargo test --workspace
 This runs, in under a minute after the first build:
 
 - the protocol schema checks and the generated Rust types;
-- Fake Pi playing the seventeen recordings of real Pi sessions;
+- Fake Pi playing the twenty recordings of real Pi sessions;
 - the host conformance suite (46 cases) against the reference host, one pi-host session, and a session behind pi-host's session API;
 - what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment;
 - `SessionClient` against a scripted host (`crates/session/src/client_tests.rs`): what is sent again after a lost connection, and what is not;
-- the whole path from the app's chat model to Fake Pi (`crates/host/tests/sessions.rs`): two sessions at once, a prompt sent while the host is away, a host killed mid-reply, a question answered from a second window, trust, a session whose Pi is missing, stop and delete, the live list, names, archiving, folders, a Pi that outlives its host, the umask, an app update that waits for a question or a command, and on macOS the launch agent.
+- the whole path from the app's chat model to Fake Pi (`crates/host/tests/sessions.rs`): two sessions at once, a prompt sent while the host is away, a host killed mid-reply, a question answered from a second window, trust, Pi's queue (a message taken out of it, Stop, a Pi that dies), the model, thinking level, commands and pictures, a session whose Pi is missing, stop and delete, the live list, names, archiving, folders, a Pi that outlives its host, the umask, an app update that waits for a question or a command, and on macOS the launch agent.
 
 `scripts/app-smoke.sh` starts the real app with Fake Pi, quits it and starts it again, and checks that its session and pi-host outlive it. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
 

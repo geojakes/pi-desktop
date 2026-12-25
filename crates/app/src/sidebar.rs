@@ -82,6 +82,13 @@ fn item(
     })
 }
 
+impl Sidebar {
+    /// Keeps the old name. False if no session is being renamed.
+    pub fn stop_renaming(&mut self) -> bool {
+        self.renaming.take().is_some()
+    }
+}
+
 impl AppView {
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();

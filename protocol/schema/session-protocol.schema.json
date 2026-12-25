@@ -648,6 +648,28 @@
         },
         "record": {
           "$ref": "#/$defs/PiRecord"
+        },
+        "prompt": {
+          "$ref": "#/$defs/HandledPrompt"
+        }
+      }
+    },
+    "HandledPrompt": {
+      "description": "Only with a response that says `handled`: the prompt it answers, such as an extension's slash command. It does not become a message of the conversation, so nothing else says that the user sent it. A client shows it after the last message at or before `seq`: the response comes only after everything the command did.",
+      "type": "object",
+      "required": [
+        "text",
+        "seq"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "seq": {
+          "description": "The `seq` of the prompt's ack.",
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

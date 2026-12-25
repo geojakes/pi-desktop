@@ -11,3 +11,11 @@ repository = "https://github.com/geojakes/pi-desktop"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+
+# Without this, a debug build takes seconds to read a large picture.
+[profile.dev.package]
+fdeflate.opt-level = 2
+image.opt-level = 2
+miniz_oxide.opt-level = 2
+png.opt-level = 2
+zune-jpeg.opt-level = 2

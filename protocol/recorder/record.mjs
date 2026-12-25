@@ -33,6 +33,10 @@ const piBin = process.env.PI_BIN ?? path.join(here, "node_modules", ".bin", "pi"
 
 const isDialog = (r) => r.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(r.method);
 
+// A PNG of 8 by 8 red pixels.
+const RED_DOT =
+  "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+
 // Each scenario: model replies, extra Pi args, and steps run in order. An
 // `answer` step answers the next dialog, or the first one after record `from`.
 const scenarios = {
@@ -253,6 +257,76 @@ const scenarios = {
       { waitFor: (r) => r.type === "agent_settled" },
     ],
   },
+  "queue-remove": {
+    description: "While a tool runs, a message to steer and one for later are queued. The client takes the first out: it clears the queue and sends the second again.",
+    model: [
+      { text: "Let me look.", toolCall: { id: "call_sleep_3", name: "bash", args: { command: "sleep 3; ls" } } },
+      { text: "There is a README.md and a src folder.", chunk: 8 },
+      { text: "It has one line.", chunk: 8 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "What is in this folder?" } },
+      { waitFor: (r) => r.type === "tool_execution_start" },
+      { send: { id: "r-2", type: "prompt", message: "Skip the src folder", streamingBehavior: "steer" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-2" },
+      { send: { id: "r-3", type: "prompt", message: "Then read the README", streamingBehavior: "followUp" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-3" },
+      { send: { id: "r-4", type: "clear_queue" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-4" },
+      { send: { id: "r-5", type: "prompt", message: "Then read the README", streamingBehavior: "followUp" } },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
+  "queue-stop": {
+    description: "While a tool runs, two messages are queued. The client stops Pi as its terminal does on Esc: it clears the queue, then aborts.",
+    model: [{ text: "Let me look.", toolCall: { id: "call_sleep_4", name: "bash", args: { command: "sleep 20; ls" } } }],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "What is in this folder?" } },
+      { waitFor: (r) => r.type === "tool_execution_start" },
+      { send: { id: "r-2", type: "prompt", message: "Skip the src folder", streamingBehavior: "steer" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-2" },
+      { send: { id: "r-3", type: "prompt", message: "Then read the README", streamingBehavior: "followUp" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-3" },
+      { send: { id: "r-4", type: "clear_queue" } },
+      { send: { id: "r-5", type: "abort" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-5" },
+    ],
+  },
+  controls: {
+    description: "The client asks for the state, models, thinking levels and commands, takes another model and level, and sends a picture.",
+    extension: "ask.ts",
+    models: [
+      { id: "mock-1", name: "Mock model", contextWindow: 32000, maxTokens: 4096 },
+      { id: "mock-2", name: "Mock model that sees", contextWindow: 32000, maxTokens: 4096, reasoning: true, input: ["text", "image"] },
+    ],
+    model: [{ text: "A red dot.", chunk: 5 }],
+    steps: [
+      { send: { id: "r-1", type: "get_state" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-1" },
+      { send: { id: "r-2", type: "get_available_models" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-2" },
+      { send: { id: "r-3", type: "get_available_thinking_levels" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-3" },
+      { send: { id: "r-4", type: "get_commands" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-4" },
+      { send: { id: "r-5", type: "set_model", provider: "mock", modelId: "mock-2" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-5" },
+      { send: { id: "r-6", type: "set_thinking_level", level: "high" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-6" },
+      { send: { id: "r-7", type: "get_available_thinking_levels" } },
+      { waitFor: (r) => r.type === "response" && r.id === "r-7" },
+      {
+        send: {
+          id: "r-8",
+          type: "prompt",
+          message: "What is this?",
+          streamingBehavior: "steer",
+          images: [{ type: "image", mimeType: "image/png", data: RED_DOT }],
+        },
+      },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
 };
 
 function piVersion() {
@@ -282,7 +356,7 @@ async function record(name, scenario, version) {
             baseUrl: mock.baseUrl,
             api: "openai-completions",
             apiKey: "mock-key",
-            models: [{ id: "mock-1", name: "Mock model", contextWindow: 32000, maxTokens: 4096 }],
+            models: scenario.models ?? [{ id: "mock-1", name: "Mock model", contextWindow: 32000, maxTokens: 4096 }],
           },
         },
       },
