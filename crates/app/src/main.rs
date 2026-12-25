@@ -18,6 +18,7 @@ mod crash;
 mod dock;
 mod mcp;
 mod menu;
+mod notify;
 mod one_window;
 mod open;
 mod pictures;

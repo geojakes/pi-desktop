@@ -11,7 +11,7 @@ const LATER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct Settings {
+pub struct Choices {
     /// Looks for new versions by itself.
     pub check_for_updates: bool,
     /// The version that the user wants to hear of later, and when they said so.
@@ -20,7 +20,7 @@ pub struct Settings {
     file: PathBuf,
 }
 
-impl Default for Settings {
+impl Default for Choices {
     fn default() -> Self {
         Self {
             check_for_updates: true,
@@ -30,9 +30,9 @@ impl Default for Settings {
     }
 }
 
-impl Settings {
+impl Choices {
     pub fn read(home: &Path) -> Self {
-        let file = home.join("settings.json");
+        let file = home.join("updates.json");
         let text = std::fs::read(&file).unwrap_or_default();
         let read: Self = serde_json::from_slice(&text).unwrap_or_default();
         Self { file, ..read }
@@ -69,23 +69,23 @@ mod tests {
 
     #[test]
     fn later_is_a_week_for_one_version() {
-        let home = std::env::temp_dir().join(format!("pi-settings-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("pi-choices-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let mut settings = Settings::read(&home);
-        assert!(settings.check_for_updates);
+        let mut choices = Choices::read(&home);
+        assert!(choices.check_for_updates);
         let now = SystemTime::now();
         let [old, new] = ["1.1.0", "1.2.0"].map(|v| v.parse().unwrap());
-        assert!(settings.wants_to_hear_of(&old, now));
-        settings.later(&old, now);
-        settings.check_for_updates = false;
-        settings.save().unwrap();
-        let settings = Settings::read(&home);
+        assert!(choices.wants_to_hear_of(&old, now));
+        choices.later(&old, now);
+        choices.check_for_updates = false;
+        choices.save().unwrap();
+        let choices = Choices::read(&home);
         std::fs::remove_dir_all(&home).unwrap();
-        assert!(!settings.check_for_updates);
+        assert!(!choices.check_for_updates);
         let day = Duration::from_secs(24 * 60 * 60);
-        assert!(!settings.wants_to_hear_of(&old, now + 6 * day));
-        assert!(settings.wants_to_hear_of(&old, now + 7 * day));
-        assert!(settings.wants_to_hear_of(&new, now));
-        assert!(settings.wants_to_hear_of(&old, now - day));
+        assert!(!choices.wants_to_hear_of(&old, now + 6 * day));
+        assert!(choices.wants_to_hear_of(&old, now + 7 * day));
+        assert!(choices.wants_to_hear_of(&new, now));
+        assert!(choices.wants_to_hear_of(&old, now - day));
     }
 }

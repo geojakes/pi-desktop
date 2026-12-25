@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
@@ -12,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
     ApiFailure, Changes, Diagnostics, Drafts, Effect, Host, Left, ListClient, ListUpdate, Message,
-    Purpose, Reply, Room, SessionClient, SignIns, Starter, Update, When, provider_name,
+    Notices, Purpose, Reply, Room, SessionClient, SignIns, Starter, Update, When, provider_name,
 };
 use pi_session_protocol::{
     ChangeSession, CreateSession, ForkSession, PiCheck, Position, SessionInfo, Status, Workspace,
@@ -53,6 +54,9 @@ pub struct AppView {
     /// The last run of the app ended in a crash.
     crashed: bool,
     pub updates: UpdatesView,
+    pub notices: Rc<RefCell<Notices>>,
+    /// The session of a notice that was clicked before the sessions were there.
+    pub clicked: Option<String>,
     /// Why the last thing the user asked for did not work.
     pub problem: Option<String>,
     /// A session that is being made.
@@ -122,6 +126,8 @@ impl AppView {
             pi: None,
             crashed,
             updates: UpdatesView::new(&starter_home),
+            notices: Rc::new(RefCell::new(Notices::new(&starter_home))),
+            clicked: None,
             problem: None,
             making: false,
             trust: None,
@@ -139,8 +145,12 @@ impl AppView {
         };
         view.start_host(window, cx);
         view.watch_for_updates(window, cx);
+        view.watch_clicks(window, cx);
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
+                if let Some(session) = view.current_session().cloned() {
+                    view.saw(&session, cx);
+                }
                 view.look_at_sign_ins(true, window, cx);
                 view.look_at_changes(window, cx);
             }
@@ -211,6 +221,11 @@ impl AppView {
                 if sessions.iter().all(|s| s.provider.is_none()) {
                     view.show_providers(Purpose::Check, window, cx);
                 }
+                let clicked = view.clicked.take();
+                let clicked = sessions.iter().find(|s| Some(&*s.id) == clicked.as_ref());
+                if let Some(clicked) = clicked {
+                    return view.open(clicked.clone(), window, cx);
+                }
                 match view.folder.clone() {
                     Some(folder) => view.open_folder(&folder, sessions, window, cx),
                     None => {
@@ -236,6 +251,7 @@ impl AppView {
                     continue;
                 };
                 let applied = this.update(cx, |view, cx| {
+                    view.tell(&list, cx);
                     view.sidebar.list = list;
                     dock::show_waiting(view.sidebar.waiting());
                     cx.notify();
@@ -586,6 +602,7 @@ impl AppView {
         self.mcp = None;
         self.review = None;
         let id = info.id.to_string();
+        self.saw(&id, cx);
         if self.current_session() == Some(&id) {
             return self.focus_prompt(window, cx);
         }

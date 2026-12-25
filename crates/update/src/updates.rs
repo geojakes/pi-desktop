@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use semver::Version;
 
 use crate::bundle::Staged;
+use crate::choices::Choices;
 use crate::feed::{self, Feed, Release};
-use crate::settings::Settings;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -45,7 +45,7 @@ pub enum Notice {
 
 pub struct Updates {
     here: Installation,
-    settings: Settings,
+    choices: Choices,
     notice: Notice,
     /// Whether the user asked for the check that runs.
     checking: Option<bool>,
@@ -84,7 +84,7 @@ impl Download {
 impl Updates {
     pub fn new(here: Installation) -> Self {
         Self {
-            settings: Settings::read(&here.home),
+            choices: Choices::read(&here.home),
             here,
             notice: Notice::None,
             checking: None,
@@ -103,12 +103,12 @@ impl Updates {
 
     /// Whether this build looks for new versions by itself.
     pub fn is_automatic(&self) -> bool {
-        self.settings.check_for_updates
+        self.choices.check_for_updates
     }
 
     pub fn set_automatic(&mut self, automatic: bool) -> std::io::Result<()> {
-        self.settings.check_for_updates = automatic;
-        self.settings.save()
+        self.choices.check_for_updates = automatic;
+        self.choices.save()
     }
 
     /// Removes what the last update has left, which may take a while.
@@ -142,7 +142,7 @@ impl Updates {
             return None;
         }
         let is_time = self.next_check.is_none_or(|next| now >= next);
-        if !asked && !(self.settings.check_for_updates && is_time) {
+        if !asked && !(self.choices.check_for_updates && is_time) {
             return None;
         }
         let Some((feed, _)) = self.here.feed.clone().zip(self.here.app.as_ref()) else {
@@ -167,7 +167,7 @@ impl Updates {
             return;
         }
         match found {
-            Ok(Some(new)) if asked || self.settings.wants_to_hear_of(&new.version, now) => {
+            Ok(Some(new)) if asked || self.choices.wants_to_hear_of(&new.version, now) => {
                 self.notice = Notice::Available(new);
             }
             Ok(None) if asked => self.notice = Notice::Latest,
@@ -210,8 +210,8 @@ impl Updates {
         let notice = std::mem::replace(&mut self.notice, Notice::None);
         match notice {
             Notice::Available(release) | Notice::NotDownloaded(release, _) => {
-                self.settings.later(&release.version, now);
-                self.settings.save()
+                self.choices.later(&release.version, now);
+                self.choices.save()
             }
             _ => Ok(()),
         }
