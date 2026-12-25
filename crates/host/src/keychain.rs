@@ -174,8 +174,8 @@ impl Keychain {
     /// Deletes the items for `config` that nothing uses any more, also because
     /// Pi in the terminal has removed their server. What cannot be deleted is
     /// tried again the next time. This can wait for the user to unlock the
-    /// Keychain. `projects` are the folders whose servers may use them, too.
-    pub fn sweep(&self, config: &Path, projects: &[PathBuf]) {
+    /// Keychain. `projects` tells the folders whose servers may use them, too.
+    pub fn sweep(&self, config: &Path, projects: &dyn Fn() -> Vec<PathBuf>) {
         // Another one that waits would only ask the user once more.
         {
             let mut sweeping = locked(&self.sweeping);
@@ -187,11 +187,12 @@ impl Keychain {
         }
         loop {
             let noted = std::fs::read_dir(&self.notes).into_iter().flatten();
-            let accounts = noted
+            let mut accounts: Vec<_> = noted
                 .flatten()
                 .map(|note| note.file_name().to_string_lossy().into_owned())
-                .filter(|account| is_name(account));
-            let accounts = accounts.collect();
+                .filter(|account| is_name(account))
+                .collect();
+            accounts.sort();
             let deleted = self.delete_unused(accounts, config, projects, &AtomicBool::new(false));
             let mut sweeping = locked(&self.sweeping);
             let again = std::mem::take(&mut sweeping.again);
@@ -207,25 +208,16 @@ impl Keychain {
         &self,
         accounts: Vec<String>,
         config: &Path,
-        projects: &[PathBuf],
+        projects: &dyn Fn() -> Vec<PathBuf>,
         stop: &AtomicBool,
     ) -> Deleted {
         let Some(tool) = &self.tool else {
             return Deleted::All;
         };
-        // Before the files are read: what is not here now is in `config` if its
-        // server was added.
-        let making = locked(&self.making).clone();
-        let in_use = match std::fs::read_to_string(config) {
-            // Only a file that says all.
-            Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_ok() => Some(text),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            _ => return Deleted::NotAll,
-        };
         let uses = |text: &str, account: &str| text.contains(&format!("'{account}'"));
         // People move servers there.
         let in_projects = |account: &str| {
-            projects.iter().any(|folder| {
+            projects().iter().any(|folder| {
                 match std::fs::read_to_string(folder.join(".pi/mcp.json")) {
                     Ok(text) => uses(&text, account),
                     Err(e) => e.kind() != ErrorKind::NotFound,
@@ -238,9 +230,19 @@ impl Keychain {
             let is_doubtful = known == Some(Note::Doubtful.text(config));
             let was_used = known.as_ref() == Some(&Note::Used.text(config));
             let is_ours = known.is_none() || is_doubtful || was_used;
-            if making.contains(&account) || !is_ours {
+            // Before the files are read: what is not here now is in `config` if
+            // its server was added.
+            if !is_ours || locked(&self.making).contains(&account) {
                 continue;
             }
+            // Anew for each item: the one before can have waited for the user,
+            // who can have moved a server in that time.
+            let in_use = match std::fs::read_to_string(config) {
+                // Only a file that says all.
+                Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_ok() => Some(text),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                _ => return Deleted::NotAll,
+            };
             let is_used = in_use.as_ref().map(|text| uses(text, &account));
             // If there is no such file, it may come back.
             let may_be_used = is_used.unwrap_or(!is_doubtful) || in_projects(&account);
@@ -346,11 +348,50 @@ mod tests {
         }
         std::fs::write(&config, "{}").unwrap();
         let stop = AtomicBool::new(false);
-        let deleted = keychain.delete_unused(both.to_vec(), &config, &[], &stop);
+        let deleted = keychain.delete_unused(both.to_vec(), &config, &Vec::new, &stop);
         assert_eq!(deleted, Deleted::NoAnswer);
         // The note says that the first one was tried.
         let notes = both.map(|a| std::fs::read_to_string(dir.join("notes").join(a)).unwrap());
         assert_eq!(notes, [Note::Used, Note::Doubtful].map(|n| n.text(&config)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_changes_while_the_user_is_asked_counts() {
+        let dir = host_conformance::scratch_dir();
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".pi")).unwrap();
+        // The user is asked about the first item, until the file "go" is there.
+        let tool = dir.join("tool");
+        let script = "#!/bin/sh\ncd \"${0%/*}\"\necho \"$5\" >> asked\n\
+                      while [ ! -e go ]; do sleep 0.02; done\n";
+        host_conformance::write_program(&tool, script);
+        let asked = || std::fs::read_to_string(dir.join("asked")).unwrap_or_default();
+        let keychain = Keychain::new(Some(tool), dir.join("notes"));
+        let config = dir.join("mcp.json");
+        let using = "{\"b\": \"'mcp.b.2'\"}";
+        std::fs::write(&config, using).unwrap();
+        for account in ["mcp.a.1", "mcp.b.2"] {
+            keychain.note(account, Note::Used, &config).unwrap();
+        }
+        let folders = Mutex::new(Vec::new());
+        let projects = || locked(&folders).clone();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| keychain.sweep(&config, &projects));
+            while asked().is_empty() {
+                assert!(!first.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The user adds a folder and moves a server there, and a third
+            // server is removed. The screen is opened again.
+            locked(&folders).push(project.clone());
+            std::fs::write(project.join(".pi/mcp.json"), using).unwrap();
+            std::fs::write(&config, "{}").unwrap();
+            keychain.note("mcp.c.3", Note::Used, &config).unwrap();
+            keychain.sweep(&config, &projects);
+            std::fs::write(dir.join("go"), "").unwrap();
+        });
+        assert_eq!(asked(), "mcp.a.1\nmcp.c.3\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -382,7 +423,7 @@ mod tests {
         let keychain = Keychain::new(Some("true".into()), dir.join("notes"));
         let (config, other) = (dir.join("mcp.json"), dir.join("other.json"));
         let sweep = |config| {
-            keychain.sweep(config, std::slice::from_ref(&project));
+            keychain.sweep(config, &|| vec![project.clone()]);
             dir.join("notes/mcp.a.1").exists()
         };
         keychain.note("mcp.a.1", Note::Doubtful, &config).unwrap();

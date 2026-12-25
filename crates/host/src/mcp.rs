@@ -258,8 +258,8 @@ impl Shared {
                     Ok(())
                 })?;
                 if !keys.is_empty() {
-                    let projects = (pi.projects)();
-                    let deleted = pi.keychain.delete_unused(keys, &config, &projects, stop);
+                    let keychain = &pi.keychain;
+                    let deleted = keychain.delete_unused(keys, &config, &pi.projects, stop);
                     if deleted != Deleted::All {
                         left.push(
                             "its key is still in your Keychain: it could not be deleted. Pi \
@@ -309,7 +309,7 @@ impl Shared {
     fn sweep(self: Arc<Self>) {
         thread::spawn(move || {
             let pi = &self.pi;
-            pi.keychain.sweep(&pi.config(), &(pi.projects)());
+            pi.keychain.sweep(&pi.config(), &pi.projects);
         });
     }
 
