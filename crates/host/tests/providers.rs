@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use host_conformance::scratch_dir;
+use host_conformance::{scratch_dir, write_program};
 use pi_session::{
     Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Purpose, Room,
     SessionClient, SignIns, Starter, Step, Trouble, TroubleKind, Update, When, describe, now_ms,
@@ -187,35 +187,7 @@ fn answer(mut stream: &TcpStream, status: u16, kind: &str, body: &str) -> std::i
 
 /// Does what macOS's `security` does for the commands used here. Notes its
 /// arguments, as another program could see them.
-const SECURITY: &str = r#"#!/usr/bin/env python3
-import json, os, shlex, sys, time
-here = os.path.dirname(os.path.abspath(__file__))
-args = sys.argv[1:]
-with open(here + "/security.log", "a") as log: log.write(json.dumps(args) + "\n")
-if os.path.exists(here + "/locked"): sys.exit(36)
-auth = here + "/agent/auth.json"
-store = here + "/keychain.json"
-items = json.load(open(store)) if os.path.exists(store) else {}
-def run(args):
-    options = dict(zip(args[1::2], args[2::2]))
-    item = options.get("-s", "") + "/" + options.get("-a", "")
-    if args[0] == "add-generic-password":
-        if os.path.exists(here + "/slow"): time.sleep(2)
-        items[item] = bytes.fromhex(options["-X"]).decode()
-    elif item not in items: return 44
-    elif args[0] == "delete-generic-password":
-        used = os.path.exists(auth) and options["-a"] in open(auth).read()
-        if used: open(here + "/deleted-in-use", "w").close()
-        del items[item]
-    elif args[0] == "find-generic-password" and args[-1] == "-w": print(items[item])
-    else: return 2
-    with open(store, "w") as f: json.dump(items, f)
-    return 0
-if args == ["-i"]:
-    for line in sys.stdin: run(shlex.split(line))
-    sys.exit(0)
-sys.exit(run(args))
-"#;
+const SECURITY: &str = include_str!("common/security.py");
 
 /// A user with Pi, and nobody signed in.
 struct Desk {
@@ -367,11 +339,6 @@ impl Drop for Desk {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-}
-
-fn write_program(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -573,6 +540,25 @@ fn a_key_that_could_not_be_deleted_is_not_forgotten() {
 
     std::fs::remove_file(&locked).unwrap();
     drop(screen);
+
+    // macOS asks the user to unlock it, and the tool waits for that.
+    let asks = desk.dir.join("asks");
+    std::fs::write(&asks, "").unwrap();
+    let waiting = || {
+        let ps = Command::new("ps").args(["-axo", "args="]).output().unwrap();
+        let tool = format!("{}/security delete", desk.dir.display());
+        String::from_utf8_lossy(&ps.stdout).contains(&tool)
+    };
+    let mut screen = Screen::open(&host);
+    wait_until("it asks", waiting);
+    let begun = Instant::now();
+    assert!(screen.connect("bad").0.contains("did not accept this key"));
+    assert!(begun.elapsed() < Duration::from_secs(30), "nobody waits");
+    assert!(waiting());
+    drop(screen);
+    wait_until("no tool is left", || !waiting());
+    std::fs::remove_file(&asks).unwrap();
+
     let mut screen = Screen::open(&host);
     wait_until("the key is deleted", || desk.kept().is_empty());
     // The one in use stays, of course.

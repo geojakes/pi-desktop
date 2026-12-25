@@ -107,6 +107,22 @@ impl Drop for RunningHost {
     }
 }
 
+/// Writes a program for a test. Another process does it: if this one had the
+/// file open, a child that another thread forks at that moment would have it
+/// open too until its exec, and nothing can run a file that is open for writing.
+pub fn write_program(path: &Path, text: impl AsRef<[u8]>) {
+    let mut sh = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start sh");
+    let mut stdin = sh.stdin.take().expect("piped");
+    stdin.write_all(text.as_ref()).expect("write the program");
+    drop(stdin);
+    assert!(sh.wait().expect("wait for sh").success(), "{path:?}");
+}
+
 /// A fresh folder for one run. Under /tmp on Unix, because socket paths are
 /// limited to about 100 bytes and macOS's temp folder is long.
 pub fn scratch_dir() -> PathBuf {

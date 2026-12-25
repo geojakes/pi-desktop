@@ -48,29 +48,36 @@ pub fn gated(folder: &Path, env: &Env) -> Vec<PathBuf> {
 /// Whether Pi will decide by itself: the user trusted or refused this folder
 /// or one above it in terminal Pi, or has a rule for all folders.
 pub fn pi_decides(folder: &Path, env: &Env) -> bool {
-    let Some(agent) = agent_dir(env) else {
-        return false;
-    };
+    decision(folder, env).is_some()
+}
+
+/// Whether Pi will load what the folder brings along, if the user has not
+/// answered in the app.
+pub fn pi_trusts(folder: &Path, env: &Env) -> bool {
+    decision(folder, env) == Some(true)
+}
+
+fn decision(folder: &Path, env: &Env) -> Option<bool> {
+    let agent = agent_dir(env)?;
     let read = |name: &str| -> Option<Value> {
         let text = std::fs::read_to_string(agent.join(name)).ok()?;
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
     };
-    let saved = read("trust.json").is_some_and(|trust| {
-        folder
-            .ancestors()
-            .filter_map(Path::to_str)
-            .any(|dir| trust.get(dir).is_some_and(Value::is_boolean))
+    let saved = read("trust.json").and_then(|trust| {
+        let mut dirs = folder.ancestors().filter_map(Path::to_str);
+        dirs.find_map(|dir| trust.get(dir)?.as_bool())
     });
-    saved
-        || read("settings.json").is_some_and(|settings| {
-            matches!(
-                settings["defaultProjectTrust"].as_str(),
-                Some("always" | "never")
-            )
-        })
+    saved.or_else(
+        || match read("settings.json")?["defaultProjectTrust"].as_str() {
+            Some("always") => Some(true),
+            Some("never") => Some(false),
+            _ => None,
+        },
+    )
 }
 
-fn agent_dir(env: &Env) -> Option<PathBuf> {
+/// Where Pi keeps the user's settings and sign-ins.
+pub fn agent_dir(env: &Env) -> Option<PathBuf> {
     let home = env.get("HOME").map(PathBuf::from);
     match env.get("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => match dir.strip_prefix('~') {
@@ -121,9 +128,11 @@ mod tests {
         trust(&home.join("code"), "null");
         assert!(!pi_decides(&app, &env));
         trust(&home.join("code"), "false");
-        assert!(pi_decides(&app, &env));
+        assert!(pi_decides(&app, &env) && !pi_trusts(&app, &env));
+        trust(&home.join("code"), "true");
+        assert!(pi_trusts(&app, &env));
         trust(&home.join("co"), "true");
-        assert!(!pi_decides(&app, &env));
+        assert!(!pi_decides(&app, &env) && !pi_trusts(&app, &env));
 
         // A rule for all folders, in an agent folder of the user's choice.
         env.insert("PI_CODING_AGENT_DIR".into(), "~/agent".into());
@@ -132,6 +141,7 @@ mod tests {
             let text = format!("{{\"defaultProjectTrust\": \"{rule}\"}}");
             fs::write(home.join("agent/settings.json"), text).unwrap();
             assert_eq!(pi_decides(&app, &env), decides, "{rule}");
+            assert_eq!(pi_trusts(&app, &env), rule == "always");
         }
         fs::remove_dir_all(root).unwrap();
     }

@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
     Host, Intent, Page, Providers, ProvidersClient, ProvidersUpdate, Purpose, Step, about_key,
-    actions, confirmation, describe, now_ms,
+    actions, attention, confirmation, describe, now_ms,
 };
 use pi_session_protocol::{
     Provider, ProviderAskKind, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
@@ -130,6 +130,7 @@ impl AppView {
         self.providers = None;
         let screen = ProvidersScreen::new(purpose, host, window, cx);
         if screen.is_shown() {
+            self.mcp = None;
             screen.focus.focus(window, cx);
         }
         self.providers = Some(screen);
@@ -394,7 +395,13 @@ impl AppView {
         });
         let buttons: Vec<_> = buttons.collect();
         let is_for_pi = buttons.is_empty() && provider.state == ProviderState::NotConnected;
+        let trouble = self.session.as_ref().and_then(|s| {
+            let chat = &s.as_ref().chat;
+            chat.trouble.as_ref()
+        });
+        let attention = attention(provider, trouble);
         let color = match provider.state {
+            _ if attention.is_some() => theme.danger,
             ProviderState::Connected => theme.success,
             ProviderState::Unreadable => theme.danger,
             ProviderState::NotConnected => theme.muted_foreground,
@@ -412,7 +419,12 @@ impl AppView {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().child(provider.name.clone()))
-                            .child(div().text_xs().text_color(color).child(describe(provider))),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(attention.unwrap_or_else(|| describe(provider))),
+                            ),
                     )
                     .children(buttons)
                     .when(is_for_pi, |row| {

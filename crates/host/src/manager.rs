@@ -24,7 +24,9 @@ use serde_json::json;
 use crate::files::Files;
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
+use crate::keychain::Keychain;
 use crate::launch::{self, PiFinder};
+use crate::mcp::Mcp;
 use crate::presence::{Presence, Present};
 use crate::process::stop_leftover_pi;
 use crate::providers::Providers;
@@ -96,6 +98,7 @@ pub struct Manager {
     pub pi: Arc<PiFinder>,
     guard: PathBuf,
     pub providers: Providers,
+    pub mcp: Mcp,
     files: Files,
     loaded: Mutex<HashMap<String, Slot>>,
     /// Held while a session is made, so that a repeated request waits for
@@ -118,9 +121,13 @@ impl Manager {
         std::fs::create_dir_all(&folder)?;
         let providers = Providers {
             extension: launch::write_providers(&options.home)?,
-            folder,
+            folder: folder.clone(),
             security_tool: options.security_tool.clone(),
         };
+        let keychain = Arc::new(Keychain::new(
+            options.security_tool.clone(),
+            options.home.join("mcp-items"),
+        ));
         let pi = Arc::new(PiFinder::new(options.pi_bin.clone(), options.login_env));
         Ok(Arc::new(Self {
             options,
@@ -128,6 +135,7 @@ impl Manager {
             pi,
             guard,
             providers,
+            mcp: Mcp { folder, keychain },
             files: Files::default(),
             loaded: Mutex::default(),
             making: Mutex::new(()),
@@ -454,6 +462,19 @@ impl Manager {
         for session in self.all_loaded() {
             session.renew_pi();
         }
+    }
+
+    /// The user's answer in the app about what the folder brings along.
+    pub fn folder_paths(&self) -> Vec<PathBuf> {
+        let folders = self.index.folders().unwrap_or_default();
+        folders
+            .iter()
+            .map(|f| PathBuf::from(f.path.as_str()))
+            .collect()
+    }
+
+    pub fn trust(&self, folder: &Path) -> Option<bool> {
+        self.index.trust(folder.to_str()?).ok().flatten()
     }
 
     pub fn find_files(&self, id: &str, wanted: &FindFiles) -> Result<FoundFiles, Problem> {

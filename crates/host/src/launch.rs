@@ -125,7 +125,7 @@ pub fn pi_version(pi: &Path, env: &Env) -> Result<String, String> {
     let mut cmd = Command::new(pi);
     cmd.arg("--version").env_clear().envs(env);
     let out = process::run(&mut cmd, VERSION_WAIT)?;
-    if !out.success || out.stdout.is_empty() {
+    if out.code != Some(0) || out.stdout.is_empty() {
         return Err(format!("`{} --version` failed", pi.display()));
     }
     Ok(out.stdout)
