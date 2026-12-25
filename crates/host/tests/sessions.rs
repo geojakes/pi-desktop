@@ -1171,6 +1171,92 @@ fn an_archived_session_rests() {
     assert_eq!(late.prompts(), 2);
 }
 
+/// A prompt waits for Pi to exit, to go to the next one. A stop also ends that.
+#[test]
+fn a_stop_is_also_for_prompts_that_wait() {
+    // Pi takes a second to exit.
+    let desk = Desk::new(&[("app", "chat 0 1000")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    type Act = fn(&Host, &SessionInfo);
+    let stops: [Act; 3] = [
+        |host, app| drop(host.stop(&app.id).unwrap()),
+        |host, app| drop(host.change(&app.id, &archive(true)).unwrap()),
+        |host, app| host.remove_folder(&app.workspace.folder).unwrap(),
+    ];
+    for (i, stop) in stops.iter().enumerate() {
+        w.ask("Say hello");
+        host.stop(&app.id).unwrap();
+        w.prompt("Say hello");
+        std::thread::sleep(Duration::from_millis(200));
+        stop(&host, &app);
+        w.until("the prompt is refused", |c| !c.is_working());
+        w.until("stopped", |c| c.status == Status::Stopped);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((desk.pis("app").len(), w.prompts()), (i + 1, i + 1));
+        assert_eq!(host.sessions().unwrap()[0].status, Status::Stopped);
+        host.change(&app.id, &archive(false)).unwrap();
+    }
+    // What comes after a stop starts Pi, as before.
+    w.ask("Say hello");
+}
+
+#[test]
+fn a_turn_can_be_stopped_when_the_folder_is_gone() {
+    let desk = Desk::new(&[("app", "abort 1")]);
+    let host = desk.host();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Write a long essay");
+    w.until("Pi writes", |c| c.transcript.items.len() > 1);
+    std::fs::rename(desk.dir.join("app"), desk.dir.join("moved")).unwrap();
+    w.client.send(json!({"type": "abort"}));
+    w.until("Pi has stopped", |c| !c.is_working());
+    assert!(w.has(|i| is_notice(i, "Stopped.")));
+    assert!(!w.has(|i| is_notice(i, "is not there any more")));
+}
+
+/// Lists of the first version had no titles.
+#[test]
+fn sessions_from_before_titles_get_theirs() {
+    let desk = Desk::new(&[("app", "chat 0"), ("new", "chat 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    Window::open(&host, &app).ask("Say hello\nand goodbye");
+    desk.create(&host, "new");
+    desk.kill_host();
+    let db = rusqlite::Connection::open(desk.starter.home.join("host.db")).unwrap();
+    for column in [
+        "archived",
+        "user_name",
+        "pi_name",
+        "first_prompt",
+        "untold_name",
+        "told_name",
+    ] {
+        let sql = format!("ALTER TABLE sessions DROP COLUMN {column}");
+        db.execute_batch(&sql).unwrap();
+    }
+    db.execute_batch("DELETE FROM folders; PRAGMA user_version = 1")
+        .unwrap();
+    drop(db);
+
+    let host = desk.host();
+    let sessions = host.sessions().unwrap();
+    let title = |id: &str| {
+        sessions
+            .iter()
+            .find(|s| *s.id == *id)
+            .unwrap()
+            .title
+            .clone()
+    };
+    // Fake Pi says what was recorded, whatever it is asked.
+    assert_eq!(title(&app.id).as_deref(), Some("Say hello"));
+    assert_eq!(sessions.iter().filter(|s| s.title.is_none()).count(), 1);
+}
+
 #[test]
 fn folders_in_the_sidebar() {
     let desk = Desk::new(&[("app", "chat 0"), ("empty", "chat 0")]);
@@ -1229,9 +1315,9 @@ fn folders_in_the_sidebar() {
     assert_eq!(listed(), [(path("app"), Some(true)), (path("empty"), None)]);
 }
 
-/// A new trust answer does not interrupt anything.
+/// A new trust answer does not interrupt anything, but holds right after.
 #[test]
-fn a_busy_pi_keeps_the_old_trust_answer() {
+fn a_busy_pi_goes_once_it_is_done_with_the_old_trust_answer() {
     let desk = Desk::new(&[("app", "dialog 0")]);
     let host = desk.host();
     let app = desk.create(&host, "app");
@@ -1239,10 +1325,38 @@ fn a_busy_pi_keeps_the_old_trust_answer() {
     w.until("loaded", |c| c.loaded);
     w.prompt("Clean the build");
     w.until("the question", |c| !c.questions.is_empty());
-    host.trust_folder(&app.workspace.folder, true).unwrap();
+    host.trust_folder(&app.workspace.folder, false).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(w.chat.questions.len(), 1);
     w.confirm(true);
     w.until("done", |c| c.status == Status::Idle);
+    // Nobody has to send anything for that.
+    w.until("stopped", |c| c.status == Status::Stopped);
     assert_eq!(desk.pis("app").len(), 1);
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    let pis = desk.pis("app");
+    assert!(pis.len() == 2 && pis[1].contains("--no-approve"), "{pis:?}");
+}
+
+/// A prompt can be there the moment that Pi is done.
+#[test]
+fn the_next_prompt_never_goes_to_a_pi_with_the_old_trust_answer() {
+    let desk = Desk::new(&[("app", "dialog 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    for round in 1..=5 {
+        w.prompt("Clean the build");
+        w.until("the question", |c| !c.questions.is_empty());
+        let pis = desk.pis("app");
+        assert_eq!(pis.len(), round, "{pis:?}");
+        host.trust_folder(&app.workspace.folder, round % 2 == 0)
+            .unwrap();
+        w.confirm(true);
+        w.until("done", |c| c.questions.is_empty() && !c.is_working());
+    }
 }
 
 #[test]

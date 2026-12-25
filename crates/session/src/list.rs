@@ -161,6 +161,8 @@ fn watch(
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
     pub folder: String,
+    /// What to call it in the list.
+    pub name: String,
     pub missing: bool,
     /// The user's answer about the folder's own Pi settings.
     pub trust: Option<bool>,
@@ -168,12 +170,26 @@ pub struct Group {
     pub sessions: Vec<SessionInfo>,
 }
 
-impl Group {
-    /// The last part of the path.
-    pub fn name(&self) -> &str {
-        let name = self.folder.trim_end_matches('/').rsplit('/').next();
-        name.filter(|n| !n.is_empty()).unwrap_or(&self.folder)
+/// The last part of the path, with as many of those before it as it takes to
+/// tell it from the `others`.
+fn name(folder: &str, others: &[&str]) -> String {
+    let parts = |path: &str| -> Vec<String> {
+        let parts = path.split('/').filter(|p| !p.is_empty()).rev();
+        parts.map(str::to_owned).collect()
+    };
+    let mine = parts(folder);
+    let shared = |other: &&str| {
+        let other = parts(other);
+        mine.iter().zip(&other).take_while(|(a, b)| a == b).count()
+    };
+    let others = others.iter().filter(|o| **o != folder);
+    let shared = others.map(shared).max().unwrap_or(0);
+    if shared >= mine.len() {
+        return folder.to_owned();
     }
+    let mut parts = mine[..=shared].to_vec();
+    parts.reverse();
+    parts.join("/")
 }
 
 /// The archived sessions by folder, or the others and every listed folder.
@@ -183,6 +199,7 @@ pub fn groups(list: &SessionList, archived: bool) -> Vec<Group> {
     let known = |path: &str| list.folders.iter().find(|f| *f.path == *path);
     let group = |path: &str| Group {
         folder: path.to_owned(),
+        name: String::new(),
         missing: known(path).is_some_and(|f| f.missing),
         trust: known(path).and_then(|f| f.trust),
         sessions: Vec::new(),
@@ -203,6 +220,11 @@ pub fn groups(list: &SessionList, archived: bool) -> Vec<Group> {
                 groups.push(group(&folder.path));
             }
         }
+    }
+    let folders: Vec<_> = groups.iter().map(|g| g.folder.clone()).collect();
+    let folders: Vec<_> = folders.iter().map(String::as_str).collect();
+    for group in &mut groups {
+        group.name = name(&group.folder, &folders);
     }
     groups
 }
@@ -239,9 +261,7 @@ mod tests {
         .unwrap();
         let shape = |archived: bool| -> Vec<(String, usize)> {
             let groups = groups(&list, archived);
-            let shape = groups
-                .iter()
-                .map(|g| (g.name().to_owned(), g.sessions.len()));
+            let shape = groups.iter().map(|g| (g.name.clone(), g.sessions.len()));
             shape.collect()
         };
         let named = |n: &str, count: usize| (n.to_owned(), count);
@@ -253,6 +273,62 @@ mod tests {
         let shown = groups(&list, false);
         assert!(shown[0].missing && !shown[1].missing);
         assert_eq!(shown[1].trust, Some(false));
+    }
+
+    /// A host from before the live list is asked for the list again and again,
+    /// and each time also whether it can be replaced now.
+    #[test]
+    fn a_host_that_is_too_old_is_replaced_when_it_can_be() {
+        let dir = std::env::temp_dir().join(format!("pi-old-host-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (socket, calls) = (dir.join("sock"), dir.join("calls"));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let request = wire::read_request(&stream).unwrap().unwrap();
+                let (status, body) = match request.wants_websocket() {
+                    true => (404, r#"{"error": {"code": "notFound", "message": "no"}}"#),
+                    false => (200, r#"{"sessions": [], "folders": []}"#),
+                };
+                wire::respond(&stream, status, body).unwrap();
+            }
+        });
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"socket\": \"{}\"}}'\n",
+            calls.display(),
+            socket.display()
+        );
+        let pi_host = dir.join("pi-host");
+        std::fs::write(&pi_host, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&pi_host, mode).unwrap();
+        let host = Host::start(crate::Starter {
+            pi_host,
+            home: dir.clone(),
+            launch_agent: None,
+            serve_args: Vec::new(),
+        })
+        .unwrap();
+
+        let (tx, lists) = std::sync::mpsc::channel();
+        let client = ListClient::connect(host, move |update| tx.send(update).unwrap());
+        let update = lists.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(update, ListUpdate::List(_)), "{update:?}");
+        drop(client);
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        let calls: Vec<_> = calls.lines().collect();
+        // One for `Host::start`, one before the list.
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(!calls[1].contains("--any-build"), "only that replaces it");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_with_the_same_name_can_be_told_apart() {
+        let all = ["/a/api", "/b/api", "/x/b/api", "/a/web", "/"];
+        let names: Vec<_> = all.iter().map(|f| name(f, &all)).collect();
+        assert_eq!(names, ["a/api", "/b/api", "x/b/api", "web", "/"]);
     }
 
     #[test]

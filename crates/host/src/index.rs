@@ -65,6 +65,7 @@ pub struct Index {
     /// Counts the changes that a sidebar must know of.
     changes: Mutex<u64>,
     changed: Condvar,
+    had_no_titles: bool,
 }
 
 impl Index {
@@ -87,7 +88,13 @@ impl Index {
             db: Mutex::new(db),
             changes: Mutex::new(0),
             changed: Condvar::new(),
+            had_no_titles: version == 1,
         })
+    }
+
+    /// The file was from before sessions had titles.
+    pub fn had_no_titles(&self) -> bool {
+        self.had_no_titles
     }
 
     /// Runs one statement. Returns whether it changed a row.

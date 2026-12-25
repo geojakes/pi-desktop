@@ -1,6 +1,7 @@
 //! The window: one session beside the list of all, and what stands in the way
 //! of having one.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
@@ -40,6 +41,10 @@ pub struct AppView {
     making: bool,
     trust: Option<TrustQuestion>,
     session: Option<OpenSession>,
+    /// Sessions that were open, until what was sent to them has arrived.
+    leaving: Vec<OpenSession>,
+    /// What the user has written and not sent in the other sessions.
+    texts: HashMap<String, String>,
     pub sidebar: Sidebar,
     /// Keeps the sidebar up to date.
     _list: Option<(ListClient, Task<()>)>,
@@ -113,6 +118,8 @@ impl AppView {
             making: false,
             trust: None,
             session: None,
+            leaving: Vec::new(),
+            texts: HashMap::new(),
             sidebar: Sidebar::new(),
             _list: None,
             card: None,
@@ -407,9 +414,10 @@ impl AppView {
             Some(Asking::Delete(s)) => {
                 let id = s.id.to_string();
                 if self.current_session() == Some(&id) {
-                    self.session = None;
-                    self.card = None;
+                    self.leave(window, cx);
                 }
+                self.leaving.retain(|s| s.id != id);
+                self.texts.remove(&id);
                 self.on_host(move |h| h.delete(&id), window, cx);
             }
             Some(Asking::RemoveFolder(folder)) => {
@@ -439,23 +447,34 @@ impl AppView {
         if self.current_session() == Some(&id) {
             return self.focus_prompt(window, cx);
         }
-        self.card = None;
+        self.leave(window, cx);
         self.problem = None;
+        self.trust = None;
         self.sidebar.asking = None;
         self.scroll = ScrollHandle::new();
+        let text = self.texts.remove(&id).unwrap_or_default();
+        self.set_text(&text, window, cx);
+        self.focus_prompt(window, cx);
+        if let Some(i) = self.leaving.iter().position(|s| s.id == id) {
+            self.session = Some(self.leaving.remove(i));
+            // Draws the card, if there is a question.
+            return self.apply(&id, Vec::new(), window, cx);
+        }
         let (tx, mut rx) = unbounded::<Update>();
         let client = SessionClient::connect(host, &id, &self.client, move |update| {
             let _ = tx.unbounded_send(update);
         });
         // Updates come from the client's thread. All that are there are
         // applied before the window is drawn again.
+        let of = id.clone();
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
                 while let Ok(more) = rx.try_recv() {
                     batch.push(more);
                 }
-                let applied = this.update_in(cx, |view, window, cx| view.apply(batch, window, cx));
+                let applied =
+                    this.update_in(cx, |view, window, cx| view.apply(&of, batch, window, cx));
                 if applied.is_err() {
                     break;
                 }
@@ -469,28 +488,59 @@ impl AppView {
             renewing: false,
             _updates: updates,
         });
-        self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
-    fn apply(&mut self, updates: Vec<Update>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the session that is shown, and keeps what was not sent in it.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.card = None;
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let text = self.input.read(cx).value().to_string();
+        self.set_text("", window, cx);
+        self.texts.insert(session.id.clone(), text);
+        if session.chat.sending().is_some() {
+            self.leaving.push(session);
+        }
+    }
+
+    fn set_text(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.input.update(cx, |input, cx| {
+            // `insert` leaves the cursor after the text.
+            input.set_value("", window, cx);
+            input.insert(text, window, cx);
+        });
+    }
+
+    fn apply(
+        &mut self,
+        id: &str,
+        updates: Vec<Update>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_session().is_none_or(|current| current != id) {
+            return self.apply_to_left(id, updates);
+        }
         let Some(session) = &mut self.session else {
             return;
         };
         // Someone who scrolled up to read stays there.
         let follow = self.scroll.offset().y <= px(40.) - self.scroll.max_offset().y;
-        for update in updates {
-            let Some(text) = session.chat.apply(update) else {
-                continue;
-            };
-            // The prompt did not reach Pi, so the user gets it back.
-            self.input.update(cx, |input, cx| {
-                // Before what they have typed since.
-                let typed = input.value();
-                let both = format!("{text} {typed}");
-                input.set_value(both.trim_end().to_owned(), window, cx);
-            });
+        // The prompts that did not reach Pi: the user gets them back.
+        let back: Vec<_> = updates
+            .into_iter()
+            .filter_map(|u| session.chat.apply(u))
+            .collect();
+        for text in back {
+            let typed = self.input.read(cx).value().to_string();
+            self.set_text(&before(&text, &typed), window, cx);
         }
+        let Some(session) = &self.session else {
+            return;
+        };
         let first = session.chat.questions.first().map(|q| &q.dialog);
         if self.card.as_ref().map(|c| c.id()) != first.map(|d| d.id.as_str()) {
             self.card = first.map(|d| QuestionCard::new(d.clone(), window, cx));
@@ -499,6 +549,21 @@ impl AppView {
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    /// Updates of a session that the user has left. What did not reach Pi is
+    /// there when they come back.
+    fn apply_to_left(&mut self, id: &str, updates: Vec<Update>) {
+        let Some(session) = self.leaving.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        for update in updates {
+            if let Some(text) = session.chat.apply(update) {
+                let typed = self.texts.entry(id.to_owned()).or_default();
+                *typed = before(&text, typed);
+            }
+        }
+        self.leaving.retain(|s| s.chat.sending().is_some());
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -896,6 +961,11 @@ impl Render for AppView {
             .child(sidebar)
             .child(main)
     }
+}
+
+/// A prompt that comes back, before what the user has typed since.
+fn before(text: &str, typed: &str) -> String {
+    format!("{text} {typed}").trim_end().to_owned()
 }
 
 /// The sessions that are not archived, the latest first.

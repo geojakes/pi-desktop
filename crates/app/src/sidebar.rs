@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -158,10 +159,11 @@ impl AppView {
     fn render_group(&self, group: &Group, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let folder = group.folder.clone();
-        let mut name = group.name().to_owned();
+        let mut name = group.name.clone();
         if group.missing {
             name.push_str(" (missing)");
         }
+        let path = SharedString::from(folder.clone());
         let id = |what: &str| SharedString::from(format!("{what}-{folder}"));
         let view = cx.entity();
         let menu = {
@@ -226,6 +228,7 @@ impl AppView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(muted)
+                            .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
                             .child(name),
                     )
                     .when(!self.sidebar.archived, |row| row.child(add).child(menu)),

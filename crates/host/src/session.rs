@@ -176,6 +176,12 @@ struct State {
     stopping: bool,
     /// A command arrived while Pi was stopping.
     restart_after_stop: bool,
+    /// How often the session was stopped. Commands that came before a stop do
+    /// not start Pi after it.
+    stops: u64,
+    /// Pi was started with settings that no longer hold. It is replaced as
+    /// soon as it has nothing to do.
+    outdated: bool,
     /// The host is about to exit, and takes no more commands.
     retiring: bool,
     /// The host is exiting.
@@ -242,6 +248,8 @@ impl Session {
                 want_running: config.start_now,
                 stopping: false,
                 restart_after_stop: false,
+                stops: 0,
+                outdated: false,
                 retiring: false,
                 shutdown: false,
                 finished: false,
@@ -272,10 +280,8 @@ impl Session {
             s.lock().finished = true;
             s.changed.notify_all();
         });
-        if session.idle_timeout.is_some() {
-            let s = session.clone();
-            spawn("idle", move || s.watch_idle());
-        }
+        let s = session.clone();
+        spawn("idle", move || s.watch_idle());
         Ok(session)
     }
 
@@ -321,18 +327,16 @@ impl Session {
         let mut st = self.lock();
         st.want_running = false;
         st.restart_after_stop = false;
+        st.stops += 1;
         self.ask_pi_to_stop(&mut st);
         self.changed.notify_all();
     }
 
-    /// Stops Pi unless it has something to do or waits for an answer.
-    pub fn stop_if_idle(&self) {
-        let mut st = self.lock();
-        if !st.is_busy() {
-            st.want_running = false;
-            self.ask_pi_to_stop(&mut st);
-            self.changed.notify_all();
-        }
+    /// Has the next command go to a new Pi, which starts with the settings of
+    /// then. What Pi does now is not interrupted, but it stops right after.
+    pub fn renew_pi(&self) {
+        self.lock().outdated = true;
+        self.changed.notify_all();
     }
 
     /// Sends Pi a command of the host's own, if Pi runs: `command` is called
@@ -402,6 +406,8 @@ impl Session {
                 if !std::mem::take(&mut st.epoch_unused) {
                     st.epoch = next_epoch(st.epoch);
                 }
+                // `launch` finds out what holds now.
+                st.outdated = false;
                 st.set_status(Status::Starting);
                 self.changed.notify_all();
             }
@@ -616,17 +622,20 @@ impl Session {
     }
 
     fn watch_idle(&self) {
-        let timeout = self.idle_timeout.expect("started with a timeout");
         let mut st = self.lock();
         while !st.shutdown {
+            if st.outdated && st.pi_ready() && !st.is_busy() {
+                self.ask_pi_to_stop(&mut st);
+                continue;
+            }
             let idle = st.status == Status::Idle
                 && st.dialogs.is_empty()
                 && st.unanswered.is_empty()
                 && !st.stopping;
-            if !idle {
+            let (Some(timeout), true) = (self.idle_timeout, idle) else {
                 st = self.wait(st);
                 continue;
-            }
+            };
             let left = timeout.saturating_sub(st.last_activity.elapsed());
             if left.is_zero() {
                 self.ask_pi_to_stop(&mut st);
@@ -757,6 +766,7 @@ impl Session {
             return self.send_away(&mut st, conn);
         }
         st.in_flight.insert(slot.clone());
+        let stops = st.stops;
         let ticket = st.next_ticket;
         st.next_ticket += 1;
         while st.now_serving != ticket {
@@ -774,8 +784,15 @@ impl Session {
         } else if let Some(why) = self.why_not(&st, &kind) {
             Ok(Some(refuse("unavailable", why)))
         } else {
-            st = self.wait_for_pi(st);
-            if st.pi_ready() {
+            st = self.wait_for_pi(st, stops);
+            if st.stops != stops {
+                Ok(Some(refuse(
+                    "unavailable",
+                    "the session was stopped before Pi got this".into(),
+                )))
+            } else if let Some(why) = self.why_not(&st, &kind) {
+                Ok(Some(refuse("unavailable", why)))
+            } else if st.pi_ready() {
                 self.deliver(&mut st, client, key, command).map(|ack| {
                     ack.or_else(|| Some(refuse("unavailable", "could not write to Pi".into())))
                 })
@@ -860,11 +877,18 @@ impl Session {
 
     /// Makes sure Pi is up: starts it if it was stopped or had failed, and
     /// waits while it stops, starts or restarts. Gives up when Pi fails
-    /// again, or after `START_WAIT`.
-    fn wait_for_pi<'a>(&self, mut st: Guard<'a>) -> Guard<'a> {
+    /// again, after `START_WAIT`, or if the session is stopped after the
+    /// `stops`th time.
+    fn wait_for_pi<'a>(&self, mut st: Guard<'a>, stops: u64) -> Guard<'a> {
         let deadline = Instant::now() + START_WAIT;
         let mut asked = false;
-        while !st.pi_ready() && !st.shutdown && st.broken.is_none() {
+        while st.stops == stops && !st.shutdown && st.broken.is_none() {
+            if st.pi_ready() {
+                if !st.outdated || st.works() {
+                    break;
+                }
+                self.ask_pi_to_stop(&mut st);
+            }
             if st.stopping {
                 st.restart_after_stop = true;
                 asked = true;
@@ -902,10 +926,14 @@ impl Session {
 impl State {
     /// Pi has something to do, or waits for an answer.
     fn is_busy(&self) -> bool {
+        self.works() || !self.in_flight.is_empty()
+    }
+
+    /// Like `is_busy`, but without the commands that Pi has not got.
+    fn works(&self) -> bool {
         !matches!(self.status, Status::Idle | Status::Stopped | Status::Failed)
             || !self.dialogs.is_empty()
             || !self.unanswered.is_empty()
-            || !self.in_flight.is_empty()
     }
 
     fn pi_ready(&self) -> bool {

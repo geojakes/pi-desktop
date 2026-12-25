@@ -131,10 +131,27 @@ impl Manager {
                 }
             });
         }
+        if self.index.had_no_titles() {
+            self.find_first_prompts()?;
+        }
         for s in self.index.sessions()? {
             if s.needs_input || !matches!(s.status, Status::Stopped | Status::Failed) {
                 let manager = self.clone();
                 thread::spawn(move || manager.open(&s.id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Names the sessions from before the list had names.
+    fn find_first_prompts(&self) -> Result<(), IndexError> {
+        for s in self.index.sessions()? {
+            let found = Journal::open(&self.dir(&s.id).join("journal.db"))
+                .and_then(|journal| journal.first_prompt());
+            match found {
+                Ok(Some(text)) => self.index.prompted(&s.id, &text)?,
+                Ok(None) => {}
+                Err(e) => eprintln!("pi-host: session {}: {e}", *s.id),
             }
         }
         Ok(())
@@ -267,7 +284,7 @@ impl Manager {
             self.index.set_trust(path, trusted)?;
             for s in self.index.sessions()? {
                 if s.workspace.folder.as_str() == path {
-                    self.if_loaded(&s.id, Session::stop_if_idle);
+                    self.if_loaded(&s.id, Session::renew_pi);
                 }
             }
         }

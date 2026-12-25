@@ -42,7 +42,7 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 
 - **In the background.** `start` makes sure that `serve` runs, and prints where it listens. It runs a copy in the home folder, so the app can be moved or replaced. On macOS that is a launch agent, which `launchd` starts again after a crash or a login. A new version of the app replaces an older host once no session is busy.
 - **Home folder.** `host.db` (the list of sessions, and which folders you trust), `sessions/` (for each session its journal and Pi's own session file), `host.sock`, `host.log`. The app uses `~/Library/Application Support/Pi Desktop`.
-- **Trust.** Pi's RPC mode cannot ask whether to trust a project with its own Pi settings. pi-host finds those files, and refuses to make a session until the client says whether to use them. An answer already given in terminal Pi counts.
+- **Trust.** Pi's RPC mode cannot ask whether to trust a project with its own Pi settings. pi-host finds those files, and refuses to make a session until the client says whether to use them. An answer already given in terminal Pi counts. A changed answer does not interrupt Pi, but Pi stops as soon as it is done, and the next one starts with it.
 - **Titles.** A session is called what the user named it, else what an extension named it, else the first line of its first prompt. A name also goes to Pi, now or when it starts next.
 - **Typed answers.** The journal keeps what was chosen in a question, but never text that was typed into one: it can be a password.
 - **Lazy.** Opening a session does not start Pi. The first command does.
