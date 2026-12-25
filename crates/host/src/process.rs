@@ -4,11 +4,12 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill, killpg};
+use nix::sys::stat::{Mode, umask};
 use nix::unistd::Pid;
 
 use crate::journal::{Journal, JournalError};
@@ -105,6 +106,31 @@ pub fn stop_leftover_pi(journal: &mut Journal) -> Result<(), JournalError> {
     Ok(())
 }
 
+/// The umask that this process was started with, once it has another.
+static USERS_UMASK: OnceLock<Mode> = OnceLock::new();
+
+/// From now on, only this user can read the files that this process makes.
+/// What it starts for the user keeps the umask it would have had: see
+/// [`with_umask`].
+pub fn make_private_files() {
+    let old = umask(Mode::from_bits_truncate(0o077));
+    let _ = USERS_UMASK.set(old);
+}
+
+/// Makes `cmd` run with this umask, or else with the one that this process
+/// was started with.
+pub fn with_umask(cmd: &mut Command, mode: Option<Mode>) {
+    if let Some(mode) = mode.or(USERS_UMASK.get().copied()) {
+        // SAFETY: umask is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                umask(mode);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The helper that [`run`] is waiting for, to kill when the host has to stop
 /// before it is done.
 static HELPER: Mutex<Option<Pid>> = Mutex::new(None);
@@ -127,6 +153,7 @@ pub fn run(cmd: &mut Command, limit: Duration) -> Result<Finished, String> {
             Ok(())
         });
     }
+    with_umask(cmd, None);
     let mut helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = cmd
         .stdin(Stdio::null())

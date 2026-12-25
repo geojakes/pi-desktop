@@ -1,4 +1,6 @@
 //! ```text
+//! pi-host start --home DIR [--launch-agent LABEL] [-- SERVE_OPTIONS...]
+//! pi-host serve --home DIR [options] [-- PI_ARGS...]
 //! pi-host session --journal FILE --socket PATH [options] [-- PI_ARGS...]
 //! pi-host check [--login-env]
 //! ```
@@ -16,37 +18,60 @@ fn main() {
 
 #[cfg(unix)]
 mod unix {
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use pi_host::journal::Journal;
-    use pi_host::launch::{self, Env};
+    use pi_host::launch::{self, PiFinder};
+    use pi_host::manager::{self, Manager};
     use pi_host::process::{self, stop_leftover_pi};
-    use pi_host::serve;
     use pi_host::session::{Config, PiLaunch, Session};
+    use pi_host::{api, serve, start};
     use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
 
     const USAGE: &str = "\
-usage: pi-host session --journal FILE --socket PATH [options] [-- PI_ARGS...]
+usage: pi-host start --home DIR [--launch-agent LABEL] [--any-build] [-- SERVE_OPTIONS...]
+       pi-host serve --home DIR [options] [-- PI_ARGS...]
+       pi-host session --journal FILE --socket PATH [options] [-- PI_ARGS...]
        pi-host check [--login-env]
+
+start: makes sure that `pi-host serve` runs in the background, and prints, as
+JSON, where it listens.
+  --home DIR            where the sessions are kept
+  --launch-agent LABEL  on macOS, run it as this launch agent
+  --any-build           do not replace a running pi-host of another build
+
+serve: runs all of a user's sessions and serves the session API on a Unix
+socket (default: host.sock in the home folder).
 
 session: runs one Pi session and serves it on a Unix socket.
   --journal FILE        the session's journal; made if there is none
-  --socket PATH         where clients connect
-  --pi-bin PI           the pi executable (default: PI_BIN, PATH, ~/.pi/agent/bin/pi)
   --cwd DIR             the folder Pi works in
   --session-dir DIR     where Pi keeps this session's file; Pi then carries on
                         the same conversation after a restart
+
+options of serve and session:
+  --socket PATH         where clients connect
+  --pi-bin PI           the pi executable (default: PI_BIN, PATH, ~/.pi/agent/bin/pi)
   --login-env           start Pi with the environment of your login shell
   --idle-timeout-ms N   stop Pi after N ms idle; the next command starts it
+                        (default for serve: 15 minutes)
   --max-restarts N      give up after N crashes in a minute (default 5)
 
 check: prints, as JSON, which Pi would run and whether it is supported.";
 
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+    /// How long a new host waits for an old one to let go of the sessions.
+    const TAKEOVER_WAIT: Duration = Duration::from_secs(20);
+
     #[derive(Default)]
     struct Options {
+        home: Option<PathBuf>,
+        launch_agent: Option<String>,
+        any_build: bool,
         journal: Option<PathBuf>,
         socket: Option<PathBuf>,
         pi_bin: Option<PathBuf>,
@@ -55,7 +80,8 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         login_env: bool,
         idle_timeout: Option<Duration>,
         max_restarts: Option<u32>,
-        pi_args: Vec<String>,
+        /// What follows `--`.
+        rest: Vec<String>,
     }
 
     pub fn main() {
@@ -66,10 +92,29 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                     fail(&e.to_string());
                 }
             }
+            Some("serve") => {
+                if let Err(e) = serve(parse(args)) {
+                    fail(&e.to_string());
+                }
+            }
+            Some("start") => {
+                let o = parse(args);
+                let options = start::Options {
+                    home: o.home.unwrap_or_else(|| usage("--home is required")),
+                    launch_agent: o.launch_agent,
+                    any_build: o.any_build,
+                    serve_args: o.rest,
+                };
+                match start::start(&options) {
+                    Ok(result) => println!("{result}"),
+                    Err(e) => fail(&e),
+                }
+            }
             Some("check") => {
-                let result = launch::check(&environment(parse(args).login_env));
-                println!("{result}");
-                if result["ok"] != true {
+                let o = parse(args);
+                let result = PiFinder::new(o.pi_bin, o.login_env).get(false).check();
+                println!("{}", serde_json::to_string(&result).expect("serializes"));
+                if !result.ok {
                     std::process::exit(1);
                 }
             }
@@ -100,6 +145,9 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                     .unwrap_or_else(|_| usage(&format!("{v} is not a number")))
             };
             match arg.as_str() {
+                "--home" => o.home = Some(value().into()),
+                "--launch-agent" => o.launch_agent = Some(value()),
+                "--any-build" => o.any_build = true,
                 "--journal" => o.journal = Some(value().into()),
                 "--socket" => o.socket = Some(value().into()),
                 "--pi-bin" => o.pi_bin = Some(value().into()),
@@ -112,22 +160,91 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 "--max-restarts" => {
                     o.max_restarts = Some(number(value()).try_into().unwrap_or(u32::MAX))
                 }
-                "--" => o.pi_args.extend(args.by_ref()),
+                "--" => o.rest.extend(args.by_ref()),
                 _ => usage(&format!("unknown option {arg}")),
             }
         }
         o
     }
 
-    fn environment(login: bool) -> Env {
-        if login {
-            let me = std::env::current_exe().map_err(|e| e.to_string());
-            match me.and_then(|me| launch::shell_env(&me)) {
-                Ok(env) => return env,
-                Err(e) => eprintln!("pi-host: could not read your shell's environment: {e}"),
+    fn serve(o: Options) -> Result<(), Box<dyn std::error::Error>> {
+        let build = start::own_build()?;
+        let home = o.home.unwrap_or_else(|| usage("--home is required"));
+        std::fs::create_dir_all(&home)?;
+        let home = home.canonicalize()?;
+        let socket = o.socket.unwrap_or_else(|| start::socket_path(&home));
+        // Everything below is this user's alone, also files that SQLite
+        // makes. The files that Pi makes in a project are not.
+        process::make_private_files();
+        allow_many_files();
+        let mut signals = Signals::new([SIGTERM, SIGINT])?;
+
+        // One host per folder. A retiring one takes a moment to go.
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.join("host.lock"))?;
+        let deadline = std::time::Instant::now() + TAKEOVER_WAIT;
+        while let Err(e) = lock.try_lock() {
+            if std::time::Instant::now() > deadline {
+                return Err(format!("another pi-host serves {}: {e}", home.display()).into());
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        launch::own_env()
+        // For people who look for the process.
+        lock.set_len(0)?;
+        writeln!(&lock, "{}", std::process::id())?;
+        let listener = serve::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+        let manager = Manager::new(manager::Options {
+            home,
+            pi_bin: o.pi_bin,
+            login_env: o.login_env,
+            idle_timeout: Some(o.idle_timeout.unwrap_or(IDLE_TIMEOUT)),
+            max_restarts: o.max_restarts.unwrap_or(5),
+            pi_args: o.rest,
+        })?;
+        manager.recover()?;
+
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let retire = {
+            let stop = stop.clone();
+            Box::new(move || {
+                let _ = stop.send(());
+            })
+        };
+        let api = Arc::new(api::Api {
+            manager: manager.clone(),
+            build,
+            retire,
+        });
+        std::thread::spawn(move || api::serve(api, listener));
+        std::thread::spawn(move || {
+            signals.forever().next();
+            let _ = stop.send(());
+        });
+        // Reading the user's shell can take seconds: have it done early.
+        {
+            let manager = manager.clone();
+            std::thread::spawn(move || manager.pi.get(false));
+        }
+        let _ = stopped.recv();
+        // Nobody can connect any more while the sessions stop.
+        let _ = std::fs::remove_file(&socket);
+        process::stop_helper();
+        manager.shut_down();
+        // Successful, so launchd does not start it again.
+        std::process::exit(0);
+    }
+
+    /// Each session holds a few files, and macOS allows 256 by default.
+    fn allow_many_files() {
+        use nix::sys::resource::{Resource, getrlimit, setrlimit};
+        if let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE)
+            && soft < 10240
+        {
+            let _ = setrlimit(Resource::RLIMIT_NOFILE, hard.min(10240), hard);
+        }
     }
 
     fn session(o: Options) -> Result<(), Box<dyn std::error::Error>> {
@@ -158,54 +275,32 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         stop_leftover_pi(&mut journal)?;
         let listener = serve::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
 
-        let env = environment(o.login_env);
-        let program = match o.pi_bin {
-            Some(p) => p,
-            None => pi_rpc::find_pi_in(|name| env.get(name).map(Into::into))?,
-        };
-        let version = match launch::pi_version(&program, &env) {
-            Ok(v) => {
-                if !launch::is_supported(&v) {
-                    eprintln!("pi-host: Pi {v} is not a version this release was built for");
-                }
-                Some(v)
-            }
-            Err(e) => {
-                eprintln!("pi-host: {e}");
-                None
-            }
-        };
-        let mut args = vec!["-e".to_owned(), path_arg(&launch::write_guard(home)?)?];
-        if let Some(dir) = &o.session_dir {
-            // The same id on every start makes Pi carry on the conversation.
-            let id = match journal.meta("pi_session")? {
-                Some(id) => id,
-                None => {
-                    let id = journal.id().replacen("j-", "desktop-", 1);
-                    journal.set_meta("pi_session", &id)?;
-                    id
-                }
-            };
-            args.extend([
-                "--session-dir".into(),
-                path_arg(dir)?,
-                "--session-id".into(),
-                id,
-            ]);
+        let found = PiFinder::new(o.pi_bin, o.login_env).get(false);
+        if let Some(problem) = found.problem() {
+            eprintln!("pi-host: {problem}");
         }
-        args.extend(o.pi_args);
+        let program = found.pi.clone()?;
+        let pi_session = launch::pi_session_id(&mut journal)?;
+        let place = o.session_dir.as_deref().map(|dir| (dir, &*pi_session));
+        let mut args = launch::pi_args(&launch::write_guard(home)?, place)?;
+        args.extend(o.rest);
+        let launch = PiLaunch {
+            program,
+            args,
+            cwd: o.cwd,
+            env: Some(found.env.clone().into_iter().collect()),
+            umask: found.umask,
+            version: found.version.clone().ok(),
+        };
 
         let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
         let session = Session::start(
             journal,
             Config {
-                launch: PiLaunch {
-                    program,
-                    args,
-                    cwd: o.cwd,
-                    env: Some(env.into_iter().collect()),
-                    version,
-                },
+                pi_version: launch.version.clone(),
+                launch: Box::new(move || Ok(launch.clone())),
+                start_now: true,
+                observer: None,
                 idle_timeout: o.idle_timeout,
                 max_restarts: o.max_restarts.unwrap_or(5),
             },
@@ -220,12 +315,6 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         session.wait_until_broken();
         session.shut_down();
         std::process::exit(1);
-    }
-
-    fn path_arg(p: &Path) -> Result<String, String> {
-        p.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{} is not UTF-8", p.display()))
     }
 
     fn fail(problem: &str) -> ! {

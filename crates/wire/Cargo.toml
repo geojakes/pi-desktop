@@ -1,0 +1,14 @@
+[package]
+name = "pi-session-wire"
+version = "0.1.0"
+description = "The session API on a Unix socket: small HTTP requests, and a WebSocket that is read and written from two threads"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+httparse = "1.10"
+tungstenite = "0.30"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["socket", "user"] }

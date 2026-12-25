@@ -2,7 +2,7 @@
 
 A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-Phase 0 is done: the session protocol, the shared test tools, and a small test app that chats with your installed Pi. To try it, see [TESTING.md](TESTING.md). Phase **L1**, the local chat app, is in progress. Its first part is `pi-host`, the process that keeps a session alive. The app does not use it yet.
+Phase **L1**, the local chat app, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). Still to come in L1: the sidebar with all sessions, a full prompt box, and rules for questions that nobody answers.
 
 ## Layout
 
@@ -16,9 +16,10 @@ Phase 0 is done: the session protocol, the shared test tools, and a small test a
 | `protocol/fake-pi/` | `fake-pi`: plays a recording back as `pi --mode rpc`, with crashes, bad lines and a slow exit on request. It checks every dialog answer against the recording and exits with code 3 on a wrong id or answer. |
 | `protocol/reference-host/` | The smallest session host: one Pi, an in-memory journal, any number of clients over a Unix socket. |
 | `protocol/conformance/` | The host conformance suite: drives any host as a black box. |
-| `crates/pi-rpc/` | Starts Pi, JSONL framing, typed records, the transcript model. |
-| `crates/host/` | `pi-host`: runs one Pi session and serves it on a Unix socket. The session is saved in a SQLite journal, so it outlives the app and the host. |
-| `crates/app/` | The GPUI test app. |
+| `crates/wire/` | `pi-session-wire`: the session API's HTTP and WebSocket over a Unix socket, for both sides. |
+| `crates/host/` | `pi-host`: runs the Pi sessions of this device. Each session is saved in a SQLite journal, so it outlives the app and the host. |
+| `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |
+| `crates/app/` | The GPUI app. |
 
 ## Checks
 
@@ -33,10 +34,16 @@ No test calls a real model or a real cloud. On Linux, building the app needs `li
 ## pi-host
 
 ```sh
+pi-host start --home DIR [--launch-agent LABEL] [--any-build] [-- SERVE_OPTIONS...]   # what the app runs
+pi-host serve --home DIR [--pi-bin PI] [--login-env] [-- PI_ARGS...]                   # all sessions, with the session API
 pi-host session --journal FILE --socket PATH [--pi-bin PI] [--cwd DIR] [--session-dir DIR] [--login-env] [-- PI_ARGS...]
 pi-host check [--login-env]     # which Pi would run, and whether this release supports it, as JSON
 ```
 
+- **In the background.** `start` makes sure that `serve` runs, and prints where it listens. It runs a copy in the home folder, so the app can be moved or replaced. On macOS that is a launch agent, which `launchd` starts again after a crash or a login. A new version of the app replaces an older host once no session is busy.
+- **Home folder.** `host.db` (the list of sessions, and which folders you trust), `sessions/` (for each session its journal and Pi's own session file), `host.sock`, `host.log`. The app uses `~/Library/Application Support/Pi Desktop`.
+- **Trust.** Pi's RPC mode cannot ask whether to trust a project with its own Pi settings. pi-host finds those files, and refuses to make a session until the client says whether to use them. An answer already given in terminal Pi counts.
+- **Lazy.** Opening a session does not start Pi. The first command does.
 - **Journal.** Everything a client is told is written to the journal first. A restarted host continues it in a new epoch: same journal id, same numbering, and recent command keys are still recognised. One host at a time can use a journal.
 - **Power cuts.** The start of an epoch is synced to disk before any client hears of it, and epochs are numbered by the clock. So a journal that lost its tail, or was restored from a backup, never passes for the one a client knew. Later records may be lost in a power cut; the next epoch replaces them.
 - **Retention.** When a turn has settled and every connected client has read it, its streaming deltas (`message_update`, `tool_execution_update`) are deleted. The finished messages stay. Sequence numbers never change, so a replay can have gaps.
@@ -48,9 +55,24 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 - **Environment.** With `--login-env`, Pi gets the environment of your interactive login shell, so tools and keys set up in `~/.zshrc` work when macOS starts the host.
 - **Access.** The socket and the journal are readable only by your user, and pi-host refuses connections from other users.
 
+## The session API
+
+`pi-host serve` speaks HTTP on its Unix socket:
+
+| Request | What it does |
+|---|---|
+| `GET /sessions` | All sessions, the last changed first. |
+| `POST /sessions` `{key, workspace: {folder}, trust?}` | Makes a session. The same key gives the same session. Status 409 with the code `trustNeeded` and the files in question if the user must decide first. |
+| `GET /sessions/{id}/live` | A WebSocket that speaks the session protocol below, one message per frame. |
+| `POST /sessions/{id}/stop` | Stops the session's Pi. |
+| `DELETE /sessions/{id}` | Deletes the session and its files, never the project. |
+| `GET /host`, `GET /host/pi`, `POST /host/retire` | The host's build, which Pi it runs, and making way for a newer host. |
+
+An error is `{"error": {"code", "message"}}`. `pi-host session` serves one session without this API: JSON lines on a plain Unix socket.
+
 ## The session protocol in one screen
 
-A client and a host exchange one JSON object per LF-ended line.
+A client and a host exchange JSON objects, one per WebSocket message, or per LF-ended line on a plain socket.
 
 ```text
 client -> host  {"hello":{"protocol":[1,1],"client":"mac-7f3a"}}

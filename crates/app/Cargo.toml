@@ -11,6 +11,8 @@ name = "pi-desktop"
 path = "src/main.rs"
 
 [dependencies]
-pi-rpc = { path = "../pi-rpc" }
+pi-session = { path = "../session" }
+pi-session-protocol = { path = "../../protocol/rust" }
 gpui-kit = "1.0.0"
 futures = "0.3"
+serde_json.workspace = true

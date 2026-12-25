@@ -263,7 +263,7 @@ fn a_client_that_stops_reading_does_not_hold_up_the_others() {
     let host = h.start(&Launch::recording("tool-call").fake("LOOP", "1"));
     // Says hello and resumes, then never reads: its socket buffer fills.
     use std::io::Write;
-    let mut stuck = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+    let mut stuck = std::os::unix::net::UnixStream::connect(&*host.socket).unwrap();
     stuck
         .write_all(b"{\"hello\":{\"protocol\":[1,1],\"client\":\"stuck\"}}\n{\"resumeFrom\":{\"journal\":\"x\",\"epoch\":0,\"seq\":0}}\n")
         .unwrap();
@@ -422,7 +422,7 @@ fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
         &dir,
         "pi",
         &format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] || {{ env > env; printf '%s\\n' \"$@\" > args.new; mv args.new args; }}\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\n[ \"$1\" = --version ] || {{ umask > umask; env > env; printf '%s\\n' \"$@\" > args.new; mv args.new args; }}\nexec '{}' \"$@\"\n",
             fake.display()
         ),
     );
@@ -431,7 +431,7 @@ fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
     let shell = script(
         &dir,
         "shell",
-        "#!/bin/sh\necho Welcome\nsleep 30 &\n[ \"$1 $2 $3\" = '-i -l -c' ] || exit 1\nexport FROM_RC=\"it's \\\"here\\\"\n\u{2028}second line\"\neval \"$4\"\nexit 3\n",
+        "#!/bin/sh\necho Welcome\nsleep 30 &\n[ \"$1 $2 $3\" = '-i -l -c' ] || exit 1\nexport FROM_RC=\"it's \\\"here\\\"\n\u{2028}second line\"\numask 027\neval \"$4\"\nexit 3\n",
     );
     let start = |dir: PathBuf| {
         let mut launch = Launch::recording("chat");
@@ -452,6 +452,8 @@ fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
         "{env}"
     );
     assert!(!env.contains("RESOLVING"));
+    let umask = std::fs::read_to_string(dir.join("umask")).unwrap();
+    assert_eq!(umask.trim(), "0027");
 
     // The next host gives Pi the same session id.
     let session = args[7].to_owned();

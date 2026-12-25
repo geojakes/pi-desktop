@@ -15,7 +15,9 @@
 //! The host must start Pi as `FAKE_PI --mode rpc ...` with the environment it
 //! was given (Fake Pi reads its options from `FAKE_PI_*` variables), and
 //! listen on `PATH` for the session protocol, one JSON object per LF-ended
-//! line.
+//! line. With [`HostUnderTest::api`], the host serves the session API on
+//! `PATH` instead. The suite then makes a session and talks to it over its
+//! live WebSocket.
 //!
 //! Every message a host sends is also checked against the protocol schema.
 
@@ -40,6 +42,8 @@ pub struct HostUnderTest {
     pub program: PathBuf,
     /// Extra arguments placed before the contract's own.
     pub args: Vec<String>,
+    /// It serves the session API, not the bare protocol.
+    pub api: bool,
 }
 
 /// Everything a case needs: the host and the Fake Pi binary.
@@ -71,10 +75,25 @@ impl Launch {
     }
 }
 
+/// Where a session is reached.
+#[derive(Debug, Clone)]
+pub struct Address {
+    socket: PathBuf,
+    /// The path of the session's live WebSocket, in the session API.
+    live: Option<String>,
+}
+
+impl std::ops::Deref for Address {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.socket
+    }
+}
+
 /// A running host. Dropping it kills the host and removes its folder.
 pub struct RunningHost {
     child: Child,
-    pub socket: PathBuf,
+    pub socket: Address,
     pub dir: PathBuf,
 }
 
@@ -175,8 +194,24 @@ impl Harness {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        RunningHost { child, socket, dir }
+        let live = self.host.api.then(|| make_session(&socket, &dir));
+        RunningHost {
+            child,
+            socket: Address { socket, live },
+            dir,
+        }
     }
+}
+
+/// Makes a session in `folder` and returns the path to its messages.
+fn make_session(socket: &Path, folder: &Path) -> String {
+    let body = json!({"key": "conformance", "workspace": {"folder": folder}}).to_string();
+    let (status, answer) =
+        pi_session_wire::request(socket, "POST", "/sessions", &body, TIMEOUT).expect("an answer");
+    let info: Value = serde_json::from_slice(&answer).expect("JSON");
+    assert_eq!(status, 201, "{info}");
+    assert_valid(&json!({ "sessionInfo": info }));
+    format!("/sessions/{}/live", info["id"].as_str().unwrap())
 }
 
 fn validator() -> &'static jsonschema::Validator {
@@ -189,14 +224,18 @@ fn validator() -> &'static jsonschema::Validator {
 
 /// Panics if `message` is not a valid host message.
 pub fn assert_valid_host_message(message: &Value) {
-    let wrapped = json!({ "host": message });
+    assert_valid(&json!({ "host": message }));
+}
+
+/// Panics if `wrapped`, such as `{"sessionInfo": ...}`, breaks the schema.
+pub fn assert_valid(wrapped: &Value) {
     let errors: Vec<String> = validator()
-        .iter_errors(&wrapped)
+        .iter_errors(wrapped)
         .map(|e| e.to_string())
         .collect();
     assert!(
         errors.is_empty(),
-        "the host sent a message that breaks the schema: {message}\n{errors:#?}"
+        "the host sent a message that breaks the schema: {wrapped}\n{errors:#?}"
     );
 }
 
@@ -204,12 +243,17 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One connection to the host.
 pub struct Client {
-    stream: UnixStream,
+    out: Out,
     rx: Receiver<Value>,
     /// Set when the host closed the connection.
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// The journal id from `welcome`.
     pub journal: String,
+}
+
+enum Out {
+    Lines(UnixStream),
+    Live(Box<pi_session_wire::Sender>),
 }
 
 /// What `resumeFrom` returned.
@@ -226,26 +270,41 @@ pub struct Replay {
 }
 
 impl Client {
-    pub fn connect(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).expect("connect to the host");
-        let reader = stream.try_clone().unwrap();
+    pub fn connect(host: &Address) -> Self {
+        // Reads the next message; `None` once the host is gone.
+        let mut next: Box<dyn FnMut() -> Option<Vec<u8>> + Send>;
+        let out = match &host.live {
+            None => {
+                let stream = UnixStream::connect(&host.socket).expect("connect to the host");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                next = Box::new(move || {
+                    let mut buf = Vec::new();
+                    if reader.read_until(b'\n', &mut buf).ok()? == 0 {
+                        return None;
+                    }
+                    assert_eq!(buf.pop(), Some(b'\n'), "every host message ends with LF");
+                    Some(buf)
+                });
+                Out::Lines(stream)
+            }
+            Some(live) => {
+                let (mut receiver, sender) = pi_session_wire::open(&host.socket, live)
+                    .expect("connect to the host")
+                    .unwrap_or_else(|(status, body)| {
+                        panic!("{status}: {}", String::from_utf8_lossy(&body))
+                    });
+                next = Box::new(move || Some(receiver.receive().ok()??.into_bytes()));
+                Out::Live(Box::new(sender))
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed2 = closed.clone();
         thread::spawn(move || {
-            let mut reader = BufReader::new(reader);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                assert_eq!(buf.last(), Some(&b'\n'), "every host message ends with LF");
-                buf.pop();
+            while let Some(buf) = next() {
                 let value: Value = serde_json::from_slice(&buf).unwrap_or_else(|e| {
                     panic!(
-                        "the host sent a line that is not JSON ({e}): {}",
+                        "the host sent a message that is not JSON ({e}): {}",
                         String::from_utf8_lossy(&buf)
                     )
                 });
@@ -257,7 +316,7 @@ impl Client {
             closed2.store(true, Ordering::SeqCst);
         });
         Self {
-            stream,
+            out,
             rx,
             closed,
             journal: String::new(),
@@ -265,8 +324,8 @@ impl Client {
     }
 
     /// Connects and completes `hello`; returns the welcome.
-    pub fn hello(socket: &Path, client: &str) -> (Self, Value) {
-        let mut c = Self::connect(socket);
+    pub fn hello(host: &Address, client: &str) -> (Self, Value) {
+        let mut c = Self::connect(host);
         c.send(&json!({"hello": {"protocol": [1, 1], "client": client}}));
         let welcome = c.recv();
         assert!(
@@ -282,8 +341,8 @@ impl Client {
 
     /// Connects, says hello, and resumes from the start. Returns the client
     /// and the replayed numbered messages.
-    pub fn join(socket: &Path, client: &str) -> (Self, Vec<Value>) {
-        let (mut c, _) = Self::hello(socket, client);
+    pub fn join(host: &Address, client: &str) -> (Self, Vec<Value>) {
+        let (mut c, _) = Self::hello(host, client);
         let replay = c.resume(0, 0);
         (c, replay)
     }
@@ -293,9 +352,11 @@ impl Client {
     }
 
     pub fn send_raw(&mut self, text: &str) {
-        self.stream
-            .write_all(text.as_bytes())
-            .expect("write to the host");
+        match &mut self.out {
+            Out::Lines(stream) => stream.write_all(text.as_bytes()),
+            Out::Live(sender) => sender.send([text]),
+        }
+        .expect("write to the host");
     }
 
     pub fn recv(&mut self) -> Value {
@@ -455,6 +516,8 @@ macro_rules! conformance_tests {
             session_replacement_is_refused,
             command_with_an_id_is_rejected,
             pi_crash_restarts_in_a_new_epoch,
+            an_ack_says_when_pi_got_the_command,
+            a_command_that_died_with_pi_can_be_told,
             crash_loop_gives_up,
             a_command_after_failed_starts_pi,
             an_unavailable_refusal_is_not_remembered,

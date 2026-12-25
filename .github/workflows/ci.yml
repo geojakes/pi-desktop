@@ -14,16 +14,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install GPUI's Linux build libraries
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev
+      - name: Install GPUI's Linux build libraries, and a virtual screen
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev xvfb mesa-vulkan-drivers imagemagick
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests (unit, Fake Pi replays, host conformance)
         run: cargo test --workspace
+      - name: Start the app
+        run: |
+          cargo build -p pi-desktop -p pi-host -p fake-pi
+          xvfb-run -a -s "-screen 0 1000x800x24" ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi"
 
   rust-macos:
-    name: Rust (macOS) and test app
+    name: Rust (macOS) and app
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +35,14 @@ jobs:
       - run: cargo test --workspace
       - name: Build Pi Desktop.app
         run: ./scripts/macos-app.sh
+      - name: Start the app
+        run: ./scripts/app-smoke.sh "target/macos/Pi Desktop.app/Contents/MacOS/pi-desktop" "$PWD/target/debug/fake-pi" "$PWD/app-on-macos.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-on-macos
+          path: app-on-macos.png
+          if-no-files-found: ignore
       - name: Zip the app
         run: cd target/macos && ditto -c -k --keepParent "Pi Desktop.app" pi-desktop-macos.zip
       - uses: actions/upload-artifact@v4

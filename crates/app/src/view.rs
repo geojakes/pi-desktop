@@ -1,48 +1,76 @@
-//! The chat window: transcript, prompt box, and the Pi process behind them.
+//! The window: one session, and what stands in the way of having one.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::mpsc::unbounded;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use pi_rpc::{
-    AssistantBlock, Chat, ChatStatus, Incoming, PiConfig, PiProcess, ToolStatus, TranscriptItem,
-    find_pi,
-};
+use pi_session::{ApiFailure, Chat, Connection, Host, Reply, SessionClient, Starter, Update};
+use pi_session_protocol::{CreateSession, SessionInfo, Status, Workspace};
+use serde_json::json;
 
-pub struct ChatView {
-    folder: PathBuf,
-    chat: Chat,
-    pi: Option<Arc<PiProcess>>,
-    /// Shown instead of the transcript when Pi cannot start.
+use crate::card::{self, QuestionCard};
+use crate::transcript::{is_shown, render_item};
+
+const NO_MODEL: &str = "Pi has no model that it can use yet. Run `pi` in a terminal, type /login \
+                        and sign in. Then send your message again.";
+
+pub struct AppView {
+    starter: Starter,
+    /// The folder the app was started with.
+    folder: Option<PathBuf>,
+    /// Names this window to the host.
+    client: String,
+    made: u32,
+    host: HostState,
+    /// What is wrong with the installed Pi.
+    pi_problem: Option<String>,
+    /// Why the last thing the user asked for did not work.
     problem: Option<String>,
+    /// A session that is being made.
+    making: bool,
+    trust: Option<TrustQuestion>,
+    session: Option<OpenSession>,
+    card: Option<QuestionCard>,
     input: Entity<InputState>,
     scroll: ScrollHandle,
-    /// Records from the current Pi process. Replaced on restart, so a late
-    /// record from an old process is dropped with its channel.
-    _pump: Option<Task<()>>,
-    _quit: Option<Subscription>,
 }
 
-/// How long Pi gets to exit on its own when the app quits.
-const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
-
-impl Drop for ChatView {
-    fn drop(&mut self) {
-        if let Some(pi) = self.pi.take() {
-            pi.stop_blocking(QUIT_GRACE);
-        }
-    }
+enum HostState {
+    Starting,
+    Failed(String),
+    Ready(Host),
 }
 
-impl ChatView {
-    pub fn new(folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+struct OpenSession {
+    id: String,
+    folder: PathBuf,
+    chat: Chat,
+    client: SessionClient,
+    /// Pi is being stopped, to start with the user's new sign-ins.
+    renewing: bool,
+    /// Applies the client's updates. Goes away with the session, and with it
+    /// any late update.
+    _updates: Task<()>,
+}
+
+/// A folder with its own Pi settings, before the first session in it.
+struct TrustQuestion {
+    request: CreateSession,
+    resources: Vec<String>,
+}
+
+impl AppView {
+    pub fn new(
+        starter: Starter,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Ask Pi, for example \"list the files here\"")
         });
@@ -56,163 +84,364 @@ impl ChatView {
             }
         })
         .detach();
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         let mut view = Self {
+            starter,
             folder,
-            chat: Chat::new(),
-            pi: None,
+            client: format!("app-{}-{}", std::process::id(), started.as_millis()),
+            made: 0,
+            host: HostState::Starting,
+            pi_problem: None,
             problem: None,
+            making: false,
+            trust: None,
+            session: None,
+            card: None,
             input,
             scroll: ScrollHandle::new(),
-            _pump: None,
-            _quit: None,
         };
-        // Quitting must not leave Pi running a tool in the background.
-        view._quit = Some(cx.on_app_quit(|view, _| {
-            if let Some(pi) = view.pi.take() {
-                pi.stop_blocking(QUIT_GRACE);
-            }
-            async {}
-        }));
-        view.start_pi(cx);
+        view.start_host(window, cx);
         view
     }
 
-    fn start_pi(&mut self, cx: &mut Context<Self>) {
-        if let Some(old) = self.pi.take() {
-            // Pi in the middle of a tool may ignore a closed stdin.
-            old.shutdown_then_kill(std::time::Duration::from_secs(3));
-        }
-        self.chat = Chat::new();
-        self.problem = None;
-        let program = match find_pi() {
-            Ok(p) => p,
-            Err(e) => {
-                self.problem = Some(e.to_string());
-                return;
-            }
-        };
-        let mut config = PiConfig::new(program, self.folder.clone());
-        // Desktop sessions are kept apart from terminal Pi's, so test chats
-        // never show up in `pi -r`.
-        match pi_rpc::desktop_session_dir() {
-            Some(dir) if std::fs::create_dir_all(&dir).is_ok() => {
-                config.extra_args = vec!["--session-dir".into(), dir.display().to_string()];
-            }
-            _ => config.extra_args = vec!["--no-session".into()],
-        }
-        let (tx, mut rx) = unbounded::<Incoming>();
-        let sender: UnboundedSender<Incoming> = tx;
-        match PiProcess::spawn(&config, move |rec| {
-            let _ = sender.unbounded_send(rec);
-        }) {
-            Ok(pi) => self.pi = Some(Arc::new(pi)),
-            Err(e) => {
-                self.problem = Some(e.to_string());
-                return;
-            }
-        }
-        // Ask for Pi's state once, so the window shows Pi is ready.
-        if let Some(pi) = &self.pi {
-            let _ = pi.send(&pi_rpc::Command::GetState {
-                id: Some(pi.next_id()),
+    /// Runs `work`, which may block, away from the window; then `then` in it.
+    fn in_background<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let work = cx.background_executor().spawn(async move { work() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                then(view, result, window, cx);
+                cx.notify();
             });
-        }
-        // Records arrive on Pi's reader thread; apply them here in batches
-        // and repaint once per batch.
-        self._pump = Some(cx.spawn(async move |this, cx| {
-            while let Some(first) = rx.next().await {
-                let mut batch = vec![first];
-                while let Ok(Some(more)) = rx.try_recv().map(Some) {
-                    batch.push(more);
-                }
-                let alive = this.update(cx, |view, cx| {
-                    let mut changed = false;
-                    for rec in batch {
-                        let out = view.chat.apply(rec);
-                        changed |= out.changed;
-                        if let (Some(reply), Some(pi)) = (out.reply, &view.pi) {
-                            let _ = pi.send(&reply);
+        })
+        .detach();
+    }
+
+    fn start_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host = HostState::Starting;
+        let starter = self.starter.clone();
+        let start = move || {
+            let host = Host::start(starter)?;
+            let sessions = host.sessions()?;
+            Ok((host, sessions))
+        };
+        type Started = Result<(Host, Vec<SessionInfo>), ApiFailure>;
+        let ready =
+            |view: &mut Self, result: Started, window: &mut Window, cx: &mut Context<Self>| {
+                let (host, sessions) = match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        view.host = HostState::Failed(e.to_string());
+                        return;
+                    }
+                };
+                view.host = HostState::Ready(host);
+                view.check_pi(window, cx);
+                match view.folder.clone() {
+                    Some(folder) => view.open_folder(&folder, sessions, window, cx),
+                    None => {
+                        if let Some(latest) = sessions.into_iter().next() {
+                            view.open(latest, window, cx);
                         }
                     }
-                    if changed {
-                        view.scroll.scroll_to_bottom();
-                        cx.notify();
+                }
+            };
+        self.in_background(start, ready, window, cx);
+        cx.notify();
+    }
+
+    fn host(&self) -> Option<Host> {
+        match &self.host {
+            HostState::Ready(host) => Some(host.clone()),
+            _ => None,
+        }
+    }
+
+    /// Finds out whether there is a Pi that the host can run.
+    fn check_pi(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host() else { return };
+        self.in_background(
+            move || host.pi(true),
+            |view, check, _, _| {
+                // If the host does not answer, the session says so.
+                if let Ok(check) = check {
+                    view.pi_problem = check.problem.filter(|_| !check.ok);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The latest session in `folder`, or its first.
+    fn open_folder(
+        &mut self,
+        folder: &Path,
+        sessions: Vec<SessionInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // `sessions` starts with the latest.
+        let here = |s: &SessionInfo| Path::new(s.workspace.folder.as_str()) == folder;
+        match sessions.into_iter().find(here) {
+            Some(latest) => self.open(latest, window, cx),
+            None => self.new_session(folder, window, cx),
+        }
+    }
+
+    fn new_session(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.made += 1;
+        let key = format!("{}-{}", self.client, self.made);
+        let folder = folder.display().to_string();
+        match (key.parse(), folder.parse()) {
+            (Ok(key), Ok(folder)) => {
+                let workspace = Workspace { folder };
+                let request = CreateSession {
+                    key,
+                    workspace,
+                    trust: None,
+                };
+                self.create(request, window, cx);
+            }
+            _ => self.problem = Some(format!("Pi cannot work in {folder}")),
+        }
+    }
+
+    fn create(&mut self, request: CreateSession, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host() else { return };
+        if self.making {
+            return;
+        }
+        self.making = true;
+        self.trust = None;
+        self.problem = None;
+        self.in_background(
+            move || (host.create(&request), request),
+            |view, (made, request), window, cx| {
+                view.making = false;
+                match made {
+                    Ok(session) => view.open(session, window, cx),
+                    Err(ApiFailure::Refused(p)) if p.code == "trustNeeded" => {
+                        view.trust = Some(TrustQuestion {
+                            request,
+                            resources: p.resources,
+                        });
                     }
-                });
-                if alive.is_err() {
+                    Err(e) => view.problem = Some(e.to_string()),
+                }
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn answer_trust(&mut self, trust: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(question) = self.trust.take() {
+            let trust = Some(trust);
+            let request = CreateSession {
+                trust,
+                ..question.request
+            };
+            self.create(request, window, cx);
+        }
+    }
+
+    /// Shows a session. This must not make Pi start or do anything.
+    fn open(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.host() else { return };
+        let id = info.id.to_string();
+        self.card = None;
+        self.problem = None;
+        self.scroll = ScrollHandle::new();
+        let (tx, mut rx) = unbounded::<Update>();
+        let client = SessionClient::connect(host, &id, &self.client, move |update| {
+            let _ = tx.unbounded_send(update);
+        });
+        // Updates come from the client's thread. All that are there are
+        // applied before the window is drawn again.
+        let updates = cx.spawn_in(window, async move |this, cx| {
+            while let Some(first) = rx.next().await {
+                let mut batch = vec![first];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let applied = this.update_in(cx, |view, window, cx| view.apply(batch, window, cx));
+                if applied.is_err() {
                     break;
                 }
             }
-        }));
+        });
+        self.session = Some(OpenSession {
+            id,
+            folder: info.workspace.folder.as_str().into(),
+            chat: Chat::new(),
+            client,
+            renewing: false,
+            _updates: updates,
+        });
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn apply(&mut self, updates: Vec<Update>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        // Someone who scrolled up to read stays there.
+        let follow = self.scroll.offset().y <= px(40.) - self.scroll.max_offset().y;
+        for update in updates {
+            let Some(text) = session.chat.apply(update) else {
+                continue;
+            };
+            // The prompt did not reach Pi, so the user gets it back.
+            self.input.update(cx, |input, cx| {
+                // Before what they have typed since.
+                let typed = input.value();
+                let both = format!("{text} {typed}");
+                input.set_value(both.trim_end().to_owned(), window, cx);
+            });
+        }
+        let first = session.chat.questions.first().map(|q| &q.dialog);
+        if self.card.as_ref().map(|c| c.id()) != first.map(|d| d.id.as_str()) {
+            self.card = first.map(|d| QuestionCard::new(d.clone(), window, cx));
+        }
+        if follow {
+            self.scroll.scroll_to_bottom();
+        }
         cx.notify();
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        if text.is_empty() || self.chat.is_working() {
+        let host = self.host();
+        let (Some(session), Some(host)) = (&mut self.session, host) else {
+            return;
+        };
+        if text.is_empty() || !session.can_send() {
             return;
         }
-        let Some(pi) = self.pi.clone() else { return };
-        if pi.prompt(text).is_err() {
-            self.chat
-                .transcript
-                .push_notice("Could not send the prompt: Pi is not running.");
-        } else {
-            self.chat.prompt_sent();
+        if session.chat.needs_model {
+            // Pi reads the user's sign-ins only when it starts.
+            session.renewing = true;
+            let id = session.id.clone();
+            self.in_background(
+                move || host.stop(&id).map(|_| id),
+                |view, stopped, window, cx| {
+                    let Some(session) = &mut view.session else {
+                        return;
+                    };
+                    session.renewing = false;
+                    match stopped {
+                        Ok(id) if id == session.id => {
+                            session.chat.needs_model = false;
+                            view.send(window, cx);
+                        }
+                        Ok(_) => {}
+                        Err(e) => view.problem = Some(e.to_string()),
+                    }
+                },
+                window,
+                cx,
+            );
+            cx.notify();
+            return;
         }
+        let prompt = json!({"type": "prompt", "message": text});
+        let key = session.client.send(prompt);
+        session.chat.prompt_sent(key, text);
+        self.scroll.scroll_to_bottom();
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(pi) = &self.pi {
-            let _ = pi.abort();
+    fn stop(&mut self) {
+        if let Some(session) = &self.session {
+            session.client.send(json!({"type": "abort"}));
         }
-        cx.notify();
     }
 
-    fn change_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn answer_with_field(&mut self, cx: &mut Context<Self>) {
+        if let Some(reply) = self.card.as_ref().and_then(|c| c.typed(cx)) {
+            self.answer(&reply, cx);
+        }
+    }
+
+    /// Answers the question on the card.
+    pub fn answer(&mut self, reply: &Reply, cx: &mut Context<Self>) {
+        let (Some(session), Some(card)) = (&mut self.session, &self.card) else {
+            return;
+        };
+        if let Some(answer) = session.chat.reply(card.id(), reply) {
+            session.client.answer(answer);
+            cx.notify();
+        }
+    }
+
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Run Pi here".into()),
+            prompt: Some("Open".into()),
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(folder) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |view, cx| {
-                    view.folder = folder;
-                    view.start_pi(cx);
-                });
-            }
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                let Some(host) = view.host() else { return };
+                view.in_background(
+                    move || {
+                        let folder = folder.canonicalize().unwrap_or(folder);
+                        host.sessions().map(|sessions| (folder, sessions))
+                    },
+                    |view, found, window, cx| match found {
+                        Ok((folder, sessions)) => view.open_folder(&folder, sessions, window, cx),
+                        Err(e) => view.problem = Some(e.to_string()),
+                    },
+                    window,
+                    cx,
+                );
+            });
         })
         .detach();
     }
 
-    fn status_text(&self) -> &'static str {
-        if self.problem.is_some() {
-            return "Pi is not available";
+    fn status_text(&self) -> String {
+        match &self.host {
+            HostState::Starting => return "Starting…".into(),
+            HostState::Failed(_) => return "Pi Desktop could not start".into(),
+            HostState::Ready(_) if self.making => return "Making a session…".into(),
+            HostState::Ready(_) => {}
         }
-        match self.chat.status {
-            ChatStatus::Starting => "Starting Pi…",
-            ChatStatus::Idle => "Ready",
-            ChatStatus::Working => "Pi is working…",
-            ChatStatus::Compacting => "Pi is compacting the conversation…",
-            ChatStatus::Exited(_) => "Pi stopped",
+        match &self.session {
+            Some(session) => session.status_text(),
+            None => "No session yet".into(),
         }
     }
-}
 
-impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let working = self.chat.is_working();
-        let exited = matches!(self.chat.status, ChatStatus::Exited(_)) || self.problem.is_some();
-
-        let header = h_flex()
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let folder = self.session.as_ref().map(|s| s.folder.clone());
+        let title = match &folder {
+            Some(folder) => folder.display().to_string(),
+            None => "Pi Desktop".into(),
+        };
+        let busy = self.making || self.host().is_none();
+        h_flex()
             .gap_3()
             .px_4()
             .py_2()
@@ -226,7 +455,7 @@ impl Render for ChatView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.folder.display().to_string()),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -235,170 +464,222 @@ impl Render for ChatView {
                             .child(self.status_text()),
                     ),
             )
-            .when(exited, |row| {
-                row.child(
-                    Button::new("restart")
-                        .label("Restart Pi")
-                        .on_click(cx.listener(|this, _, _, cx| this.start_pi(cx))),
-                )
-            })
+            .children(folder.map(|folder| {
+                Button::new("new")
+                    .label("New session")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.new_session(&folder, window, cx)
+                        }),
+                    )
+            }))
             .child(
-                Button::new("folder")
-                    .label("Change folder")
-                    .on_click(cx.listener(|this, _, _, cx| this.change_folder(cx))),
-            );
+                Button::new("open")
+                    .label("Open folder")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
+            )
+    }
 
-        let mut transcript = v_flex()
-            .id("transcript")
+    /// Problems that the user can do something about.
+    fn banners(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let row = |text: String| {
+            h_flex()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .text_sm()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let again = |id: &'static str| Button::new(id).label("Try again");
+        let failed = match &self.host {
+            HostState::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
+        let no_model = self.session.as_ref().is_some_and(|s| s.chat.needs_model);
+        v_flex()
+            .children(failed.map(|why| {
+                row(why).child(
+                    again("start-again")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_host(window, cx))),
+                )
+            }))
+            .children(self.pi_problem.clone().map(|why| {
+                row(why).child(
+                    again("check-again")
+                        .on_click(cx.listener(|this, _, window, cx| this.check_pi(window, cx))),
+                )
+            }))
+            .children(no_model.then(|| row(NO_MODEL.into())))
+            .children(self.problem.clone().map(|why| {
+                row(why).child(
+                    Button::new("dismiss")
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.problem = None;
+                            cx.notify();
+                        })),
+                )
+            }))
+    }
+
+    fn trust_card(&self, question: &TrustQuestion, cx: &mut Context<Self>) -> Stateful<Div> {
+        let folder = question.request.workspace.folder.as_str();
+        card::frame(cx)
+            .id("trust")
+            .child(card::title(&format!("Do you trust {folder}?")))
+            .child(div().text_sm().child(
+                "This project has its own Pi settings. They can run programs on this computer \
+                 and change what Pi does, so use them only if you trust who made them:",
+            ))
+            .child(
+                v_flex()
+                    .id("trust-files")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .font_family("monospace")
+                    .children(question.resources.iter().cloned()),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("trust-yes").label("Use them").on_click(
+                        cx.listener(|this, _, window, cx| this.answer_trust(true, window, cx)),
+                    ))
+                    .child(Button::new("trust-no").label("Open without them").on_click(
+                        cx.listener(|this, _, window, cx| this.answer_trust(false, window, cx)),
+                    ))
+                    .child(
+                        Button::new("trust-cancel")
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trust = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn transcript(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme().clone();
+        let id = self.session.as_ref().map_or("", |s| s.id.as_str());
+        let area = v_flex()
+            .id(SharedString::from(format!("transcript-{id}")))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .p_4()
             .gap_3();
-        if let Some(problem) = &self.problem {
-            transcript = transcript.child(div().text_color(theme.danger).child(problem.clone()));
-        } else if self.chat.transcript.items.is_empty() {
-            transcript = transcript.child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child("Pi runs in the folder above. Ask it something to start."),
-            );
-        }
-        for (i, item) in self.chat.transcript.items.iter().enumerate() {
-            transcript = transcript.child(render_item(i, item, &theme));
-        }
+        let hint = |text: &'static str| div().text_color(theme.muted_foreground).child(text);
+        let Some(session) = &self.session else {
+            let ready = self.host().is_some() && !self.making && self.trust.is_none();
+            return area.when(ready, |area| {
+                area.items_center()
+                    .justify_center()
+                    .child(hint("Choose the folder of a project. Pi works in it."))
+                    .child(
+                        Button::new("choose")
+                            .label("Choose a folder")
+                            .primary()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
+                            ),
+                    )
+            });
+        };
+        let chat = &session.chat;
+        let items = chat.transcript.items.iter().enumerate();
+        let items = items.filter(|(_, item)| is_shown(item));
+        area.when(chat.loaded && chat.transcript.items.is_empty(), |area| {
+            area.child(hint(
+                "Pi runs in the folder above. Ask it something to start.",
+            ))
+        })
+        .children(items.map(|(i, item)| render_item(i, item, &theme)))
+        .children(chat.sending().map(|text| {
+            let item = pi_session::TranscriptItem::User(text.to_owned());
+            div()
+                .opacity(0.6)
+                .child(render_item(usize::MAX, &item, &theme))
+        }))
+    }
 
-        let footer = h_flex()
+    fn footer(&self, session: &OpenSession, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let working = session.chat.is_working();
+        h_flex()
             .gap_2()
             .p_3()
             .border_t_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.input).disabled(exited)),
-            )
+            .border_color(cx.theme().border)
+            .child(div().flex_1().child(Input::new(&self.input)))
             .child(if working {
                 Button::new("stop")
                     .label("Stop")
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                    .on_click(cx.listener(|this, _, _, _| this.stop()))
             } else {
                 Button::new("send")
                     .label("Send")
                     .primary()
-                    .disabled(exited)
+                    .disabled(!session.can_send())
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-            });
+            })
+    }
+}
 
+impl OpenSession {
+    fn can_send(&self) -> bool {
+        let gone = matches!(self.chat.connection, Connection::Gone(_));
+        // Before it is loaded, it is not known whether Pi is busy.
+        self.chat.loaded && !gone && !self.renewing && !self.chat.is_working()
+    }
+
+    fn status_text(&self) -> String {
+        match &self.chat.connection {
+            Connection::Connecting => return "Opening…".into(),
+            Connection::Lost(why) => return format!("Connecting again… ({why})"),
+            Connection::Gone(why) => return format!("This session cannot be opened: {why}"),
+            Connection::Live if !self.chat.loaded => return "Opening…".into(),
+            Connection::Live => {}
+        }
+        match self.chat.status {
+            _ if !self.chat.questions.is_empty() => "Pi needs your answer",
+            _ if self.chat.is_compacting() => "Pi is compacting the conversation…",
+            _ if self.chat.is_working() || self.renewing => "Pi is working…",
+            Status::Starting | Status::Restarting => "Starting Pi…",
+            Status::Failed => "Pi does not run",
+            // A stopped Pi starts by itself with the next message.
+            _ => "Ready",
+        }
+        .into()
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.as_ref();
+        let question = session.and_then(|s| {
+            let first = s.chat.questions.first()?;
+            let card = self.card.as_ref()?;
+            Some(card.render(first, s.chat.questions.len(), cx))
+        });
+        let trust = self.trust.as_ref().map(|q| self.trust_card(q, cx));
+        let theme = cx.theme();
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(header)
-            .child(transcript)
-            .child(footer)
-    }
-}
-
-fn render_item(i: usize, item: &TranscriptItem, theme: &gpui_kit::component::Theme) -> AnyElement {
-    match item {
-        TranscriptItem::User(text) => h_flex()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(relative(0.8))
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .child(text.clone()),
-            )
-            .into_any_element(),
-        TranscriptItem::Assistant { blocks, streaming } => {
-            let mut col = v_flex().gap_2();
-            for (j, block) in blocks.iter().enumerate() {
-                col = col.child(match block {
-                    AssistantBlock::Text(text) => {
-                        TextView::markdown(SharedString::from(format!("a-{i}-{j}")), text.clone())
-                            .into_any_element()
-                    }
-                    AssistantBlock::Thinking(text) => div()
-                        .text_sm()
-                        .italic()
-                        .text_color(theme.muted_foreground)
-                        .child(text.clone())
-                        .into_any_element(),
-                    AssistantBlock::ToolCall { .. } => div().into_any_element(),
-                });
-            }
-            if *streaming {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("…"),
-                );
-            }
-            col.into_any_element()
-        }
-        TranscriptItem::Tool {
-            name,
-            summary,
-            output,
-            status,
-            ..
-        } => {
-            let (label, color) = match status {
-                ToolStatus::Running => ("running", theme.muted_foreground),
-                ToolStatus::Done => ("done", theme.success),
-                ToolStatus::Failed => ("failed", theme.danger),
-            };
-            let shown: String = output.lines().take(12).collect::<Vec<_>>().join("\n");
-            let more = output.lines().count().saturating_sub(12);
-            v_flex()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family("monospace")
-                                .child(summary.clone()),
-                        )
-                        .child(div().text_xs().text_color(color).child(label)),
-                )
-                .when(!shown.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .font_family("monospace")
-                            .text_color(theme.muted_foreground)
-                            .child(shown),
-                    )
-                })
-                .when(more > 0, |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("… {more} more lines")),
-                    )
-                })
-                .into_any_element()
-        }
-        TranscriptItem::Notice(text) => div()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child(text.clone())
-            .into_any_element(),
+            .child(self.header(cx))
+            .child(self.banners(cx))
+            .child(self.transcript(cx))
+            .children(trust)
+            .children(question)
+            .children(session.map(|s| self.footer(s, cx)))
     }
 }

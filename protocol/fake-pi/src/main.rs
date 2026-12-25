@@ -14,6 +14,8 @@
 //!   --crash-after N         exit abruptly after writing N records   [FAKE_PI_CRASH_AFTER]
 //!   --crash-once FILE       crash only if FILE does not exist yet, then create it [FAKE_PI_CRASH_ONCE]
 //!   --crash-while FILE      crash (as --crash-after says) only while FILE exists [FAKE_PI_CRASH_WHILE]
+//!   --die-with-prompt FILE  exit on getting a prompt while FILE exists, without a word about it
+//!                           [FAKE_PI_DIE_WITH_PROMPT]
 //!   --deaf-while FILE       while FILE exists: close stdin at start, so writes to Pi fail, write FILE.closed,
 //!                           then exit with 1 after 2 s [FAKE_PI_DEAF_WHILE]
 //!   --exit-code N           exit code for a crash (default 1)       [FAKE_PI_EXIT_CODE]
@@ -49,6 +51,7 @@ struct Options {
     crash_after: Option<u64>,
     crash_once: Option<PathBuf>,
     crash_while: Option<PathBuf>,
+    die_with_prompt: Option<PathBuf>,
     deaf_while: Option<PathBuf>,
     exit_code: i32,
     bad_line_after: Option<u64>,
@@ -73,6 +76,7 @@ fn parse_options() -> Result<Options, String> {
             .transpose()?,
         crash_once: env("FAKE_PI_CRASH_ONCE").map(PathBuf::from),
         crash_while: env("FAKE_PI_CRASH_WHILE").map(PathBuf::from),
+        die_with_prompt: env("FAKE_PI_DIE_WITH_PROMPT").map(PathBuf::from),
         deaf_while: env("FAKE_PI_DEAF_WHILE").map(PathBuf::from),
         exit_code: env("FAKE_PI_EXIT_CODE")
             .map(|s| s.parse().map_err(|_| "FAKE_PI_EXIT_CODE"))
@@ -102,6 +106,7 @@ fn parse_options() -> Result<Options, String> {
                 )
             }
             "--crash-once" => o.crash_once = Some(value("--crash-once")?.into()),
+            "--die-with-prompt" => o.die_with_prompt = Some(value("--die-with-prompt")?.into()),
             "--crash-while" => o.crash_while = Some(value("--crash-while")?.into()),
             "--deaf-while" => o.deaf_while = Some(value("--deaf-while")?.into()),
             "--exit-code" => {
@@ -284,6 +289,13 @@ impl Player {
             self.open_dialogs.retain(|d| d.0 != id);
             self.play(segment.expect("checked above"), None);
             return;
+        }
+        if kind == "prompt"
+            && let Some(file) = &self.options.die_with_prompt
+            && file.exists()
+        {
+            eprintln!("fake-pi: dying with a prompt, as asked");
+            std::process::exit(self.options.exit_code);
         }
         if let Some(segment) = self.find(&kind) {
             self.play(segment, live_id.as_deref());

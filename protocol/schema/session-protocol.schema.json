@@ -10,6 +10,27 @@
     },
     "host": {
       "$ref": "#/$defs/HostMessage"
+    },
+    "sessionInfo": {
+      "$ref": "#/$defs/SessionInfo"
+    },
+    "sessionList": {
+      "$ref": "#/$defs/SessionList"
+    },
+    "createSession": {
+      "$ref": "#/$defs/CreateSession"
+    },
+    "apiError": {
+      "$ref": "#/$defs/ApiError"
+    },
+    "hostInfo": {
+      "$ref": "#/$defs/HostInfo"
+    },
+    "piCheck": {
+      "$ref": "#/$defs/PiCheck"
+    },
+    "retired": {
+      "$ref": "#/$defs/Retired"
     }
   },
   "$defs": {
@@ -354,7 +375,7 @@
       }
     },
     "Ack": {
-      "description": "The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed.",
+      "description": "The host received a command. With `id`, the command went to Pi with that id; Pi's response record carries it. With `error` and `code`, the host refused the command and Pi never saw it. The host sends the ack before any numbered message that the command causes, so a client always knows a command's id before it sees Pi's response. A repeated key within ten minutes gets the first ack again, except after an `unavailable` refusal, which the host does not remember: retrying with the same key is safe and may succeed. `epoch` and `seq` say after which numbered message the command went to Pi. If Pi stopped after that, and neither Pi's response nor a turn for the command follows, the command is lost: the host does not repeat it.",
       "type": "object",
       "required": [
         "key"
@@ -373,9 +394,27 @@
         },
         "code": {
           "$ref": "#/$defs/RefusalCode"
+        },
+        "epoch": {
+          "description": "With `id`: the epoch of the Pi that got the command. A repeated ack still names the first one.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "description": "With `id`: the latest numbered message when Pi got the command.",
+          "type": "integer",
+          "minimum": 0
         }
       },
       "dependentRequired": {
+        "epoch": [
+          "id",
+          "seq"
+        ],
+        "seq": [
+          "id",
+          "epoch"
+        ],
         "error": [
           "code"
         ],
@@ -599,6 +638,10 @@
         },
         "status": {
           "$ref": "#/$defs/Status"
+        },
+        "reason": {
+          "description": "Why, on `failed` and `restarting`: for example that Pi was not found, that the folder is gone, or the last lines Pi wrote to stderr. For people to read, and at most about 2000 characters, since it is kept in the journal.",
+          "type": "string"
         }
       }
     },
@@ -649,6 +692,214 @@
         },
         "dialogClosed": {
           "$ref": "#/$defs/DialogClosed"
+        }
+      }
+    },
+    "Workspace": {
+      "description": "Where a session works. On a device: a folder. (A gateway will use an environment and its repositories instead.)",
+      "type": "object",
+      "required": [
+        "folder"
+      ],
+      "properties": {
+        "folder": {
+          "description": "An existing folder on the host, as an absolute path.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SessionInfo": {
+      "description": "One session in the session API. Clients ignore fields they do not know, here and in every other answer of the API.",
+      "type": "object",
+      "required": [
+        "id",
+        "workspace",
+        "createdAt",
+        "updatedAt",
+        "status",
+        "needsInput"
+      ],
+      "properties": {
+        "id": {
+          "description": "The session's id, used in the API's paths.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "workspace": {
+          "$ref": "#/$defs/Workspace"
+        },
+        "createdAt": {
+          "description": "Unix time in milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "description": "When the session last changed state, as Unix time in milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "needsInput": {
+          "description": "A dialog waits for an answer.",
+          "type": "boolean"
+        }
+      }
+    },
+    "SessionList": {
+      "description": "The answer to `GET /sessions`: the most recently changed session first.",
+      "type": "object",
+      "required": [
+        "sessions"
+      ],
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionInfo"
+          }
+        }
+      }
+    },
+    "CreateSession": {
+      "description": "The body of `POST /sessions`, which starts a session and answers 201 with its SessionInfo.",
+      "type": "object",
+      "required": [
+        "key",
+        "workspace"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "description": "Chosen by the client. A request with the key of an earlier one returns the session that one made, so a request can be repeated safely when its answer was lost.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "workspace": {
+          "$ref": "#/$defs/Workspace"
+        },
+        "trust": {
+          "description": "The user's answer to the trust question: whether Pi may load the settings, extensions and skills that the folder brings along. The host remembers it for the folder. Without it, the host answers 409 `trustNeeded` if somebody has to decide.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ApiError": {
+      "description": "The body of every answer of the session API with a status of 400 or more.",
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ApiProblem"
+        }
+      }
+    },
+    "ApiProblem": {
+      "description": "What went wrong.",
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "description": "`invalid`: the request makes no sense, such as a folder that does not exist. `notFound`: no such session or path. `trustNeeded`: ask the user whether to trust the folder and send the request again with `trust`. `internal`: the host could not do it. Clients treat a code they do not know as a plain error.",
+          "type": "string"
+        },
+        "message": {
+          "description": "For people to read.",
+          "type": "string"
+        },
+        "resources": {
+          "description": "With `trustNeeded`: the files and folders that Pi loads only when it trusts the folder.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "HostInfo": {
+      "description": "The answer to `GET /host` of a host on the user's own device.",
+      "type": "object",
+      "required": [
+        "host",
+        "build",
+        "protocol"
+      ],
+      "properties": {
+        "host": {
+          "description": "The host program and version.",
+          "type": "string"
+        },
+        "build": {
+          "description": "Identifies the program file that runs. Compared for equality only.",
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/$defs/VersionRange"
+        }
+      }
+    },
+    "PiCheck": {
+      "description": "The answer to `GET /host/pi`, and what `pi-host check` prints: which Pi the host runs and whether that works. With `?refresh=1` the host first reads the user's shell environment again.",
+      "type": "object",
+      "required": [
+        "ok",
+        "supported"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "pi": {
+          "description": "The Pi program.",
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "problem": {
+          "description": "Why Pi does not work, for people to read.",
+          "type": "string"
+        },
+        "supported": {
+          "$ref": "#/$defs/PiVersions"
+        }
+      }
+    },
+    "PiVersions": {
+      "description": "The Pi versions this host was built for.",
+      "type": "object",
+      "required": [
+        "from",
+        "before"
+      ],
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        }
+      }
+    },
+    "Retired": {
+      "description": "The answer to `POST /host/retire`, which asks the host to exit so that a newer one can take its place.",
+      "type": "object",
+      "required": [
+        "retired"
+      ],
+      "properties": {
+        "retired": {
+          "description": "False if a session is working or waits for an answer. The host then carries on.",
+          "type": "boolean"
         }
       }
     }

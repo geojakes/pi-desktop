@@ -788,7 +788,8 @@ impl Host {
                 // Pi's answer can only be emitted once this function
                 // releases the lock, after the ack is on the client's
                 // channel.
-                let ack = json!({"ack": {"key": key, "id": id}});
+                let ack = json!({"ack":
+                    {"key": key, "id": id, "epoch": st.epoch, "seq": st.seq}});
                 // If only part of the line got through, Pi may still run
                 // it (or exit, which the client sees): acknowledge it rather
                 // than invite a retry that could run it twice.

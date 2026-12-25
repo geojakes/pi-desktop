@@ -1,8 +1,8 @@
-# Testing phase 0
+# Testing Pi Desktop
 
-Phase 0 gives you a Mac test app that chats with the Pi installed on your Mac, and an automated test suite that runs without Pi or a model.
+The app chats with the Pi installed on your Mac. The automated tests run without Pi or a model.
 
-## 1. The test app on your Mac
+## 1. The app on your Mac
 
 You need Pi installed and signed in to a model provider, as for terminal Pi. Check with `pi --version` (this release was built against Pi 1.10.0).
 
@@ -10,33 +10,40 @@ You need Pi installed and signed in to a model provider, as for terminal Pi. Che
 
 ```sh
 git clone https://github.com/geojakes/pi-desktop && cd pi-desktop
-cargo run --release -p pi-desktop -- ~/some/project
+cargo build --release -p pi-desktop -p pi-host
+./target/release/pi-desktop ~/some/project
 ```
 
-The folder argument is where Pi runs. Without it, the app uses the current folder.
+**Or build the app bundle:** `./scripts/macos-app.sh` makes `target/macos/Pi Desktop.app`. Every CI run on a pull request also uploads it as the `pi-desktop-macos` artifact (a zip). The app is signed ad hoc, not notarized, so macOS blocks it the first time. Open it once, then go to **System Settings > Privacy & Security** and choose **Open Anyway**.
 
-**Or build the app bundle:** `./scripts/macos-app.sh` makes `target/macos/Pi Desktop.app`. Every CI run on a pull request also uploads it as the `pi-desktop-macos` artifact (a zip). The app is signed ad hoc, not notarized, so macOS blocks it the first time. Open it once, then go to **System Settings > Privacy & Security** and choose **Open Anyway**. Started from Finder, it opens in your home folder; use **Change folder** to pick a project.
+With a folder, the app opens the latest session in it, or makes one. Without, it opens the latest session of all, or asks for a folder.
 
-**What to check:**
+**What to try:**
 
-1. The header shows the folder and **Ready** after a second or two.
-2. Type `list the files here` and press Enter.
-3. Your message appears on the right. Pi's reply streams in below it, a few words at a time. Pi's `ls` (or similar) shows as a tool card with its output and **done**.
-4. While Pi works, the button reads **Stop**. Ask for something long and press Stop: Pi stops and the button returns to **Send**.
-5. Check that the chat stayed out of terminal Pi: in a terminal, in the same folder, run `pi -r`. The test chat is not in the list. The app keeps its sessions in `~/Library/Application Support/Pi Desktop/sessions`.
-6. Stop Pi behind the app's back, from another terminal: `pkill -KILL -P "$(pgrep -x pi-desktop)"` (this kills only the app's own Pi). The app says Pi was stopped and offers **Restart Pi**, which brings it back to **Ready**.
+1. Choose a folder, type `list the files here` and press Enter. Pi's reply streams in, and its tools show as cards.
+2. Ask for something that takes a minute, quit the app, and open it again. Pi has carried on.
+3. In a project with its own `.pi` folder, the app asks whether to use its settings. If terminal Pi has your answer already, the app uses that.
+4. If an extension asks a question, it appears above the prompt box. It waits for you, also while the app is closed.
+5. `pi -r` in a terminal does not list the app's sessions.
 
-7. Quit the app and start `Pi Desktop.app` from Finder (not from a terminal). It must reach **Ready**. This checks that the app finds Pi and Node the way your terminal does, including when Node comes from nvm, fnm or asdf (set up in `~/.zshrc`).
+If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up, then at `~/.pi/agent/bin/pi`.
 
-If Pi is not found, the app says so. It looks at `PI_BIN`, then `pi` on the `PATH` your interactive login shell sets up (`$SHELL -i -l`), then `~/.pi/agent/bin/pi`.
+**The background process.** On macOS, `pi-host` is the launch agent `dev.pi-desktop.host`, and stays when you quit the app. Its log is `~/Library/Application Support/Pi Desktop/host.log`. To remove it:
 
-What it does not do yet: keep sessions, show a sidebar, answer extension dialogs (it cancels them and says so), or keep running when the window closes. Those come later in L1, when the app moves to pi-host.
+```sh
+launchctl bootout gui/$(id -u)/dev.pi-desktop.host
+rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
+```
 
-This is how the app looked in a Linux check (Xvfb) with real Pi 1.10.0 and a mock model, mid-reply and done. Steps 4 and 6 were checked the same way.
+**Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
-| Streaming | Done |
-|---|---|
-| ![streaming](docs/phase-0/streaming.png) | ![done](docs/phase-0/done.png) |
+**What it does not do yet:** show older sessions (sidebar), change the model, take images, or send a message while Pi works.
+
+These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran.
+
+| A project with its own settings | A question, after reopening | Done while the app was closed |
+|---|---|---|
+| ![trust](docs/l1/trust.png) | ![question](docs/l1/question.png) | ![reopened](docs/l1/reopened.png) |
 
 ## 2. Automated tests
 
@@ -48,9 +55,12 @@ This runs, in under a minute after the first build:
 
 - the protocol schema checks and the generated Rust types;
 - Fake Pi playing the seventeen recordings of real Pi sessions;
-- `pi-rpc` and the app's chat model against Fake Pi: "list the files here" with its tool call, an extension dialog, a model error, a Pi crash, a Pi that ignores a closed stdin, and a U+2028 character inside a record;
-- the host conformance suite (44 cases) against the reference host and against pi-host;
-- what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment.
+- the host conformance suite (46 cases) against the reference host, one pi-host session, and a session behind pi-host's session API;
+- what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment;
+- `SessionClient` against a scripted host (`crates/session/src/client_tests.rs`): what is sent again after a lost connection, and what is not;
+- the whole path from the app's chat model to Fake Pi (`crates/host/tests/sessions.rs`): two sessions at once, a prompt sent while the host is away, a host killed mid-reply, a question answered from a second window, trust, a session whose Pi is missing, stop and delete, a Pi that outlives its host, the umask, an app update that waits for a question or a command, and on macOS the launch agent.
+
+`scripts/app-smoke.sh` starts the real app with Fake Pi, quits it and starts it again, and checks that its session and pi-host outlive it. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 
@@ -58,8 +68,10 @@ To run the conformance suite against another host binary:
 
 ```sh
 cargo build -p fake-pi -p host-conformance
-./target/debug/host-conformance --fake-pi target/debug/fake-pi -- path/to/host
+./target/debug/host-conformance --fake-pi target/debug/fake-pi [--api] -- path/to/host
 ```
+
+With `--api`, the suite talks to the session API instead of a plain socket.
 
 The host must accept `--socket PATH --pi-bin PI [--idle-timeout-ms N] [--max-restarts N]`.
 
