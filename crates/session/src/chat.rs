@@ -14,6 +14,7 @@ use crate::events::Event;
 use crate::message::{Message, When};
 use crate::sent::{End, Fate, Queue, Queued, Response, Sent, What};
 use crate::transcript::{Transcript, TranscriptItem};
+use crate::trouble::Trouble;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Connection {
@@ -104,6 +105,8 @@ pub struct Chat {
     /// Pi has no model that it can use, and must be restarted once the user
     /// has signed in to one.
     pub needs_model: bool,
+    /// The latest run ended because of the user's sign-in.
+    pub trouble: Option<Trouble>,
     pub controls: Controls,
     /// What Pi has not read yet.
     pub queue: Queue,
@@ -142,6 +145,7 @@ impl Chat {
             loaded: false,
             questions: Vec::new(),
             needs_model: false,
+            trouble: None,
             controls: Controls::default(),
             queue: Queue::default(),
             originals: Vec::new(),
@@ -546,7 +550,13 @@ impl Chat {
                 return Vec::new();
             }
             "thinking_level_changed" => self.controls.level(&record["level"]),
-            "agent_start" => self.needs_model = false,
+            "agent_start" => {
+                self.needs_model = false;
+                self.trouble = None;
+            }
+            "message_end" if record["message"]["role"] == "assistant" => {
+                self.trouble = Trouble::new(&record["message"]);
+            }
             "compaction_start" => self.compacting = true,
             "compaction_end" => self.compacting = false,
             _ => {}

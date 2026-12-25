@@ -111,9 +111,35 @@ pub enum Intent {
     Disconnect,
 }
 
+/// Why the window looks at the providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// To find out whether Pi has a model. Nothing is shown, unless there is
+    /// none.
+    Check,
+    /// There is no model yet, so only a few providers are shown.
+    Start,
+    /// This provider needs a new sign-in.
+    Mend(String),
+    #[default]
+    Browse,
+}
+
+/// What an update leads to.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Effect {
+    pub send: Option<ProvidersClientMessage>,
+    /// This provider is connected now.
+    pub connected: Option<String>,
+    /// The purpose is fulfilled.
+    pub done: bool,
+}
+
 /// What the window shows of the providers.
 #[derive(Debug, Default)]
 pub struct Providers {
+    pub purpose: Purpose,
     /// `None` until the host has told.
     pub list: Option<Vec<Provider>>,
     /// The provider that something is being done with.
@@ -125,8 +151,31 @@ pub struct Providers {
 }
 
 impl Providers {
+    pub fn new(purpose: Purpose) -> Self {
+        Self {
+            purpose,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.purpose != Purpose::Check
+    }
+
     pub fn get(&self, id: &str) -> Option<&Provider> {
         self.list.iter().flatten().find(|p| p.id == id)
+    }
+
+    /// Whether Pi has a sign-in that it can use.
+    pub fn any_connected(&self) -> bool {
+        let mut all = self.list.iter().flatten();
+        all.any(|p| p.state == ProviderState::Connected)
+    }
+
+    /// For whoever has none yet.
+    pub fn to_start(&self) -> Vec<&Provider> {
+        let few = ["anthropic", "openai", "github-copilot"];
+        few.iter().filter_map(|id| self.get(id)).collect()
     }
 
     /// Those that most people look for, and those that are connected; then
@@ -140,7 +189,33 @@ impl Providers {
         (first, others)
     }
 
-    pub fn apply(&mut self, update: ProvidersUpdate) {
+    pub fn apply(&mut self, update: ProvidersUpdate) -> Effect {
+        let mut effect = Effect::default();
+        let is_list = matches!(update, Ok(ProvidersHostMessage::ListMessage(_)));
+        let is_first = is_list && self.list.is_none();
+        if let Ok(ProvidersHostMessage::ConnectedMessage(m)) = &update {
+            effect.connected = Some(m.connected.provider.clone());
+        }
+        self.take_in(update);
+        let has_model = self.any_connected();
+        match self.purpose.clone() {
+            Purpose::Check if is_list && !has_model => self.purpose = Purpose::Start,
+            // If there was no answer, the first message will say why.
+            Purpose::Check => effect.done = true,
+            // The user signed in with Pi in the terminal.
+            Purpose::Start if is_list && has_model && self.step.is_none() => effect.done = true,
+            Purpose::Mend(id) if is_first => effect.send = self.want(&id, Intent::Connect),
+            _ => {}
+        }
+        // A key that was saved with a problem is something to read first.
+        let is_fine = matches!(&self.note, Some((_, note)) if !note.is_problem);
+        if effect.connected.is_some() && is_fine && self.purpose != Purpose::Browse {
+            effect.done = true;
+        }
+        effect
+    }
+
+    fn take_in(&mut self, update: ProvidersUpdate) {
         let message = match update {
             Ok(message) => message,
             Err(why) => {
@@ -426,7 +501,11 @@ mod tests {
     }
 
     fn told(providers: &mut Providers, message: serde_json::Value) {
-        providers.apply(Ok(serde_json::from_value(message).unwrap()));
+        let _ = effect(providers, message);
+    }
+
+    fn effect(providers: &mut Providers, message: serde_json::Value) -> Effect {
+        providers.apply(Ok(serde_json::from_value(message).unwrap()))
     }
 
     fn with(list: &[Provider]) -> Providers {
@@ -495,9 +574,70 @@ mod tests {
         let mut p = with(&[provider("openai", "notConnected", None)]);
         p.want("openai", Intent::Connect);
         told(&mut p, json!({"failed": {"message": "Pi stopped."}}));
-        p.apply(Err("closed".into()));
+        let _ = p.apply(Err("closed".into()));
         assert!(p.step.is_none());
         assert_eq!(p.problem.as_deref(), Some("Pi stopped."));
+    }
+
+    #[test]
+    fn the_screen_opens_by_itself_only_without_a_model() {
+        let none = || json!({"providers": [provider("openai", "notConnected", None)]});
+        let one = |from| json!({"providers": [provider("openai", "connected", Some(from))]});
+        for from in ["environment", "account", "settings"] {
+            let mut p = Providers::new(Purpose::Check);
+            assert!(effect(&mut p, one(from)).done && !p.is_shown());
+        }
+        let mut p = Providers::new(Purpose::Check);
+        assert!(p.apply(Err("no host".into())).done && !p.is_shown());
+
+        let mut p = Providers::new(Purpose::Check);
+        assert!(!effect(&mut p, none()).done && p.is_shown());
+        assert_eq!(p.to_start().len(), 1);
+        // The terminal can sign in too.
+        assert!(effect(&mut p, one("account")).done);
+    }
+
+    #[test]
+    fn a_fulfilled_purpose_ends_the_screen_unless_there_is_a_problem() {
+        let connect = |purpose: Purpose, result: serde_json::Value| {
+            let mut p = Providers::new(purpose);
+            told(
+                &mut p,
+                json!({"providers": [provider("openai", "notConnected", None)]}),
+            );
+            if p.step.is_none() {
+                p.want("openai", Intent::Connect);
+            }
+            // The host tells the list first.
+            let list = json!({"providers": [provider("openai", "connected", Some("key"))]});
+            assert!(!effect(&mut p, list).done);
+            let end = effect(&mut p, json!({ "connected": result }));
+            assert_eq!(end.connected.as_deref(), Some("openai"));
+            end.done
+        };
+        let fine = || json!({"provider": "openai"});
+        let poor = json!({"provider": "openai", "noCredit": "No money."});
+        assert!(connect(Purpose::Start, fine()));
+        assert!(connect(Purpose::Mend("openai".into()), fine()));
+        assert!(!connect(Purpose::Start, poor));
+        assert!(!connect(Purpose::Browse, fine()));
+    }
+
+    #[test]
+    fn mending_begins_at_once() {
+        let mut p = Providers::new(Purpose::Mend("openai".into()));
+        let list = |state, from| json!({"providers": [provider("openai", state, from)]});
+        let first = effect(&mut p, list("notConnected", None));
+        assert!(first.send.is_some());
+        assert!(effect(&mut p, list("notConnected", None)).send.is_none());
+        // A sign-in that is there is replaced only after a question.
+        let mut p = Providers::new(Purpose::Mend("openai".into()));
+        assert!(
+            effect(&mut p, list("connected", Some("key")))
+                .send
+                .is_none()
+        );
+        assert!(matches!(p.step, Some((_, Step::Confirm(Intent::Connect)))));
     }
 
     #[test]

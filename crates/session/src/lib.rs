@@ -27,6 +27,7 @@ mod providers;
 mod room;
 mod sent;
 mod transcript;
+mod trouble;
 
 pub use chat::{Chat, Connection, Question, Reply, Todo};
 pub use client::{SessionClient, Update};
@@ -37,9 +38,10 @@ pub use host::{ApiFailure, Host, Starter};
 pub use list::{Group, ListClient, ListUpdate, ago, groups};
 pub use message::{Message, Picture, When};
 pub use providers::{
-    Confirmation, Intent, Note, Providers, ProvidersClient, ProvidersUpdate, Step, about_key,
-    confirmation, describe, has_saved,
+    Confirmation, Effect, Intent, Note, Providers, ProvidersClient, ProvidersUpdate, Purpose, Step,
+    about_key, confirmation, describe, has_saved,
 };
 pub use room::{Left, Outcome, Room};
 pub use sent::{Queue, Queued};
 pub use transcript::{AssistantBlock, ToolStatus, Transcript, TranscriptItem};
+pub use trouble::{Trouble, TroubleKind, provider_name};

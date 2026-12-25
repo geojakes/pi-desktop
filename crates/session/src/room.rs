@@ -27,6 +27,8 @@ pub struct Room {
     pub renewing: bool,
     /// What this Pi was asked. Its answers are for as long as it runs.
     asked: HashSet<&'static str>,
+    /// The next Pi is to be asked which model it has.
+    finding_model: bool,
 }
 
 impl Room {
@@ -37,6 +39,7 @@ impl Room {
             client,
             renewing: false,
             asked: HashSet::new(),
+            finding_model: false,
         }
     }
 
@@ -49,6 +52,22 @@ impl Room {
     pub fn send(&mut self, message: Message, when: When) {
         let key = self.client.send(message.to_command(when));
         self.chat.prompt_sent(key, message);
+    }
+
+    /// Shows which model there is now that a provider was connected. For that,
+    /// Pi has to start: the host has stopped it, or is about to.
+    pub fn find_model(&mut self) {
+        self.finding_model = !self.chat.is_working();
+        self.apply([]);
+    }
+
+    /// Has Pi go on after it stopped halfway. It still knows what it did.
+    pub fn carry_on(&mut self) {
+        let message = Message {
+            text: "Continue".into(),
+            pictures: Vec::new(),
+        };
+        self.send(message, When::Soon);
     }
 
     /// Stops Pi, and gets back what it has not read. Aborting alone would
@@ -106,7 +125,8 @@ impl Room {
         // Only a Pi that runs is asked: looking at a session does not start
         // one.
         let live = self.chat.connection == Connection::Live;
-        if live && runs(self.chat.status) && self.chat.controls.model.is_none() {
+        // Another Pi can have another model, after a provider was signed out.
+        if live && (runs(self.chat.status) || std::mem::take(&mut self.finding_model)) {
             self.ask("get_state");
         }
         Outcome {

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::events::{AssistantEvent, Event};
 use crate::message::Message;
+use crate::trouble::{Trouble, readable};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssistantBlock {
@@ -162,7 +163,10 @@ impl Transcript {
                     });
                 }
                 if let Some(error) = error {
-                    self.push_notice(format!("Error: {error}"));
+                    self.push_notice(match Trouble::new(message) {
+                        Some(trouble) => trouble.text(),
+                        None => format!("Error: {}", readable(&error)),
+                    });
                 }
                 true
             }

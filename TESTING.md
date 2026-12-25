@@ -31,7 +31,7 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 9. Paste a screenshot, or drop files on the window. Pictures go along with the message. Of other files, the path goes into the text.
 10. Type `/` for your skills, prompt templates and extension commands. Choose the model and the thinking level below the box.
 11. Leave a half-written message, switch sessions or quit, and come back. It is still there.
-12. Choose "Model providers" at the bottom left, connect one with an API key, and send a message. The check of the key is one small paid request. In a terminal, `pi` uses the same key. Then replace the key, and sign out.
+12. Without any sign-in for Pi, the app opens with "Connect a model to start". Otherwise, choose "Model providers" at the bottom left, connect one with an API key, and send a message. The check of the key is one small paid request. In a terminal, `pi` uses the same key. Then replace the key, and sign out, also while Pi works. The session says why it stopped, and goes on after you sign in again.
 13. `pi -r` in a terminal does not list the app's sessions.
 
 If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up, then at `~/.pi/agent/bin/pi`.
@@ -59,6 +59,8 @@ These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted 
 
 ![Signing out of a provider that a session at work uses](docs/l2/providers.png)
 
+![After signing out during a run](docs/l2/signed-out.png)
+
 ## 2. Automated tests
 
 ```sh
@@ -74,7 +76,7 @@ This runs, in under a minute after the first build:
 - what pi-host adds (`crates/host/tests/persistence.rs`): a host killed mid-reply and restarted, a dialog left open by a dead host, a journal restored from a backup, deltas deleted after a turn, clients that read slowly or not at all, a leftover Pi, a clean stop, a Pi that hangs, and the login-shell environment;
 - `SessionClient` against a scripted host (`crates/session/src/client_tests.rs`): what is sent again after a lost connection, and what is not;
 - the whole path from the app's chat model to Fake Pi (`crates/host/tests/sessions.rs`): two sessions at once, a prompt sent while the host is away, a host killed mid-reply, a question answered from a second window, trust, Pi's queue (a message taken out of it, Stop, a Pi that dies), the model, thinking level, commands and pictures, a session whose Pi is missing, stop and delete, the live list, names, archiving, folders, a Pi that outlives its host, the umask, an app update that waits for a question or a command, and on macOS the launch agent;
-- connecting model providers with real Pi (`crates/host/tests/providers.rs`), against a stand-in for Anthropic and for the `security` tool of macOS: a key that is right, wrong, out of credit or cannot be checked, cancelling, a locked Keychain, sign-ins from the terminal and the environment, no key in any other file, and a chat with the new key.
+- connecting model providers with real Pi (`crates/host/tests/providers.rs`), against a stand-in for Anthropic and for the `security` tool of macOS: a key that is right, wrong, out of credit or cannot be checked, cancelling, a locked Keychain, sign-ins from the terminal and the environment, no key in any other file, a chat with the new key, and a run that loses its key halfway and goes on with the next.
 
 One more test uses the real Keychain of a Mac. It makes a Keychain of its own the default one while it runs, so it only runs when asked for:
 

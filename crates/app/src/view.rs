@@ -2,7 +2,9 @@
 //! of having one.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
@@ -11,8 +13,8 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    ApiFailure, Drafts, Host, Left, ListClient, ListUpdate, Reply, Room, SessionClient, Starter,
-    Update, When,
+    ApiFailure, Drafts, Host, Left, ListClient, ListUpdate, Purpose, Reply, Room, SessionClient,
+    Starter, Update, When, provider_name,
 };
 use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, Status, Workspace};
 
@@ -53,6 +55,8 @@ pub struct AppView {
     card: Option<QuestionCard>,
     /// Shown in place of the session.
     pub providers: Option<ProvidersScreen>,
+    /// When a provider was connected here, as Unix time in milliseconds.
+    connected: HashMap<String, u64>,
     pub rows: Rows,
 }
 
@@ -103,6 +107,7 @@ impl AppView {
             _list: None,
             card: None,
             providers: None,
+            connected: HashMap::new(),
             rows: Rows::new(),
         };
         view.start_host(window, cx);
@@ -163,6 +168,10 @@ impl AppView {
                 view.drafts.keep_only(|id| all.iter().any(|s| s == id));
                 view.host = HostState::Ready(host);
                 view.check_pi(window, cx);
+                // A session that has used a model is asked by its next message.
+                if sessions.iter().all(|s| s.provider.is_none()) {
+                    view.show_providers(Purpose::Check, window, cx);
+                }
                 match view.folder.clone() {
                     Some(folder) => view.open_folder(&folder, sessions, window, cx),
                     None => {
@@ -427,7 +436,9 @@ impl AppView {
     /// Shows a session. This must not make Pi start or do anything.
     pub fn open(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(host) = self.host() else { return };
-        self.providers = None;
+        if self.shown_providers().is_some() {
+            self.providers = None;
+        }
         let id = info.id.to_string();
         if self.current_session() == Some(&id) {
             return self.focus_prompt(window, cx);
@@ -477,10 +488,59 @@ impl AppView {
     }
 
     /// A provider was connected, so what the sessions said about it is old.
-    pub fn has_model(&mut self) {
+    pub fn has_connected(&mut self, provider: String) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_millis() as u64);
+        self.connected.insert(provider, now);
         if let Some(session) = &mut self.session {
             session.room.chat.needs_model = false;
+            session.room.find_model();
         }
+    }
+
+    /// The latest run ended because of a sign-in: why, and what helps.
+    fn trouble_strip(&self, session: &OpenSession, cx: &mut Context<Self>) -> Option<Div> {
+        let chat = &session.room.chat;
+        let trouble = chat.trouble.as_ref().filter(|_| !chat.is_working())?;
+        let connected = self.connected.get(&trouble.provider);
+        let row = h_flex()
+            .gap_3()
+            .p_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .text_sm();
+        let text = |text: String| div().flex_1().min_w_0().child(text);
+        if trouble.is_mended(connected.copied()) {
+            let name = provider_name(&trouble.provider);
+            return Some(
+                row.child(text(format!(
+                    "{name} is connected again. Pi had stopped before it was done."
+                )))
+                .child(
+                    Button::new("carry-on")
+                        .label("Continue")
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(session) = &mut this.session {
+                                session.room.carry_on();
+                                this.rows.show_the_end();
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        let provider = trouble.provider.clone();
+        Some(
+            row.child(text(trouble.text())).child(
+                Button::new("mend")
+                    .label(trouble.remedy())
+                    .primary()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_providers(Purpose::Mend(provider.clone()), window, cx);
+                    })),
+            ),
+        )
     }
 
     /// Lets go of the open session, once all that was sent has arrived: what
@@ -693,7 +753,7 @@ impl AppView {
         let no_model = self
             .session
             .as_ref()
-            .is_some_and(|s| s.room.chat.needs_model && self.providers.is_none());
+            .is_some_and(|s| s.room.chat.needs_model && self.shown_providers().is_none());
         v_flex()
             .children(failed.map(|why| {
                 row(why).child(
@@ -712,9 +772,9 @@ impl AppView {
                     Button::new("connect-model")
                         .label("Connect a model")
                         .primary()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.show_providers(window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_providers(Purpose::Start, window, cx);
+                        })),
                 )
             }))
             .children(self.problem.clone().map(|why| {
@@ -856,7 +916,7 @@ impl Render for AppView {
         let asking = asking.map(|a| self.render_asking(a, cx));
         let main = v_flex().flex_1().min_w_0().h_full();
         // What the sidebar asks is to be seen beside the providers too.
-        let main = match &self.providers {
+        let main = match self.shown_providers() {
             Some(screen) => main
                 .child(self.banners(cx))
                 .child(self.render_providers(screen, cx))
@@ -869,6 +929,7 @@ impl Render for AppView {
                 .children(trust)
                 .children(asking)
                 .children(question)
+                .children(session.and_then(|s| self.trouble_strip(s, cx)))
                 .children(session.map(|s| self.footer(s, cx))),
         };
         let sidebar = self.render_sidebar(cx);
@@ -890,7 +951,7 @@ impl Render for AppView {
                 }
             }))
             .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
-                if this.providers.is_none() {
+                if this.shown_providers().is_none() {
                     this.add_files(files.paths(), window, cx);
                 }
             }))

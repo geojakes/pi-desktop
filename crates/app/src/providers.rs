@@ -8,12 +8,10 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    Host, Intent, Providers, ProvidersClient, ProvidersUpdate, Step, about_key, confirmation,
-    describe, has_saved,
+    Host, Intent, Providers, ProvidersClient, ProvidersUpdate, Purpose, Step, about_key,
+    confirmation, describe, has_saved,
 };
-use pi_session_protocol::{
-    Provider, ProviderFrom, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
-};
+use pi_session_protocol::{Provider, ProviderFrom, ProviderState, ProvidersClientMessage};
 
 use crate::view::AppView;
 
@@ -33,7 +31,7 @@ pub struct ProvidersScreen {
 }
 
 impl ProvidersScreen {
-    fn new(host: Host, window: &mut Window, cx: &mut Context<AppView>) -> Self {
+    fn new(purpose: Purpose, host: Host, window: &mut Window, cx: &mut Context<AppView>) -> Self {
         let (tx, mut rx) = unbounded::<ProvidersUpdate>();
         let connect = cx.background_executor().spawn(async move {
             ProvidersClient::connect(&host, move |update| {
@@ -42,49 +40,43 @@ impl ProvidersScreen {
         });
         let updates = cx.spawn_in(window, async move |this, cx| {
             let connected = connect.await;
-            let shown = this.update_in(cx, |view, window, cx| {
-                let Some(screen) = &mut view.providers else {
-                    return;
-                };
-                match connected {
-                    Ok(client) => screen.client = Some(client),
-                    Err(e) => screen.apply(Err(e.to_string()), window, cx),
+            let shown = this.update_in(cx, |view, window, cx| match connected {
+                Ok(client) => {
+                    if let Some(screen) = &mut view.providers {
+                        screen.client = Some(client);
+                    }
                 }
-                cx.notify();
+                Err(e) => view.apply_providers(Err(e.to_string()), window, cx),
             });
             if shown.is_err() {
                 return;
             }
             while let Some(update) = rx.next().await {
                 let applied = this.update_in(cx, |view, window, cx| {
-                    if matches!(&update, Ok(ProvidersHostMessage::ConnectedMessage(_))) {
-                        view.has_model();
-                    }
-                    if let Some(screen) = &mut view.providers {
-                        screen.apply(update, window, cx);
-                    }
-                    cx.notify();
+                    view.apply_providers(update, window, cx);
                 });
                 if applied.is_err() {
                     break;
                 }
             }
         });
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
         Self {
-            providers: Providers::default(),
+            providers: Providers::new(purpose),
             client: None,
             key: None,
             show_all: false,
-            focus,
+            focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             _updates: updates,
         }
     }
 
-    fn apply(&mut self, update: ProvidersUpdate, window: &mut Window, cx: &mut Context<AppView>) {
-        self.providers.apply(update);
+    pub fn is_shown(&self) -> bool {
+        self.providers.is_shown()
+    }
+
+    /// Asks for the key when the host does.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
         let asked = match &self.providers.step {
             Some((_, Step::Ask { id, .. })) => Some(id.clone()),
             _ => None,
@@ -120,11 +112,55 @@ impl ProvidersScreen {
 }
 
 impl AppView {
-    pub fn show_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_providers(
+        &mut self,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.host() else { return };
         // The old one goes first: it has a connection.
         self.providers = None;
-        self.providers = Some(ProvidersScreen::new(host, window, cx));
+        let screen = ProvidersScreen::new(purpose, host, window, cx);
+        if screen.is_shown() {
+            screen.focus.focus(window, cx);
+        }
+        self.providers = Some(screen);
+        cx.notify();
+    }
+
+    /// The screen, unless it only checks something.
+    pub fn shown_providers(&self) -> Option<&ProvidersScreen> {
+        self.providers.as_ref().filter(|s| s.is_shown())
+    }
+
+    fn apply_providers(
+        &mut self,
+        update: ProvidersUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(screen) = &mut self.providers else {
+            return;
+        };
+        let was_shown = screen.is_shown();
+        let effect = screen.providers.apply(update);
+        screen.send(effect.send);
+        if screen.is_shown() && !was_shown {
+            screen.focus.focus(window, cx);
+        }
+        if effect.done {
+            if was_shown {
+                self.close_providers(window, cx);
+            } else {
+                self.providers = None;
+            }
+        } else if screen.is_shown() {
+            screen.follow(window, cx);
+        }
+        if let Some(provider) = effect.connected {
+            self.has_connected(provider);
+        }
         cx.notify();
     }
 
@@ -137,6 +173,7 @@ impl AppView {
     /// Escape: gives up one step, or the whole screen. False if it is not open.
     pub fn leave_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match &self.providers {
+            Some(screen) if !screen.is_shown() => return false,
             None => return false,
             Some(screen) if screen.providers.step.is_some() => self.cancel_step(window, cx),
             Some(_) => self.close_providers(window, cx),
@@ -191,12 +228,21 @@ impl AppView {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let providers = &screen.providers;
-        let (first, others) = providers.sorted();
+        let start = screen.providers.purpose == Purpose::Start;
+        let (first, others) = if start {
+            (providers.to_start(), Vec::new())
+        } else {
+            providers.sorted()
+        };
+        let show_all = match &screen.providers.purpose {
+            Purpose::Mend(id) if others.iter().any(|p| p.id == *id) => true,
+            _ => screen.show_all,
+        };
         let first = first
             .into_iter()
             .map(|p| self.render_provider(p, screen, cx));
         let first: Vec<_> = first.collect();
-        let others: Vec<_> = if screen.show_all {
+        let others: Vec<_> = if show_all {
             let others = others.into_iter();
             others
                 .map(|p| self.render_provider(p, screen, cx))
@@ -220,22 +266,26 @@ impl AppView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Model providers"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Pi in the terminal uses the same sign-ins."),
-                            ),
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                                if start {
+                                    "Connect a model to start"
+                                } else {
+                                    "Model providers"
+                                },
+                            ))
+                            .child(div().text_xs().text_color(muted).child(if start {
+                                "Pi needs a model from one of these companies."
+                            } else {
+                                "Pi in the terminal uses the same sign-ins."
+                            })),
                     )
-                    .child(Button::new("providers-done").label("Done").on_click(
-                        cx.listener(|this, _, window, cx| this.close_providers(window, cx)),
-                    )),
+                    .child(
+                        Button::new("providers-done")
+                            .label(if start { "Not now" } else { "Done" })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_providers(window, cx)),
+                            ),
+                    ),
             )
             .children(providers.problem.clone().map(|why| {
                 h_flex()
@@ -246,9 +296,16 @@ impl AppView {
                     .border_b_1()
                     .border_color(border)
                     .child(div().flex_1().min_w_0().child(why))
-                    .child(Button::new("providers-again").label("Try again").on_click(
-                        cx.listener(|this, _, window, cx| this.show_providers(window, cx)),
-                    ))
+                    .child(
+                        Button::new("providers-again")
+                            .label("Try again")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let purpose =
+                                    this.providers.as_ref().map(|s| s.providers.purpose.clone());
+                                let purpose = purpose.unwrap_or(Purpose::Browse);
+                                this.show_providers(purpose, window, cx);
+                            })),
+                    )
             }))
             .child(
                 v_flex()
@@ -264,7 +321,9 @@ impl AppView {
                     })
                     .children(first)
                     .when(providers.list.is_some(), |list| {
-                        let label = if screen.show_all {
+                        let label = if start {
+                            "All providers"
+                        } else if show_all {
                             "Fewer providers"
                         } else {
                             "More providers"
@@ -275,9 +334,10 @@ impl AppView {
                                     .label(label)
                                     .ghost()
                                     .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(screen) = &mut this.providers {
-                                            screen.show_all = !screen.show_all;
+                                            screen.show_all = !show_all;
+                                            screen.providers.purpose = Purpose::Browse;
                                         }
                                         cx.notify();
                                     })),
