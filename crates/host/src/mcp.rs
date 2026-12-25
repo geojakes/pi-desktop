@@ -25,7 +25,7 @@ use pi_session_wire::{Receiver, Sender};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::keychain::Keychain;
+use crate::keychain::{Deleted, Keychain};
 use crate::launch::Found;
 use crate::{process, trust};
 
@@ -259,8 +259,8 @@ impl Shared {
                 })?;
                 if !keys.is_empty() {
                     let projects = (pi.projects)();
-                    let is_done = pi.keychain.delete_unused(keys, &config, &projects, stop);
-                    if !is_done {
+                    let deleted = pi.keychain.delete_unused(keys, &config, &projects, stop);
+                    if deleted != Deleted::All {
                         left.push(
                             "its key is still in your Keychain: it could not be deleted. Pi \
                              Desktop tries again when you open this screen."

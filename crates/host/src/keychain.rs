@@ -25,8 +25,25 @@ pub struct Keychain {
     notes: PathBuf,
     /// The items whose server is being added.
     making: Mutex<HashSet<String>>,
-    /// Held by who deletes what is not used any more.
-    sweeping: Mutex<()>,
+    sweeping: Mutex<Sweeping>,
+}
+
+/// Whether somebody deletes what is not used any more.
+#[derive(Default)]
+struct Sweeping {
+    is_on: bool,
+    /// Asked for in the meantime.
+    again: bool,
+}
+
+/// What came of deleting items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    All,
+    /// One is left that should be gone.
+    NotAll,
+    /// The same, because the user did not unlock the Keychain.
+    NoAnswer,
 }
 
 /// What is known of an item. After it comes the `mcp.json` that the item is for.
@@ -147,7 +164,11 @@ impl Keychain {
 
     fn note(&self, account: &str, note: Note, config: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.notes)?;
-        std::fs::write(self.notes.join(account), note.text(config))
+        // Renamed into place, because a sweep can read it at this moment, and
+        // would take half a note for one of another file.
+        let new = self.notes.join(format!(".{account}.{}", random()?));
+        std::fs::write(&new, note.text(config))?;
+        std::fs::rename(new, self.notes.join(account))
     }
 
     /// Deletes the items for `config` that nothing uses any more, also because
@@ -156,28 +177,42 @@ impl Keychain {
     /// Keychain. `projects` are the folders whose servers may use them, too.
     pub fn sweep(&self, config: &Path, projects: &[PathBuf]) {
         // Another one that waits would only ask the user once more.
-        let Ok(_sweeping) = self.sweeping.try_lock() else {
-            return;
-        };
-        let noted = std::fs::read_dir(&self.notes).into_iter().flatten();
-        let accounts = noted
-            .flatten()
-            .map(|note| note.file_name().to_string_lossy().into_owned())
-            .filter(|account| is_name(account));
-        let accounts = accounts.collect();
-        self.delete_unused(accounts, config, projects, &AtomicBool::new(false));
+        {
+            let mut sweeping = locked(&self.sweeping);
+            if sweeping.is_on {
+                sweeping.again = true;
+                return;
+            }
+            sweeping.is_on = true;
+        }
+        loop {
+            let noted = std::fs::read_dir(&self.notes).into_iter().flatten();
+            let accounts = noted
+                .flatten()
+                .map(|note| note.file_name().to_string_lossy().into_owned())
+                .filter(|account| is_name(account));
+            let accounts = accounts.collect();
+            let deleted = self.delete_unused(accounts, config, projects, &AtomicBool::new(false));
+            let mut sweeping = locked(&self.sweeping);
+            let again = std::mem::take(&mut sweeping.again);
+            if !again || deleted == Deleted::NoAnswer {
+                sweeping.is_on = false;
+                return;
+            }
+        }
     }
 
-    /// Deletes those of these items that nothing uses. False if one is left
-    /// that should be gone.
+    /// Deletes those of these items that nothing uses.
     pub fn delete_unused(
         &self,
         accounts: Vec<String>,
         config: &Path,
         projects: &[PathBuf],
         stop: &AtomicBool,
-    ) -> bool {
-        let Some(tool) = &self.tool else { return true };
+    ) -> Deleted {
+        let Some(tool) = &self.tool else {
+            return Deleted::All;
+        };
         // Before the files are read: what is not here now is in `config` if its
         // server was added.
         let making = locked(&self.making).clone();
@@ -185,7 +220,7 @@ impl Keychain {
             // Only a file that says all.
             Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_ok() => Some(text),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            _ => return false,
+            _ => return Deleted::NotAll,
         };
         let uses = |text: &str, account: &str| text.contains(&format!("'{account}'"));
         // People move servers there.
@@ -197,11 +232,12 @@ impl Keychain {
                 }
             })
         };
-        let mut all_gone = true;
+        let mut result = Deleted::All;
         for account in accounts {
             let known = std::fs::read_to_string(self.notes.join(&account)).ok();
             let is_doubtful = known == Some(Note::Doubtful.text(config));
-            let is_ours = known.is_none_or(|k| is_doubtful || k == Note::Used.text(config));
+            let was_used = known.as_ref() == Some(&Note::Used.text(config));
+            let is_ours = known.is_none() || is_doubtful || was_used;
             if making.contains(&account) || !is_ours {
                 continue;
             }
@@ -220,16 +256,17 @@ impl Keychain {
                 let _ = std::fs::remove_file(self.notes.join(&account));
                 continue;
             }
-            if is_used.is_some() {
+            if is_used.is_some() && !was_used {
                 let _ = self.note(&account, Note::Used, config);
             }
-            all_gone &= deleted.is_none();
-            if matches!(deleted, Some(Err(_))) {
-                // Nobody answers. The next one would ask again.
-                break;
+            match deleted {
+                None => {}
+                Some(Ok(_)) => result = Deleted::NotAll,
+                // The next one would ask again.
+                Some(Err(_)) => return Deleted::NoAnswer,
             }
         }
-        all_gone
+        result
     }
 }
 
@@ -309,10 +346,30 @@ mod tests {
         }
         std::fs::write(&config, "{}").unwrap();
         let stop = AtomicBool::new(false);
-        assert!(!keychain.delete_unused(both.to_vec(), &config, &[], &stop));
+        let deleted = keychain.delete_unused(both.to_vec(), &config, &[], &stop);
+        assert_eq!(deleted, Deleted::NoAnswer);
         // The note says that the first one was tried.
         let notes = both.map(|a| std::fs::read_to_string(dir.join("notes").join(a)).unwrap());
         assert_eq!(notes, [Note::Used, Note::Doubtful].map(|n| n.text(&config)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nobody_reads_half_a_note() {
+        let dir = std::env::temp_dir().join(format!("pi-host-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keychain = Keychain::new(Some("/no/such".into()), dir.clone());
+        let config = Path::new("/a/mcp.json");
+        let write = || keychain.note("mcp.a.1", Note::Used, config).unwrap();
+        write();
+        std::thread::scope(|scope| {
+            let writers = [(); 2].map(|()| scope.spawn(|| (0..2000).for_each(|_| write())));
+            while !writers.iter().all(|w| w.is_finished()) {
+                let read = std::fs::read_to_string(dir.join("mcp.a.1")).unwrap();
+                assert_eq!(read, Note::Used.text(config));
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
