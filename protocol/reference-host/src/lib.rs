@@ -135,6 +135,8 @@ struct State {
     /// All messages that it has not answered, and whether Pi got an `abort`
     /// since.
     unanswered_messages: Vec<(String, bool)>,
+    /// The aborts that Pi has not answered, and since when.
+    unanswered_aborts: Vec<(String, Instant)>,
     /// Commands that Pi has not answered yet, by host id.
     /// With the text and `seq` of those that are prompts.
     unanswered: HashMap<String, Option<(String, u64)>>,
@@ -190,6 +192,7 @@ impl Host {
                 aborts: 0,
                 unanswered_message: None,
                 unanswered_messages: Vec::new(),
+                unanswered_aborts: Vec::new(),
                 unanswered: HashMap::new(),
                 aborting: false,
                 restart_after_stop: false,
@@ -324,6 +327,7 @@ impl Host {
             st.unanswered.clear();
             st.unanswered_message = None;
             st.unanswered_messages.clear();
+            st.unanswered_aborts.clear();
             st.aborting = false;
             if st.stopping {
                 st.stopping = false;
@@ -512,6 +516,7 @@ impl Host {
                 stop_again = stopped && (disposition == "started" || disposition == "queued");
             }
             if record["command"] == "abort" {
+                st.unanswered_aborts.retain(|(abort, _)| abort != id);
                 st.aborting = false;
             }
         }
@@ -533,6 +538,9 @@ impl Host {
                 let id = format!("host-{}", st.next_command);
                 st.next_command += 1;
                 if self.write_to_pi(&mut st, &json!({"id": id, "type": kind})) {
+                    if kind == "abort" {
+                        st.unanswered_aborts.push((id.clone(), Instant::now()));
+                    }
                     st.unanswered.insert(id, None);
                 }
             }
@@ -848,6 +856,16 @@ impl Host {
                 thread::sleep(Duration::from_millis(2));
                 st = self.lock();
             }
+            // Pi answers an abort when it has stopped.
+            let since = |st: &State| st.unanswered_aborts.last().map(|(_, at)| at.elapsed());
+            while is_message
+                && !withdrawn(&st)
+                && since(&st).is_some_and(|time| time < Duration::from_secs(30))
+            {
+                drop(st);
+                thread::sleep(Duration::from_millis(2));
+                st = self.lock();
+            }
             if withdrawn(&st) {
                 refuse("withdrawn", "Pi was stopped before it got this".into())
             } else if st.pi_stdin.is_none() || st.stopping {
@@ -877,6 +895,7 @@ impl Host {
                         st.unanswered_messages.push((id.clone(), false));
                     }
                     if kind == "abort" {
+                        st.unanswered_aborts.push((id.clone(), Instant::now()));
                         st.aborting = true;
                         for (_, stopped) in &mut st.unanswered_messages {
                             *stopped = true;

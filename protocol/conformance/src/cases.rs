@@ -169,6 +169,14 @@ pub const CASES: &[(&str, Case)] = &[
         "an_abort_takes_back_the_messages_that_wait",
         an_abort_takes_back_the_messages_that_wait,
     ),
+    (
+        "a_message_after_an_abort_waits_until_pi_has_stopped",
+        a_message_after_an_abort_waits_until_pi_has_stopped,
+    ),
+    (
+        "an_abort_that_waits_for_a_message_cancels_its_dialog",
+        an_abort_that_waits_for_a_message_cancels_its_dialog,
+    ),
     ("a_stop_does_not_start_pi", a_stop_does_not_start_pi),
     (
         "a_message_that_begins_after_the_abort_is_stopped",
@@ -1426,6 +1434,44 @@ fn an_abort_takes_back_the_messages_that_wait(h: &Harness) {
     let users =
         |m: &&Value| record_type(m) == "message_start" && m["record"]["message"]["role"] == "user";
     assert_eq!(seen.iter().filter(users).count(), 1);
+}
+
+/// Pi would stop it too, or leave it in its queue.
+fn a_message_after_an_abort_waits_until_pi_has_stopped(h: &Harness) {
+    let (_host, mut c, mut seen) = ask(h, &Launch::recording("dialog-abort"));
+    let prompt = json!({"type": "prompt", "message": "Where am I?"});
+    c.send(&json!({"command": {"type": "abort"}, "key": "k-2"}));
+    c.send(&json!({"command": prompt, "key": "k-3"}));
+    // An ack may overtake the records before it, so its number counts.
+    seen.extend(c.until(|m| m["record"]["command"] == "abort"));
+    let stopped = seen.last().unwrap()["seq"].clone();
+    let is_ack = |m: &Value| m["ack"]["key"] == "k-3";
+    if !seen.iter().any(is_ack) {
+        seen.extend(c.until(is_ack));
+    }
+    let ack = &seen.iter().find(|m| is_ack(m)).unwrap()["ack"];
+    assert!(ack["seq"].as_u64() >= stopped.as_u64(), "{ack}");
+}
+
+/// An extension's command answers only once its question has an answer.
+fn an_abort_that_waits_for_a_message_cancels_its_dialog(h: &Harness) {
+    let host = h.start(&Launch::recording("dialog-command"));
+    let (mut c, mut seen) = Client::join(&host.socket, "a");
+    ready(&mut c, &seen);
+    seen.clear();
+    let prompt = |text: &str| json!({"type": "prompt", "message": text});
+    c.command("k-1", prompt("What is in this folder?"), &mut seen);
+    seen.extend(c.until(|m| record_type(m) == "tool_execution_start"));
+    c.command("k-2", prompt("/ask"), &mut seen);
+    if dialog_ids(&seen).is_empty() {
+        seen.extend(c.until(|m| m.get("dialog").is_some()));
+    }
+    let id = dialog_ids(&seen).remove(0);
+    c.send(&json!({"command": {"type": "abort"}, "key": "k-3"}));
+    let seen = c.until(|m| m.get("dialogClosed").is_some());
+    assert_eq!(closed(&seen), [(id, "cancelled".into())]);
+    let ack = seen.iter().find(|m| m.get("ack").is_some());
+    assert_eq!(ack, None, "the abort waited for the dialog");
 }
 
 fn a_stop_does_not_start_pi(h: &Harness) {

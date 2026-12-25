@@ -173,6 +173,7 @@ struct Client {
 /// A command that Pi has not answered.
 struct Unanswered {
     kind: String,
+    sent: Instant,
     prompt: Option<SentPrompt>,
     /// Pi was told to stop after it got this message. If it still begins with
     /// it, it is told again.
@@ -183,6 +184,7 @@ impl Unanswered {
     fn new(kind: &str) -> Self {
         Self {
             kind: kind.into(),
+            sent: Instant::now(),
             prompt: None,
             stopped: false,
         }
@@ -929,10 +931,16 @@ impl Session {
         }
         if st.pi_ready() {
             if !st.outdated || st.works() {
-                let waits = MESSAGES.contains(&kind) || matches!(kind, "clear_queue" | "abort");
-                let since = st.unanswered_message.as_ref().filter(|_| waits);
-                let left = since.map(|(_, at)| ANSWER_WAIT.saturating_sub(at.elapsed()));
-                return match left.filter(|left| !left.is_zero()) {
+                let is_message = MESSAGES.contains(&kind);
+                let waits = is_message || matches!(kind, "clear_queue" | "abort");
+                let message = st.unanswered_message.as_ref().filter(|_| waits);
+                let message = message.map(|(_, sent)| ANSWER_WAIT.saturating_sub(sent.elapsed()));
+                // Pi answers an abort when it has stopped. It would stop a
+                // message that comes earlier too, or leave it in its queue.
+                let aborts = st.unanswered.values().filter(|c| c.kind == "abort");
+                let abort = aborts.map(|c| START_WAIT.saturating_sub(c.sent.elapsed()));
+                let left = message.into_iter().chain(abort.filter(|_| is_message));
+                return match left.max().filter(|left| !left.is_zero()) {
                     Some(left) => Step::Wait(left),
                     None => Step::Deliver,
                 };
