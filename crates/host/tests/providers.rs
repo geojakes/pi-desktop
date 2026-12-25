@@ -847,8 +847,13 @@ fn an_account_signs_in_with_a_code() {
         desk.terminal_says("print-bearer-token", "github-copilot")
             .contains("secret-copilot")
     );
+    let saved = &desk.auth()["github-copilot"]["availableModelIds"];
+    assert_eq!(saved, &json!(["gpt-5.3-codex"]));
+    // Without extensions: Pi 1.10.0 reads its models a second time in the
+    // background for an extension that adds a provider, as its own for llama.cpp
+    // does, and lists the models of every account until that is done.
     let models = Command::new(desk.dir.join("pi"))
-        .arg("--list-models")
+        .args(["-ne", "--list-models"])
         .output()
         .unwrap();
     let models = String::from_utf8_lossy(&models.stdout).into_owned();
