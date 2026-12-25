@@ -27,8 +27,13 @@ use serde_json::{Value, json};
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Has Pi's calls to `https://host/path` go to `/host/path` of the stand-in,
-/// so that nothing here reaches a real provider.
+/// so that nothing here reaches a real provider. With the file `hurry`, the 15
+/// minutes for a sign-in are over at once.
 const REDIRECT: &str = r#"
+import { existsSync } from "node:fs";
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) =>
+    timeout(ms === 15 * 60_000 && existsSync(`${process.env.HOME}/../hurry`) ? 1_500 : ms);
 let real = globalThis.fetch;
 const redirected = (what, options) => {
     const url = new URL(what instanceof Request ? what.url : what);
@@ -709,6 +714,12 @@ fn an_account_signs_in_through_the_browser() {
         assert!(problem && text.contains(why), "{text}");
         assert!(!text.contains("secret"), "{text}");
     }
+    std::fs::write(desk.dir.join("hurry"), "").unwrap();
+    screen.begin(Intent::SignIn);
+    let (text, problem) = screen.finish();
+    assert!(problem && text.contains("took too long"), "{text}");
+    std::fs::remove_file(desk.dir.join("hurry")).unwrap();
+    wait_until("the port is free", || TcpStream::connect(CALLBACK).is_err());
     let other = TcpListener::bind(CALLBACK).unwrap();
     let message = screen.shown.want("openai", Intent::SignIn);
     assert_eq!(message, None);
@@ -973,6 +984,33 @@ fn a_run_that_loses_its_sign_in_goes_on_after_the_next() {
     let trouble = talk.room.chat.trouble.as_ref().unwrap();
     assert_eq!(trouble.remedy(), "Replace key");
     assert!(trouble.text().contains("invalid x-api-key"));
+}
+
+#[test]
+fn signing_out_leaves_a_run_with_another_provider_alone() {
+    let desk = Desk::new(true);
+    let file = desk.dir.join("agent/models.json");
+    let mut models: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let other = json!({"baseUrl": models["providers"]["anthropic"]["baseUrl"], "apiKey": "good-other",
+        "api": "anthropic-messages", "models": [{"id": "m", "contextWindow": 200_000, "maxTokens": 8000}]});
+    models["providers"]["other"] = other;
+    std::fs::write(file, models.to_string()).unwrap();
+    let settings = json!({"defaultProvider": "other", "defaultModel": "m"});
+    std::fs::write(desk.dir.join("agent/settings.json"), settings.to_string()).unwrap();
+
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    let mut talk = Talk::new(&desk, &host);
+    talk.say("use a tool");
+    talk.until("the tool", |r| shows(r, "Running"));
+    let provider = host.sessions().unwrap()[0].provider.clone();
+    assert_eq!(provider.as_deref(), Some("other"));
+    assert_eq!(screen.sign_out().0, "Signed out of Anthropic.");
+    assert!(talk.room.chat.is_working(), "signed out during the run");
+    talk.until("the reply", |r| shows(r, "Hi from the stand-in."));
+    assert!(shows(&talk.room, "the tool ran"));
+    assert_eq!(talk.room.chat.trouble, None);
 }
 
 /// A window that was opened later has only the session and the host.
