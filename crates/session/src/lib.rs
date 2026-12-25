@@ -9,6 +9,7 @@
 //! - [`Room`] is the two together, with the rules for what the user has sent.
 //!   [`Left`] holds the sessions that they have gone away from.
 //! - [`Providers`] is what a window shows of the model providers.
+//! - [`Finder`] finds the files that they mention with `@`.
 //! - [`Drafts`] keeps what they have not sent.
 //!
 //! No UI code, so all of it is tested against pi-host and Fake Pi.
@@ -22,6 +23,7 @@ mod drafts;
 mod events;
 mod host;
 mod list;
+mod mentions;
 mod message;
 mod providers;
 mod room;
@@ -36,6 +38,7 @@ pub use drafts::Drafts;
 pub use events::{AssistantEvent, Event};
 pub use host::{ApiFailure, Host, Starter};
 pub use list::{Group, ListClient, ListUpdate, ago, groups};
+pub use mentions::{Finder, Mention, mention};
 pub use message::{Message, Picture, When};
 pub use providers::{
     Confirmation, Effect, Intent, Note, Page, Providers, ProvidersClient, ProvidersUpdate, Purpose,

@@ -5683,6 +5683,7 @@ version = "0.1.0"
 dependencies = [
  "fake-pi",
  "host-conformance",
+ "ignore",
  "nix",
  "pi-session",
  "pi-session-protocol",

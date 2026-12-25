@@ -11,6 +11,7 @@ name = "pi-host"
 path = "src/main.rs"
 
 [dependencies]
+ignore = "0.4.35"
 nix = { version = "0.32", features = ["fs", "poll", "process", "resource", "signal", "user"] }
 pi-session-protocol = { path = "../../protocol/rust" }
 pi-session-wire = { path = "../wire" }

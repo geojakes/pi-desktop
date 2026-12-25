@@ -29,7 +29,7 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 7. While Pi works, type a message and press Enter: Pi reads it after the current tool. With Option+Enter it waits until Pi is done. Both show above the prompt box, and the cross takes one back.
 8. Press Esc, or Stop. Pi stops, and what it had not read is in the box again, as you wrote it.
 9. Paste a screenshot, or drop files on the window. Pictures go along with the message. Of other files, the path goes into the text.
-10. Type `/` for your skills, prompt templates and extension commands. Choose the model and the thinking level below the box.
+10. Type `/` for your skills, prompt templates and extension commands, and `@` for the files of the folder. Choose the model and the thinking level below the box.
 11. Leave a half-written message, switch sessions or quit, and come back. It is still there.
 12. Without any sign-in for Pi, the app opens with "Connect a model to start". Otherwise, choose "Model providers" at the bottom left, connect one with an API key, and send a message. The check of the key is one small paid request. In a terminal, `pi` uses the same key. Then replace the key, and sign out, also while Pi works. The session says why it stopped, and goes on after you sign in again.
     With a ChatGPT or GitHub Copilot plan, or another account, use the button that names it. The browser opens for ChatGPT and comes back by itself. For GitHub Copilot, the app shows a code to enter there.
@@ -46,7 +46,7 @@ rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
-**What it does not do yet:** complete file names after `@`. Anthropic takes an API key only: it does not allow other apps to offer the sign-in with a Claude plan.
+**Signing in to Anthropic.** Anthropic takes an API key only: it does not allow other apps to offer the sign-in with a Claude plan.
 
 These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran.
 
@@ -63,6 +63,8 @@ These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted 
 ![After signing out during a run](docs/l2/signed-out.png)
 
 ![Signing in to GitHub Copilot with a code](docs/l2/code.png)
+
+![Finding a file in a folder of 50,000](docs/l2/files.png)
 
 ## 2. Automated tests
 

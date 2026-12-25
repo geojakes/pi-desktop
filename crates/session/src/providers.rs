@@ -518,12 +518,12 @@ pub fn describe(provider: &Provider) -> String {
         (_, Some(ProviderFrom::Key), _) => "Connected with an API key".into(),
         (_, Some(ProviderFrom::Account), _) => "Signed in with an account".into(),
         (_, Some(ProviderFrom::Environment), Some(variable)) => {
-            format!("Connected from your environment ({variable}). It can't be changed here.")
+            format!("Connected from your environment ({variable}), outside of Pi Desktop")
         }
         (_, Some(ProviderFrom::Environment), None) => {
-            "Connected from your environment. It can't be changed here.".into()
+            "Connected from your environment, outside of Pi Desktop".into()
         }
-        _ => "Connected from Pi's own settings. It can't be changed here.".into(),
+        _ => "Connected from Pi's own settings, outside of Pi Desktop".into(),
     }
 }
 

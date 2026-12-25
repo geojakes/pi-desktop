@@ -933,6 +933,41 @@
         }
       }
     },
+    "FindFiles": {
+      "description": "The body of `POST /sessions/{id}/files`, which looks for files in the session's folder. The answer is FoundFiles.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "A part of the path, in any case. With an empty one, the files at the top come first.",
+          "type": "string"
+        }
+      }
+    },
+    "FoundFiles": {
+      "description": "Files and folders, without `.git` and what Git ignores.",
+      "type": "object",
+      "required": [
+        "files"
+      ],
+      "properties": {
+        "files": {
+          "description": "Paths from the session's folder with `/` between the names, the best fit first, and not more than a user would look through. A folder ends with `/`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "partial": {
+          "description": "The folder has more in it than the host looks at.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
     "ApiError": {
       "description": "The body of every answer of the session API with a status of 400 or more.",
       "type": "object",

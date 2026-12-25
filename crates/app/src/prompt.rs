@@ -11,7 +11,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use pi_session::{Message, Model, Picture, When};
+use pi_session::{Finder, Mention, Message, Model, Picture, When, mention};
 use serde_json::json;
 
 use crate::open::OpenSession;
@@ -38,6 +38,7 @@ pub struct PromptBox {
     /// What the user has to know about what they wrote.
     pub hint: Option<String>,
     list: List,
+    finder: Finder,
     chosen: usize,
     scroll: ScrollHandle,
     _changes: Subscription,
@@ -51,9 +52,9 @@ struct Attached {
 /// The list above the box.
 #[derive(Default)]
 enum List {
-    /// Slash commands, while the user types the name of one.
+    /// Slash commands or files, while the user types the name of one.
     #[default]
-    Commands,
+    Typing,
     /// Not until the text changes.
     Closed,
     Models {
@@ -77,6 +78,7 @@ enum Pick {
     Command(String),
     Model(Model),
     Level(String),
+    File(String),
 }
 
 impl PromptBox {
@@ -99,7 +101,7 @@ impl PromptBox {
             move |this, _, event: &InputEvent, window, cx| match event {
                 // With Shift, the box has just begun a new line.
                 InputEvent::PressEnter { shift: false, .. } => this.send(When::Soon, window, cx),
-                InputEvent::Change => this.prompt_changed(&id, cx),
+                InputEvent::Change => this.prompt_changed(&id, window, cx),
                 _ => {}
             },
         );
@@ -109,6 +111,7 @@ impl PromptBox {
             reading: 0,
             hint: None,
             list: List::default(),
+            finder: Finder::default(),
             chosen: 0,
             scroll: ScrollHandle::new(),
             _changes: changes,
@@ -179,6 +182,12 @@ impl PromptBox {
         (!name.contains(char::is_whitespace) && !name.contains('/')).then(|| name.to_lowercase())
     }
 
+    /// The file name that the user is typing.
+    fn typed_mention(&self, cx: &App) -> Option<Mention> {
+        let input = self.input.read(cx);
+        Mention::at(&input.value(), input.cursor())
+    }
+
     fn close_list(&mut self) {
         self.list = List::Closed;
         self.chosen = 0;
@@ -195,8 +204,10 @@ impl OpenSession {
         };
         let rows: Vec<Row> = match &self.prompt.list {
             List::Closed => return None,
-            List::Commands => {
-                let typed = self.prompt.typed_command(cx)?;
+            List::Typing => {
+                let Some(typed) = self.prompt.typed_command(cx) else {
+                    return self.found_files(cx);
+                };
                 let commands = c.commands.iter().flatten();
                 let mut fitting: Vec<_> = commands.filter(|c| fits(&typed, &[&c.name])).collect();
                 // Those that begin like it come first.
@@ -240,14 +251,35 @@ impl OpenSession {
         };
         // Nothing fits, so this is no command: the user writes a path.
         let nothing = rows.is_empty() && c.commands.is_some();
-        (!nothing || !matches!(self.prompt.list, List::Commands)).then_some(rows)
+        (!nothing || !matches!(self.prompt.list, List::Typing)).then_some(rows)
+    }
+
+    /// Files that fit what is typed. No list if there are none: "@" can be
+    /// something else.
+    fn found_files(&self, cx: &App) -> Option<Vec<Row>> {
+        let mention = self.prompt.typed_mention(cx)?;
+        let Some(files) = self.prompt.finder.files(&mention.typed) else {
+            return Some(Vec::new());
+        };
+        let row = |path: String| {
+            let end = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+            Row {
+                label: path[end..].to_owned(),
+                detail: path[..end].to_owned(),
+                current: false,
+                pick: Pick::File(path),
+            }
+        };
+        let rows: Vec<_> = files.into_iter().map(row).collect();
+        (!rows.is_empty()).then_some(rows)
     }
 
     /// The list is Pi's to tell, and Pi has not yet.
-    fn list_is_loading(&self) -> bool {
+    fn list_is_loading(&self, cx: &App) -> bool {
         let c = &self.room.chat.controls;
         match self.prompt.list {
-            List::Commands => c.commands.is_none(),
+            List::Typing if self.prompt.typed_command(cx).is_none() => true,
+            List::Typing => c.commands.is_none(),
             List::Models { .. } => c.models.is_none(),
             List::Levels => c.levels.is_none(),
             List::Closed => false,
@@ -257,7 +289,7 @@ impl OpenSession {
     /// Asks Pi for what the list shows.
     fn fill_list(&mut self, cx: &App) {
         match &self.prompt.list {
-            List::Commands if self.prompt.typed_command(cx).is_some() => {
+            List::Typing if self.prompt.typed_command(cx).is_some() => {
                 self.room.ask("get_commands")
             }
             List::Models { .. } => self.room.ask("get_available_models"),
@@ -268,16 +300,46 @@ impl OpenSession {
 }
 
 impl AppView {
-    fn prompt_changed(&mut self, session: &str, cx: &mut Context<Self>) {
+    fn prompt_changed(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(session) else {
             return;
         };
         session.prompt.hint = None;
         session.prompt.chosen = 0;
-        session.prompt.list = List::Commands;
+        session.prompt.list = List::Typing;
         session.fill_list(cx);
         session.save(cx);
+        let id = session.room.id.clone();
+        self.find_files(&id, window, cx);
         cx.notify();
+    }
+
+    /// Asks the host for the files that fit what the user types.
+    fn find_files(&mut self, session: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host();
+        let (Some(host), Some(session)) = (host, self.session_mut(session)) else {
+            return;
+        };
+        let Some(mention) = session.prompt.typed_mention(cx) else {
+            session.prompt.finder.forget();
+            return;
+        };
+        let Some(text) = session.prompt.finder.want(&mention.typed) else {
+            return;
+        };
+        let id = session.room.id.clone();
+        let asked = (id.clone(), text.clone());
+        self.in_background(
+            move || host.find_files(&asked.0, &asked.1),
+            move |view, found, window, cx| {
+                if let Some(session) = view.session_mut(&id) {
+                    session.prompt.finder.found(text, found.ok());
+                    view.find_files(&id, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn send(&mut self, when: When, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,8 +399,10 @@ impl AppView {
         };
         let chosen = session.prompt.chosen.min(rows.len().saturating_sub(1));
         let Some(row) = rows.get(chosen).cloned() else {
-            // Enter in an empty list of models does nothing.
-            return !matches!(session.prompt.list, List::Commands);
+            // Enter in an empty list of models does nothing. Nor does it send
+            // half a file name while the host looks for it.
+            return !matches!(session.prompt.list, List::Typing)
+                || session.prompt.typed_mention(cx).is_some();
         };
         let typed = session.prompt.typed_command(cx);
         if let Pick::Command(name) = &row.pick
@@ -346,6 +410,15 @@ impl AppView {
             && typed == Some(name.to_lowercase())
         {
             // All of it is there already.
+            return false;
+        }
+        if let Pick::File(path) = &row.pick
+            && !tab
+            && session
+                .prompt
+                .typed_mention(cx)
+                .is_some_and(|m| m.typed == *path)
+        {
             return false;
         }
         self.pick(row.pick, window, cx);
@@ -363,7 +436,20 @@ impl AppView {
                     input.focus(window, cx);
                 });
                 let id = session.room.id.clone();
-                self.prompt_changed(&id, cx);
+                self.prompt_changed(&id, window, cx);
+                return;
+            }
+            Pick::File(path) => {
+                let Some(typed) = session.prompt.typed_mention(cx) else {
+                    return;
+                };
+                session.prompt.input.update(cx, |input, cx| {
+                    input.set_selections(vec![(typed.range, false)], cx);
+                    input.replace(mention(&path), window, cx);
+                    input.focus(window, cx);
+                });
+                let id = session.room.id.clone();
+                self.prompt_changed(&id, window, cx);
                 return;
             }
             Pick::Model(m) => session
@@ -633,8 +719,15 @@ impl AppView {
         let rows = session.rows(cx)?;
         let prompt = &session.prompt;
         let theme = cx.theme().clone();
-        let note = if session.list_is_loading() {
-            Some("Asking Pi…")
+        let is_files = matches!(rows.first(), Some(row) if matches!(row.pick, Pick::File(_)));
+        let note = if is_files {
+            let partial = prompt.finder.is_partial();
+            partial.then_some("This folder is very large, so some files cannot be found here.")
+        } else if session.list_is_loading(cx) {
+            Some(match (&prompt.list, prompt.typed_command(cx)) {
+                (List::Typing, None) => "Looking for files…",
+                _ => "Asking Pi…",
+            })
         } else if rows.is_empty() {
             Some("Nothing fits.")
         } else {

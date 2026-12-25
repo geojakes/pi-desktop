@@ -193,6 +193,9 @@ impl Api {
                 manager.remove_folder(&body)?;
                 ok(200, &serde_json::json!({}))
             }
+            ("POST", ["sessions", id, "files"]) => {
+                ok(200, &manager.find_files(id, &parse(request)?)?)
+            }
             ("POST", ["sessions", id, "stop"]) => ok(200, &manager.stop(id)?),
             ("DELETE", ["sessions", id]) => {
                 manager.delete(id)?;
