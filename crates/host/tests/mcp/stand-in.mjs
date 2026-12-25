@@ -124,7 +124,11 @@ function model({ messages }, res) {
   const [, tool, args] = /^use (\w+) (.*)$/s.exec(text(last)) ?? [];
   const all = /^use all (.*)$/s.exec(text(last))?.[1];
   const call = ([name, args], index) => ({ index, id: `m${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
+  const done = messages.filter((m) => m.role === "tool").length;
+  const list = messages.map((m) => /^one by one (.*)$/s.exec(text(m))?.[1]).find(Boolean);
+  const next = list && JSON.parse(list)[done];
   const delta =
+    next ? { tool_calls: [call(next, done)] } :
     all ? { tool_calls: JSON.parse(all).map(call) } :
     last.role === "tool"
       ? { content: `It said: ${text(last)}` }

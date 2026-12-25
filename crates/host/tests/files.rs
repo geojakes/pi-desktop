@@ -87,9 +87,13 @@ fn a_write_tells_what_it_changed() {
 
 /// Has Pi make these calls in one message, and returns what their cards say.
 fn all(desk: &Desk, calls: serde_json::Value) -> Vec<(ToolStatus, Option<FileChange>)> {
+    steps(desk, &format!("use all {calls}"))
+}
+
+fn steps(desk: &Desk, prompt: &str) -> Vec<(ToolStatus, Option<FileChange>)> {
     let host = desk.host();
     let mut talk = Talk::new(desk, &host);
-    talk.says(&format!("use all {calls}"), "It said");
+    talk.says(prompt, "It said");
     let items = talk.room.chat.transcript.items.iter();
     let steps = items.filter_map(|item| match item {
         TranscriptItem::Tool { status, change, .. } => Some((*status, change.clone())),
@@ -149,6 +153,53 @@ fn a_write_does_not_guess_what_was_there() {
     use ChangeKind::{Created, Edited, Replaced};
     let expected = [Edited, Replaced, Created, Edited, Replaced];
     assert_eq!(kinds(&steps), expected.map(Some));
+}
+
+/// Each step of a run finds the text that the step before it left.
+#[test]
+fn writes_one_by_one_each_show_what_they_replaced() {
+    let desk = Desk::new();
+    let extension = "export default (pi: any) => pi.on('tool_call', (e: any) => {\
+                     if (e.input.content === 'no\\n') return { block: true, reason: 'no' };\
+                     if (e.input.content === '4\\n') e.input.content = 'four\\n'; });";
+    std::fs::create_dir_all(desk.dir.join("agent/extensions")).unwrap();
+    std::fs::write(desk.dir.join("agent/extensions/x.ts"), extension).unwrap();
+    let write = |content: &str| json!(["write", {"path": "n", "content": content}]);
+    let edit = json!(["edit", {"path": "n", "oldText": "3", "newText": "4"}]);
+    let calls = json!([
+        write("1\n"),
+        write("2\n"),
+        write("no\n"),
+        write("3\n"),
+        edit,
+        write("5\n"),
+        write("4\n")
+    ]);
+    let steps = steps(&desk, &format!("one by one {calls}"));
+    let shown: Vec<_> = steps
+        .iter()
+        .map(|(_, change)| {
+            let change = change.as_ref()?;
+            let patch = change.patch(None);
+            let lines = patch.lines().skip(3).collect::<Vec<_>>().join(" ");
+            Some((change.kind, lines))
+        })
+        .collect();
+    let edited = |lines: &str| Some((ChangeKind::Edited, lines.to_owned()));
+    assert_eq!(
+        shown,
+        [
+            Some((ChangeKind::Created, "+1".into())),
+            edited("-1 +2"),
+            None,
+            edited("-2 +3"),
+            edited("-3 +4"),
+            edited("-4 +5"),
+            // Another extension has changed what is written.
+            Some((ChangeKind::Replaced, "+4".into())),
+        ]
+    );
+    assert_eq!(steps[2].0, ToolStatus::Failed);
 }
 
 /// The guard sees a call first, and other extensions can change what it does.
