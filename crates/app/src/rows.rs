@@ -261,6 +261,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_answer_grows_on_the_screen_while_it_streams(cx: &mut TestAppContext) {
+        let blocks = vec![AssistantBlock::Text("Because.".into())];
+        let streaming = true;
+        let (view, cx) = open(vec![TranscriptItem::Assistant { blocks, streaming }], cx);
+        let height = |cx: &mut VisualTestContext| {
+            // Heights that were only guessed are not told.
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let drawn = view.read_with(cx, |v, _| v.rows.list.bounds_for_item(0));
+            drawn.unwrap().size.height
+        };
+        let before = height(cx);
+        let delta = serde_json::json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "text_delta", "contentIndex": 0, "delta": "\n\nAnd also.".repeat(5)}});
+        view.update(cx, |v, cx| {
+            v.transcript.apply(&delta.into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            height(cx) > before * 3.,
+            "{:?}, before {before:?}",
+            height(cx)
+        );
+    }
+
+    #[gpui::test]
     fn stays_at_the_end_until_the_user_scrolls_up(cx: &mut TestAppContext) {
         let items = (0..100).map(|_| answer("Because.")).collect();
         let (view, cx) = open(items, cx);

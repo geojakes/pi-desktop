@@ -192,6 +192,8 @@ mod tests {
             }
             done.store(true, Relaxed);
         });
+        // The writer may be at work. After this it has nothing left to write.
+        drafts.flush();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

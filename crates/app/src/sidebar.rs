@@ -259,7 +259,7 @@ impl AppView {
         let now = now.map_or(0, |d| d.as_millis() as u64);
         let (state, color) = match session.status {
             _ if session.archived => (ago(session.updated_at, now), theme.muted_foreground),
-            _ if session.needs_input => ("Needs your answer".into(), theme.warning),
+            _ if session.needs_input => ("Needs you".into(), theme.warning),
             Status::Working => ("Working…".into(), theme.info),
             Status::Failed => ("Pi does not run".into(), theme.danger),
             _ => (ago(session.updated_at, now), theme.muted_foreground),
