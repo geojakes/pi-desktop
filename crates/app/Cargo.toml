@@ -16,6 +16,8 @@ pi-session-protocol = { path = "../../protocol/rust" }
 gpui-kit = { version = "1.0.0", features = ["syntect"] }
 futures = "0.3"
 pi-session-wire = { path = "../wire" }
+pi-update = { path = "../update" }
+semver = "1"
 nix = { version = "0.32", features = ["fs", "signal"] }
 serde_json.workspace = true
 base64 = "0.22"

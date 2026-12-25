@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pi_session_protocol::{
@@ -53,6 +54,8 @@ impl Starter {
 pub struct Host {
     socket: PathBuf,
     starter: Option<Arc<Starter>>,
+    /// It is of another build, and stays while a session is busy.
+    outdated: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -61,6 +64,7 @@ impl Host {
         Self {
             socket: socket.into(),
             starter: None,
+            outdated: Arc::default(),
         }
     }
 
@@ -70,6 +74,7 @@ impl Host {
         let mut host = Self {
             socket: PathBuf::new(),
             starter: Some(Arc::new(starter)),
+            outdated: Arc::default(),
         };
         host.socket = host.run_starter(false)?;
         Ok(host)
@@ -87,6 +92,7 @@ impl Host {
         #[derive(Deserialize)]
         struct Started {
             socket: PathBuf,
+            outdated: bool,
         }
         let Some(s) = &self.starter else {
             return Ok(self.socket.clone());
@@ -106,7 +112,12 @@ impl Host {
             .output()
             .map_err(|e| ApiFailure::Unreachable(format!("{}: {e}", s.pi_host.display())))?;
         match serde_json::from_slice::<Started>(&out.stdout) {
-            Ok(started) if out.status.success() => Ok(started.socket),
+            Ok(started) if out.status.success() => {
+                if !any_build {
+                    self.outdated.store(started.outdated, Ordering::Relaxed);
+                }
+                Ok(started.socket)
+            }
             _ => {
                 let said = String::from_utf8_lossy(&out.stderr);
                 Err(ApiFailure::Unreachable(said.trim().to_owned()))
@@ -114,8 +125,14 @@ impl Host {
         }
     }
 
+    /// Whether the host was busy the last time that it was to be replaced by
+    /// the one of this build.
+    pub fn is_outdated(&self) -> bool {
+        self.outdated.load(Ordering::Relaxed)
+    }
+
     /// Replaces a host of another build, if it is not busy.
-    pub(crate) fn update(&self) -> Result<(), ApiFailure> {
+    pub fn update(&self) -> Result<(), ApiFailure> {
         self.run_starter(false).map(|_| ())
     }
 

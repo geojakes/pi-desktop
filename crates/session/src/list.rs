@@ -295,7 +295,7 @@ mod tests {
             }
         });
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"socket\": \"{}\"}}'\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"socket\": \"{}\", \"outdated\": false}}'\n",
             calls.display(),
             socket.display()
         );

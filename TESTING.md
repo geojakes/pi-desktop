@@ -109,6 +109,12 @@ cargo test -p pi-host --test providers -- --ignored
 
 And one has a real launch agent of its own for a moment, to see that the host does not come back after the app is deleted: `cargo test -p pi-host --test sessions -- --ignored`.
 
+`crates/update/tests/update.rs` goes from the signed note to the installed app with a web server on this computer: downloads that are changed, cut off or missing, other signatures, older versions, "Later", and updates turned off. On a Mac the apps in it are signed ad hoc. That an app of another Apple team is refused is not tested, because that takes certificates.
+
+`scripts/update-smoke.sh` has the real app update itself from a web server on this computer and start again, on Linux and on a Mac in CI.
+
+`scripts/test-previous-host.sh` builds the pi-host of the release before, and has this version of the app use it while a session works, and replace it afterwards.
+
 `scripts/app-smoke.sh` starts the real app with Fake Pi, quits it and starts it again, and checks that its session and pi-host outlive it, and that a crash is noted. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.

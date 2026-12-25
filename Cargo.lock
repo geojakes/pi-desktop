@@ -5698,6 +5698,8 @@ dependencies = [
  "pi-session",
  "pi-session-protocol",
  "pi-session-wire",
+ "pi-update",
+ "semver",
  "serde_json",
  "two-face",
 ]
@@ -5755,6 +5757,18 @@ dependencies = [
  "httparse",
  "nix",
  "tungstenite",
+]
+
+[[package]]
+name = "pi-update"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

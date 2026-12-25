@@ -30,6 +30,7 @@ use crate::review::ReviewScreen;
 use crate::rows::Rows;
 use crate::sidebar::{self, Asking, Fork, Sidebar};
 use crate::transcript::{is_shown, render_item, render_message};
+use crate::updates::UpdatesView;
 
 const NO_MODEL: &str = "Pi has no model that it can use yet. Connect a provider, then send your \
                         message again.";
@@ -51,8 +52,9 @@ pub struct AppView {
     pi: Option<PiCheck>,
     /// The last run of the app ended in a crash.
     crashed: bool,
+    pub updates: UpdatesView,
     /// Why the last thing the user asked for did not work.
-    problem: Option<String>,
+    pub problem: Option<String>,
     /// A session that is being made.
     making: bool,
     trust: Option<TrustQuestion>,
@@ -110,6 +112,7 @@ impl AppView {
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
+        let starter_home = starter.home.clone();
         let mut view = Self {
             starter,
             folder,
@@ -118,6 +121,7 @@ impl AppView {
             host: HostState::Starting,
             pi: None,
             crashed,
+            updates: UpdatesView::new(&starter_home),
             problem: None,
             making: false,
             trust: None,
@@ -134,6 +138,7 @@ impl AppView {
             rows: Rows::new(),
         };
         view.start_host(window, cx);
+        view.watch_for_updates(window, cx);
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.look_at_sign_ins(true, window, cx);
@@ -146,7 +151,11 @@ impl AppView {
             let minute = std::time::Duration::from_secs(60);
             loop {
                 cx.background_executor().timer(minute).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let gone = this.update(cx, |view, cx| {
+                    view.replace_old_host(cx);
+                    cx.notify();
+                });
+                if gone.is_err() {
                     break;
                 }
             }
@@ -244,6 +253,20 @@ impl AppView {
             HostState::Ready(host) => Some(host.clone()),
             _ => None,
         }
+    }
+
+    /// After an update, the host of the version before goes on until no
+    /// session is busy.
+    fn replace_old_host(&self, cx: &Context<Self>) {
+        let Some(host) = self.host().filter(Host::is_outdated) else {
+            return;
+        };
+        let replace = async move {
+            if let Err(e) = host.update() {
+                pi_session_wire::log!("pi-desktop: the background process was not replaced: {e}");
+            }
+        };
+        cx.background_executor().spawn(replace).detach();
     }
 
     /// Finds out whether there is a Pi that the host can run.
@@ -926,6 +949,7 @@ impl AppView {
 
     /// Problems that the user can do something about.
     fn banners(&self, cx: &mut Context<Self>) -> Div {
+        let update = self.update_banner(cx);
         let theme = cx.theme();
         let row = |text: String| {
             h_flex()
@@ -988,6 +1012,7 @@ impl AppView {
                         })),
                 )
             }))
+            .children(update)
             .children(self.problem.clone().map(|why| {
                 row(why).child(
                     Button::new("dismiss")
@@ -1189,19 +1214,30 @@ impl Render for AppView {
     }
 }
 
+/// What a program of the system prints.
+fn ask(program: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new(program).args(args).output();
+    let out = out.map(|out| out.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&out).trim().to_owned()
+}
+
+/// Such as `15.6`, on macOS.
+pub fn system_version() -> String {
+    if cfg!(target_os = "macos") {
+        ask("/usr/bin/sw_vers", &["-productVersion"])
+    } else {
+        ask("uname", &["-r"])
+    }
+}
+
 /// The name and version of the system, and the kind of processor.
 fn system() -> String {
-    let ask = |program: &str, args: &[&str]| {
-        let out = std::process::Command::new(program).args(args).output();
-        let out = out.map(|out| out.stdout).unwrap_or_default();
-        String::from_utf8_lossy(&out).trim().to_owned()
-    };
     let name = if cfg!(target_os = "macos") {
-        format!("macOS {}", ask("/usr/bin/sw_vers", &["-productVersion"]))
+        "macOS"
     } else {
-        ask("uname", &["-sr"])
+        "Linux"
     };
-    format!("{name}, {}", std::env::consts::ARCH)
+    format!("{name} {}, {}", system_version(), std::env::consts::ARCH)
 }
 
 /// The sessions that are not archived, the latest first.

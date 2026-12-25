@@ -4,6 +4,7 @@ use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::*;
 
 use crate::about;
+use crate::settings;
 use crate::view::AppView;
 
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
@@ -13,6 +14,7 @@ actions!(
     [
         About,
         AddFolder,
+        CheckForUpdates,
         CloseWindow,
         CopyDiagnostics,
         Help,
@@ -21,6 +23,7 @@ actions!(
         Minimize,
         NewSession,
         Quit,
+        Settings,
         ReportProblem,
         ShowAll,
         ShowLogs,
@@ -33,6 +36,7 @@ pub fn init(window: AnyWindowHandle, view: &Entity<AppView>, cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewSession, None),
         KeyBinding::new("cmd-o", AddFolder, None),
+        KeyBinding::new("cmd-,", Settings, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-h", Hide, None),
@@ -47,6 +51,8 @@ pub fn init(window: AnyWindowHandle, view: &Entity<AppView>, cx: &mut App) {
             KeyBinding::new("ctrl-w", CloseWindow, None),
             KeyBinding::new("f1", About, None),
             KeyBinding::new("f2", CopyDiagnostics, None),
+            KeyBinding::new("f3", CheckForUpdates, None),
+            KeyBinding::new("ctrl-,", Settings, None),
         ]);
     }
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -82,11 +88,18 @@ pub fn init(window: AnyWindowHandle, view: &Entity<AppView>, cx: &mut App) {
     });
     let copy = on(view, AppView::copy_diagnostics);
     let show = on(view, |view, _, cx| view.show_logs(cx));
+    let check = on(view, |view, window, cx| {
+        window.activate_window();
+        view.check_for_updates(true, window, cx);
+    });
+    let settings_view = view.downgrade();
     let about_view = view.downgrade();
     cx.on_action(move |_: &NewSession, cx| new_session(cx));
     cx.on_action(move |_: &AddFolder, cx| add_folder(cx));
     cx.on_action(move |_: &CopyDiagnostics, cx| copy(cx));
     cx.on_action(move |_: &ShowLogs, cx| show(cx));
+    cx.on_action(move |_: &CheckForUpdates, cx| check(cx));
+    cx.on_action(move |_: &Settings, cx| settings::show(settings_view.clone(), cx));
     cx.on_action(move |_: &About, cx| {
         let known = about_view.read_with(cx, |view, _| (view.pi_version(), view.host()));
         let (pi, host) = known.unwrap_or_default();
@@ -107,6 +120,9 @@ fn menus() -> [Menu; 5] {
     [
         Menu::new("Pi Desktop").items([
             MenuItem::action("About Pi Desktop", About),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", Settings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
