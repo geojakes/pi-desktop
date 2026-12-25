@@ -51,6 +51,9 @@ impl Drawn {
     }
 
     pub fn render(&self, window: &Window, cx: &App) -> Option<Div> {
+        if self.change.is_empty() {
+            return None;
+        }
         let state = self.state.read(cx);
         let file = state.files().first().filter(|f| f.has_changes())?;
         let theme = cx.theme();

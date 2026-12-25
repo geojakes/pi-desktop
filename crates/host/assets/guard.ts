@@ -39,7 +39,9 @@ function target(path: string, cwd: string): string {
 /** The text that is there now, `undefined` for no file, `null` if it is no text or too long for a patch. */
 async function before(file: string): Promise<string | null | undefined> {
   try {
-    if ((await stat(file)).size > MOST_BYTES) return null;
+    const there = await stat(file);
+    // A pipe or a device can keep its reader waiting for ever.
+    if (!there.isFile() || there.size > MOST_BYTES) return null;
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(file));
     return text.includes("\0") ? null : text;
   } catch (error) {
@@ -51,32 +53,48 @@ export default function (pi: ExtensionAPI) {
   const explain = (ctx: { ui: { notify(message: string, level: "warning"): void } }, what: string) =>
     ctx.ui.notify(`${what} was blocked: this session is managed by Pi Desktop. Start or fork sessions from the app.`, "warning");
 
+  // An extension can bring its own, which may write to another computer.
+  const isPisOwn = (tool: string) => pi.getAllTools().find((t) => t.name === tool)?.sourceInfo.source === "builtin";
+
   pi.on("ui_prompt_end", (_event, ctx) => {
     ctx.ui.setStatus("pi-host:dialogs", "closed");
   });
 
-  const overwritten = new Map<string, string | null | undefined>();
+  // By the id of the call: what it means to do, and the text that it writes over.
+  type Change = { file: string; path: unknown; content?: unknown; old: string | null | undefined };
+  const changes = new Map<string, Change>();
   pi.on("tool_call", async (event, ctx) => {
-    if (!isToolCallEventType("write", event) || typeof event.input.path !== "string") return;
+    if (event.toolName !== "write" && event.toolName !== "edit") return;
+    const { path, content } = event.input as { path?: unknown; content?: unknown };
+    if (typeof path !== "string") return;
     try {
-      overwritten.set(event.toolCallId, await before(target(event.input.path, ctx.cwd)));
+      const file = target(path, ctx.cwd);
+      // Pi asks about all calls of a message before it runs them. After another change nobody knows the old text.
+      const isFirst = ![...changes.values()].some((change) => change.file === file);
+      const change: Change = { file, path, content, old: null };
+      changes.set(event.toolCallId, change);
+      if (isFirst && isToolCallEventType("write", event) && isPisOwn("write")) change.old = await before(file);
     } catch {
       // Not a path. An error here would block the tool, so Pi's own error comes.
     }
   });
   pi.on("tool_result", (event) => {
-    if (event.toolName !== "write" || !overwritten.has(event.toolCallId)) return;
-    const old = overwritten.get(event.toolCallId);
-    overwritten.delete(event.toolCallId);
-    // Another extension's own `write` may say something of its own.
-    if (event.isError || event.details !== undefined) return;
-    if (old === undefined) return { details: { created: true } };
+    const change = changes.get(event.toolCallId);
+    if (event.toolName !== "write" || !change || event.isError || event.details !== undefined) return;
     const { path, content } = event.input;
+    // Another extension can have changed the call after this one saw it.
+    if (path !== change.path || content !== change.content) return;
+    const { old } = change;
+    if (old === undefined) return { details: { created: true } };
     if (old === null || typeof path !== "string" || typeof content !== "string") return;
     if (content.length > MOST_BYTES || lines(old) + lines(content) > MOST_LINES) return;
     return { details: { patch: generateUnifiedPatch(path, old, content) } };
   });
-  pi.on("agent_settled", () => overwritten.clear());
+  // Also after a call that was not allowed.
+  pi.on("tool_execution_end", (event) => {
+    changes.delete(event.toolCallId);
+  });
+  pi.on("agent_settled", () => changes.clear());
 
   pi.on("session_before_switch", async (event, ctx) => {
     explain(ctx, event.reason === "new" ? "Starting a new session here" : "Switching to another session here");

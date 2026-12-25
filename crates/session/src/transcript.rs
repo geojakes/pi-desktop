@@ -221,7 +221,7 @@ impl Transcript {
                         *status = if *is_error {
                             ToolStatus::Failed
                         } else {
-                            *change = planned.and_then(|c| c.done(tool_name, result));
+                            *change = FileChange::done(planned, tool_name, result);
                             ToolStatus::Done
                         };
                         true

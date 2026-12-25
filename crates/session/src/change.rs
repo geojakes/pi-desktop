@@ -40,8 +40,8 @@ impl FileChange {
             "edit" => {
                 let mut hunks = String::new();
                 let mut line = 1;
-                for edit in args["edits"].as_array()? {
-                    let (old, new) = (edit["oldText"].as_str()?, edit["newText"].as_str()?);
+                for (old, new) in edits(args)? {
+                    let (old, new) = (&*old, &*new);
                     hunks += &hunk(line, old, new);
                     // One line further, so that they stay apart.
                     line += 1 + old.lines().count().max(new.lines().count());
@@ -57,19 +57,25 @@ impl FileChange {
         })
     }
 
-    /// What the call has changed, from its result.
-    pub(crate) fn done(self, tool: &str, result: &Value) -> Option<Self> {
+    /// What the call has changed, from its result. A call can have worked
+    /// though the arguments did not tell what it `planned`.
+    pub(crate) fn done(planned: Option<Self>, tool: &str, result: &Value) -> Option<Self> {
         let details = &result["details"];
-        let patch = details["patch"].as_str();
-        let (kind, hunks) = match tool {
-            _ if patch.is_some() => (ChangeKind::Edited, without_names(patch?).to_owned()),
-            "write" if details["created"] == true => (ChangeKind::Created, self.hunks),
-            "write" => (ChangeKind::Replaced, self.hunks),
+        if let Some(patch) = details["patch"].as_str() {
+            let path = planned.map(|p| p.path).or_else(|| named(patch))?;
+            return matches!(tool, "write" | "edit").then(|| Self {
+                path,
+                kind: ChangeKind::Edited,
+                hunks: without_names(patch).to_owned(),
+            });
+        }
+        let kind = match tool {
+            "write" if details["created"] == true => ChangeKind::Created,
+            "write" => ChangeKind::Replaced,
             // An `edit` of another extension.
             _ => return None,
         };
-        let path = self.path;
-        Some(Self { path, kind, hunks })
+        Some(Self { kind, ..planned? })
     }
 
     /// It holds all of the file, and not what is new in it.
@@ -149,6 +155,29 @@ fn hunk(line: usize, old: &str, new: &str) -> String {
     hunk
 }
 
+/// The old and new texts of an `edit`, in each of the shapes that Pi accepts:
+/// a list, a list written as text, a single one, and one beside the path.
+fn edits(args: &Value) -> Option<Vec<(String, String)>> {
+    let read = |edit: &Value| {
+        let text = |key: &str| edit[key].as_str().map(str::to_owned);
+        Some((text("oldText")?, text("newText")?))
+    };
+    let written = args["edits"].as_str();
+    let written = written.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let mut edits = match written.as_ref().unwrap_or(&args["edits"]) {
+        Value::Array(list) => list.iter().map(read).collect::<Option<Vec<_>>>()?,
+        one => read(one).into_iter().collect(),
+    };
+    edits.extend(read(args));
+    (!edits.is_empty()).then_some(edits)
+}
+
+/// The path at the head of a patch from Pi.
+fn named(patch: &str) -> Option<String> {
+    let name = patch.lines().find_map(|l| l.strip_prefix("+++ "))?;
+    Some(name.to_owned())
+}
+
 /// From the first part on.
 fn without_names(patch: &str) -> &str {
     match patch.find("\n@@ ") {
@@ -181,19 +210,44 @@ mod tests {
         let args = json!({"path": "a", "content": "one\n\ntwo"});
         let plan = || FileChange::planned("write", &args).unwrap();
         let body = "@@ -0,0 +1,3 @@\n+one\n+\n+two\n";
-        let created = plan().done("write", &json!({"details": {"created": true}}));
+        let done = |tool, result: &Value| FileChange::done(Some(plan()), tool, result);
+        let created = done("write", &json!({"details": {"created": true}}));
         let patch = format!("--- /dev/null\n+++ b/a\n{body}");
         assert_eq!(created.unwrap().patch(None), patch);
-        let unknown = plan().done("write", &json!({"content": []})).unwrap();
+        let unknown = done("write", &json!({"content": []})).unwrap();
         assert_eq!(unknown.kind, ChangeKind::Replaced);
         let details =
             json!({"details": {"patch": "--- a\n+++ a\n@@ -1,1 +1,1 @@\n---- x\n+@@ y\n"}});
-        let edited = plan().done("write", &details).unwrap();
+        let edited = done("write", &details).unwrap();
         assert_eq!(edited.hunks, "@@ -1,1 +1,1 @@\n---- x\n+@@ y\n");
         assert_eq!(edited.len(), 2);
         let same = json!({"details": {"patch": "--- a\n+++ a\n"}});
-        assert!(plan().done("write", &same).unwrap().is_empty());
-        assert_eq!(plan().done("edit", &json!({})), None);
+        assert!(done("write", &same).unwrap().is_empty());
+        assert_eq!(done("edit", &json!({})), None);
+    }
+
+    #[test]
+    fn an_edit_can_come_in_every_shape_that_pi_accepts() {
+        let one = json!({"oldText": "a", "newText": "b"});
+        let list = json!([one]);
+        for args in [
+            json!({"path": "f", "edits": list}),
+            json!({"path": "f", "edits": list.to_string()}),
+            json!({"path": "f", "edits": one}),
+            json!({"path": "f", "edits": one.to_string()}),
+            json!({"path": "f", "oldText": "a", "newText": "b"}),
+            json!({"path": "f", "edits": [], "oldText": "a", "newText": "b"}),
+        ] {
+            let plan = FileChange::planned("edit", &args).unwrap();
+            assert_eq!(plan.hunks, "@@ -1,1 +1,1 @@\n-a\n+b\n", "{args}");
+        }
+        assert_eq!(FileChange::planned("edit", &json!({"path": "f"})), None);
+        // Whatever the arguments were, the result tells.
+        let details = json!({"details": {"patch": "--- a b\n+++ a b\n@@ -1,1 +1,1 @@\n-a\n+b\n"}});
+        let done = FileChange::done(None, "edit", &details).unwrap();
+        assert_eq!((&*done.path, done.len()), ("a b", 2));
+        assert_eq!(FileChange::done(None, "bash", &details), None);
+        assert_eq!(FileChange::done(None, "write", &json!({})), None);
     }
 
     #[test]

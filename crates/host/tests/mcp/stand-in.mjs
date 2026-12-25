@@ -122,7 +122,10 @@ function model({ messages }, res) {
   const name = /greet with (\w+)/.exec(text(last))?.[1];
   const code = `return await tools.mcp__${name}__greet({})`;
   const [, tool, args] = /^use (\w+) (.*)$/s.exec(text(last)) ?? [];
+  const all = /^use all (.*)$/s.exec(text(last))?.[1];
+  const call = ([name, args], index) => ({ index, id: `m${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
   const delta =
+    all ? { tool_calls: JSON.parse(all).map(call) } :
     last.role === "tool"
       ? { content: `It said: ${text(last)}` }
       : tool
