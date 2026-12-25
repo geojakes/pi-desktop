@@ -5,7 +5,8 @@
 //! line, everybody on this computer could read the server's command.
 //! A project's own servers are only listed.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use nix::unistd::Pid;
 use pi_session_protocol::{
@@ -31,6 +32,10 @@ const LIST_LIMIT: Duration = Duration::from_secs(200);
 const SIGN_IN_LIMIT_S: u64 = 900;
 /// How often to look whether Pi in the terminal has changed something.
 const WATCH: Duration = Duration::from_secs(1);
+/// Pi holds the lock of its sign-ins for moments only.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// A lock this old was left behind by a Pi that died.
+const LOCK_LEFT: Duration = Duration::from_secs(30);
 
 pub struct Mcp {
     /// An empty folder, so that no project's servers are started.
@@ -103,8 +108,8 @@ impl Mcp {
         let changed = Arc::new(changed);
         let lister = shared.clone();
         let tell = changed.clone();
-        // Not waited for: a list that is being made goes on to its end, so
-        // that Pi stops the servers that it has started.
+        // Not waited for: a list that is being made goes on to its end after
+        // the client has gone, so that Pi stops the servers itself.
         thread::spawn(move || lister.keep_list(&trusted, &*tell));
 
         let result = loop {
@@ -187,7 +192,8 @@ impl Shared {
                 Asks::SignInMcpServerMessage(_) | Asks::SignOutMcpServerMessage(_)
             );
             let result = shared.act(message, &stop);
-            if edits && result.is_ok() {
+            // Also after a problem: a server can be gone while its sign-in is not.
+            if edits {
                 changed();
             }
             let answer = match &result {
@@ -213,13 +219,12 @@ impl Shared {
             Asks::AddMcpServerMessage(m) => add(&pi.config(), &m.add),
             Asks::RemoveMcpServerMessage(m) => {
                 let name = &m.remove.name;
-                // Pi would keep it, and use it for the next server of that name.
-                if pi.signed_in(name) {
-                    pi.mcp(&["logout", name], stop, |_| {})?;
-                }
                 edit(&pi.config(), |servers| {
                     let gone = servers.shift_remove(&**name);
                     gone.map(|_| ()).ok_or_else(|| no_such(name))
+                })?;
+                pi.forget(name).map_err(|why| {
+                    format!("{name} is removed, but Pi still has its sign-in: {why}")
                 })
             }
             Asks::TurnMcpServerMessage(m) => edit(&pi.config(), |servers| {
@@ -236,22 +241,27 @@ impl Shared {
             }),
             Asks::SignInMcpServerMessage(m) => {
                 let limit = SIGN_IN_LIMIT_S.to_string();
-                let args = ["login", &*m.sign_in.name, "--timeout", &limit];
+                let args = ["login", "--timeout", &limit, "--", &*m.sign_in.name];
                 pi.mcp(&args, stop, |line| {
                     if line.starts_with("https://") || line.starts_with("http://") {
                         self.send(&json!({"progress": {"url": line}}).to_string());
                     }
                 })
             }
-            Asks::SignOutMcpServerMessage(m) => pi.mcp(&["logout", &m.sign_out.name], stop, |_| {}),
+            Asks::SignOutMcpServerMessage(m) => {
+                pi.mcp(&["logout", "--", &m.sign_out.name], stop, |_| {})
+            }
             Asks::ListMcpServersMessage(_) | Asks::CancelMcpMessage(_) => Ok(()),
         }
     }
 
-    /// Sends the list when it is asked for, and when `mcp.json` changes.
+    /// Sends the list when it is asked for, and when `mcp.json` changes: first
+    /// the servers as they are set up, and then how they are. A server can take
+    /// minutes to answer. A change during that time starts this again.
     fn keep_list(&self, trusted: &impl Fn(&Path) -> Option<bool>, changed: &impl Fn()) {
+        let config = self.pi.config();
         let mut asked = false;
-        let mut seen = file_state(&self.pi.config());
+        let mut seen = file_state(&config);
         loop {
             let mut wanted = self.wanted();
             while !wanted.list && !wanted.closed {
@@ -260,7 +270,7 @@ impl Shared {
                     .wait_timeout(wanted, WATCH)
                     .unwrap_or_else(|e| e.into_inner());
                 wanted = back;
-                if asked && file_state(&self.pi.config()) != seen {
+                if asked && file_state(&config) != seen {
                     break;
                 }
             }
@@ -273,7 +283,7 @@ impl Shared {
             asked = true;
             let project = wanted.project.clone();
             drop(wanted);
-            seen = file_state(&self.pi.config());
+            seen = file_state(&config);
             if by_others {
                 changed();
             }
@@ -281,11 +291,16 @@ impl Shared {
             let project =
                 project.filter(|p| trusted(p).unwrap_or_else(|| trust::pi_trusts(p, env)));
             let ours = project.map(|p| project_servers(&p)).unwrap_or_default();
-            let servers = self.pi.servers();
-            if servers.iter().any(|s| s.state == McpServerState::Checking) {
-                self.send(&list(&servers, &ours, &[]));
+            // With a mistake in the file, only Pi's answer says anything.
+            if seen.is_none() || read_json(&config).is_ok() {
+                self.send(&list(&self.pi.servers(), &ours, &[]));
             }
-            match self.pi.look() {
+            let outdated = || self.wanted().list || file_state(&config) != seen;
+            let looked = self.pi.look(outdated);
+            if outdated() {
+                continue;
+            }
+            match looked {
                 Ok((servers, problems)) => self.send(&list(&servers, &ours, &problems)),
                 Err(why) => self.send(&failed(None, &why)),
             }
@@ -310,25 +325,27 @@ impl Pi {
     /// The servers as they are set up. This starts nothing.
     fn servers(&self) -> Vec<McpServer> {
         let mut servers = configured(&self.config(), McpServerState::Checking);
+        let signed_in = self.signed_in();
         for server in &mut servers {
-            server.signed_in = self.signed_in(&server.name);
+            server.signed_in = signed_in.contains(&*server.name);
         }
         servers
     }
 
-    /// Has Pi connect to all servers. Returns also what is wrong with the
-    /// file.
-    fn look(&self) -> Result<(Vec<McpServer>, Vec<String>), String> {
+    /// Has Pi connect to all servers, until this is `outdated`. Returns also
+    /// what is wrong with the file.
+    fn look(&self, outdated: impl Fn() -> bool) -> Result<(Vec<McpServer>, Vec<String>), String> {
         let mut cmd = self.command();
         cmd.args(["list", "--json"]).stderr(Stdio::null());
         // Not successful if any server is not.
-        let out = process::run(&mut cmd, LIST_LIMIT)?.stdout;
+        let out = process::run_unless(&mut cmd, LIST_LIMIT, outdated)?.stdout;
         let report: Value = serde_json::from_str(&out)
             .map_err(|_| "Pi did not say how the MCP servers are.".to_owned())?;
         let strings = |list: &Value| -> Vec<String> {
             let list = list.as_array().into_iter().flatten();
             list.filter_map(Value::as_str).map(str::to_owned).collect()
         };
+        let signed_in = self.signed_in();
         let servers = report["servers"].as_array().into_iter().flatten();
         let servers = servers.filter_map(|s| {
             let name = s["name"].as_str()?;
@@ -344,19 +361,61 @@ impl Pi {
                 tools: strings(&s["tools"]),
                 error: s["error"].as_str().map(str::to_owned),
                 from_project: false,
-                signed_in: self.signed_in(name),
+                signed_in: signed_in.contains(name),
             })
         });
         Ok((servers.collect(), strings(&report["errors"])))
     }
 
-    /// Whether Pi keeps a sign-in for this server, by the name that Pi's
-    /// `mcpNamespace` gives it. The URL behind that does not matter here.
-    fn signed_in(&self, name: &str) -> bool {
-        let start = format!("mcp__{}|", name.replace('-', "_"));
-        let saved = read_json(&self.agent.join("mcp-auth.json")).unwrap_or_default();
-        let mut saved = saved.as_object().into_iter().flatten();
-        saved.any(|(key, state)| key.starts_with(&start) && !state["tokens"].is_null())
+    fn sign_ins(&self) -> PathBuf {
+        self.agent.join("mcp-auth.json")
+    }
+
+    /// The servers that use a sign-in and have one, by Pi's `usesOAuth` and
+    /// `storeKeys`. Pi can sign out of these only.
+    fn signed_in(&self) -> HashSet<String> {
+        let config = read_json(&self.config()).unwrap_or_default();
+        let saved = read_json(&self.sign_ins()).unwrap_or_default();
+        let servers = config["mcpServers"].as_object().into_iter().flatten();
+        let has_one = servers.filter(|(name, server)| {
+            let mut headers = server["headers"].as_object().into_iter().flatten();
+            let has_key = headers.any(|(h, _)| h.eq_ignore_ascii_case("authorization"));
+            let url = server["url"].as_str().and_then(|u| url::Url::parse(u).ok());
+            let Some(url) = url.filter(|_| !has_key && server["auth"].is_null()) else {
+                return false;
+            };
+            // Older Pis saved it by the address alone.
+            let state = saved
+                .get(format!("{}{url}", saved_as(name)))
+                .or_else(|| saved.get(url.as_str()));
+            state.is_some_and(|s| !s["tokens"].is_null())
+        });
+        has_one.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Deletes the sign-ins of a server that is gone, for every address that it
+    /// has had. Pi would keep them. `pi mcp logout` works only for a server that
+    /// is still there, and only for its present address.
+    fn forget(&self, name: &str) -> Result<(), String> {
+        let path = self.sign_ins();
+        let text = |e: std::io::Error| format!("{}: {e}", path.display());
+        // Pi locks the file itself, not a link to it.
+        let file = match path.canonicalize() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            file => file.map_err(text)?,
+        };
+        let _lock = PiLock::take(&file).map_err(text)?;
+        let mut saved = read_json(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+        let Some(all) = saved.as_object_mut() else {
+            return Ok(());
+        };
+        let before = all.len();
+        all.retain(|key, _| !key.starts_with(&saved_as(name)));
+        if all.len() == before {
+            return Ok(());
+        }
+        let left = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+        replace(&file, format!("{left}\n").as_bytes()).map_err(text)
     }
 
     /// Runs `pi mcp` with these arguments. `said` gets each line of its
@@ -405,6 +464,46 @@ impl Pi {
                 _ => Err(problems),
             }
         })
+    }
+}
+
+/// How the names of a server's sign-ins begin in `mcp-auth.json`. The address
+/// follows.
+fn saved_as(name: &str) -> String {
+    format!("mcp__{}|", name.replace('-', "_"))
+}
+
+/// The lock that Pi takes before it changes one of its files: a folder beside
+/// it.
+struct PiLock(PathBuf);
+
+impl PiLock {
+    fn take(file: &Path) -> std::io::Result<Self> {
+        let mut lock = file.as_os_str().to_owned();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match std::fs::create_dir(&lock) {
+                Ok(()) => return Ok(Self(lock)),
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+                Err(e) if Instant::now() > deadline => return Err(e),
+                Err(_) => {}
+            }
+            let taken = lock.metadata().and_then(|m| m.modified()).ok();
+            let age = taken.and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|age| age > LOCK_LEFT) {
+                let _ = std::fs::remove_dir(&lock);
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+impl Drop for PiLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
@@ -489,6 +588,9 @@ fn add(config: &Path, new: &NewMcpServer) -> Result<(), String> {
     if name.is_empty() || !name.chars().all(allowed) {
         return Err("A name has only letters, digits, - and _ in it.".into());
     }
+    if name.starts_with('-') {
+        return Err("A name can't begin with -.".into());
+    }
     let server = match (&new.url, &new.command) {
         (Some(url), None) if url.starts_with("https://") || url.starts_with("http://") => {
             json!({ "url": url })
@@ -528,7 +630,7 @@ fn edit(
     let shown = path.display();
     let old = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{shown}: {e}")),
     };
     let mut config = match &old {
@@ -556,7 +658,8 @@ fn edit(
 fn replace(path: &Path, text: &[u8]) -> std::io::Result<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;
-    let new = folder.join(format!(".mcp.json.{}", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let new = folder.join(format!(".{name}.{}", std::process::id()));
     // From a host that died with the same process id.
     let _ = std::fs::remove_file(&new);
     let write = || {
@@ -644,7 +747,7 @@ mod tests {
             assert!(add(&config, &serde_json::from_value(bad).unwrap()).is_err());
         }
         // Pi has one name for these two.
-        for name in ["my_docs", "my-docs", "", "my docs", "a/b"] {
+        for name in ["my_docs", "my-docs", "", "my docs", "a/b", "-x"] {
             assert!(add(&config, &new(name)).is_err(), "{name}");
         }
         assert_eq!(fs::read_to_string(&config).unwrap(), before);
@@ -653,6 +756,29 @@ mod tests {
             assert!(add(&config, &new("a")).is_err());
             assert_eq!(fs::read_to_string(&config).unwrap(), odd);
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_of_pi_is_waited_for_unless_it_was_left_behind() {
+        let dir = folder("lock");
+        let (file, lock) = (dir.join("a.json"), dir.join("a.json.lock"));
+        let theirs = PiLock::take(&file).unwrap();
+        let ours = thread::spawn({
+            let file = file.clone();
+            move || PiLock::take(&file).map(|_| Instant::now())
+        });
+        thread::sleep(Duration::from_millis(200));
+        let freed = Instant::now();
+        drop(theirs);
+        assert!(ours.join().unwrap().unwrap() >= freed);
+        assert!(!lock.exists());
+
+        fs::create_dir(&lock).unwrap();
+        assert!(PiLock::take(&file).is_err(), "somebody holds it");
+        let old = SystemTime::now() - LOCK_LEFT - Duration::from_secs(1);
+        fs::File::open(&lock).unwrap().set_modified(old).unwrap();
+        drop(PiLock::take(&file).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 

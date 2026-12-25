@@ -144,6 +144,16 @@ pub struct Finished {
 /// output counts only up to its exit: a background process that it leaves
 /// may hold the pipe open.
 pub fn run(cmd: &mut Command, limit: Duration) -> Result<Finished, String> {
+    run_unless(cmd, limit, || false)
+}
+
+/// Like [`run`], but kills the program, with all that it has started, as soon
+/// as `needless` says so.
+pub fn run_unless(
+    cmd: &mut Command,
+    limit: Duration,
+    needless: impl Fn() -> bool,
+) -> Result<Finished, String> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     // SAFETY: setsid is async-signal-safe. Without a session of its own, an
     // interactive shell would fight over the terminal pi-host runs in.
@@ -178,7 +188,9 @@ pub fn run(cmd: &mut Command, limit: Duration) -> Result<Finished, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline && !needless() => {
+                thread::sleep(Duration::from_millis(10));
+            }
             _ => {
                 kill_tree(pid);
                 let _ = child.wait();

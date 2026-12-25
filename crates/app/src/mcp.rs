@@ -23,6 +23,8 @@ pub struct McpScreen {
     form: Option<Form>,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
+    /// Its items are the servers.
+    scroll: ScrollHandle,
     _updates: Task<()>,
 }
 
@@ -38,6 +40,16 @@ impl McpScreen {
     fn send(&mut self, message: Option<McpClientMessage>) {
         if let (Some(message), Some(client)) = (message, &mut self.client) {
             client.send(&message);
+        }
+    }
+
+    /// A question or a page below its server can be out of sight.
+    fn scroll_to_step(&self) {
+        let mut list = self.servers.list.iter().flatten();
+        if let Some((name, _)) = &self.servers.step
+            && let Some(row) = list.position(|s| *s.name == **name)
+        {
+            self.scroll.scroll_to_item(row);
         }
     }
 }
@@ -83,6 +95,7 @@ impl AppView {
             form: None,
             focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             _updates: updates,
         };
         screen.focus.focus(window, cx);
@@ -104,6 +117,9 @@ impl AppView {
         let Some(screen) = &mut self.mcp else { return };
         let was_busy = screen.servers.step.is_some();
         screen.servers.apply(update);
+        if let Some((_, McpStep::Browser(_))) = screen.servers.step {
+            screen.scroll_to_step();
+        }
         if was_busy && screen.servers.step.is_none() {
             let done = matches!(&screen.servers.note, Some((_, note)) if !note.is_problem);
             if done && screen.form.is_some() {
@@ -158,6 +174,7 @@ impl AppView {
         let message = screen.servers.want(name, intent);
         screen.send(message);
         if let Some((_, McpStep::Confirm(_))) = screen.servers.step {
+            screen.scroll_to_step();
             // Return answers no.
             screen.cancel_focus.focus(window, cx);
         }
@@ -289,14 +306,8 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&screen.scroll)
                     .px_4()
-                    .children(note.map(|(_, note)| {
-                        div()
-                            .py_3()
-                            .text_sm()
-                            .when(note.is_problem, |d| d.text_color(danger))
-                            .child(note.text.clone())
-                    }))
                     .when(
                         servers.list.is_none() && servers.problem.is_none(),
                         |list| {
@@ -314,7 +325,26 @@ impl AppView {
                              your issue tracker or your documents.",
                         ))
                     })
-                    .children(rows)
+                    .children(rows),
+            )
+            // Not in the list: with many servers, nobody would see it there. It
+            // takes the room that it needs. If a command is even longer, the
+            // buttons come after all of it.
+            .child(
+                v_flex()
+                    .id("mcp-form")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .border_t_1()
+                    .border_color(border)
+                    .children(note.map(|(_, note)| {
+                        div()
+                            .py_3()
+                            .text_sm()
+                            .when(note.is_problem, |d| d.text_color(danger))
+                            .child(note.text.clone())
+                    }))
                     .children(screen.form.as_ref().map(|form| {
                         let busy = servers.step.is_some();
                         v_flex()

@@ -134,6 +134,18 @@ impl Desk {
         mine.filter(|l| runs(l.split(' ').next().unwrap())).count()
     }
 
+    /// How often Pi has been asked for its list.
+    fn looks(&self) -> usize {
+        let started = std::fs::read_to_string(self.dir.join("pis.log")).unwrap_or_default();
+        started.lines().filter(|l| l.contains(" mcp list")).count()
+    }
+
+    fn in_terminal(&self, args: &[&str]) {
+        let mut pi = Command::new(self.dir.join("pi"));
+        let out = pi.arg("mcp").args(args).current_dir(self.dir.join("user"));
+        assert!(out.output().unwrap().status.success(), "{args:?}");
+    }
+
     /// How often the server was started, and how many of it run.
     fn started(&self, notes: &str) -> (usize, usize) {
         let pids = std::fs::read_to_string(self.dir.join(notes)).unwrap_or_default();
@@ -281,6 +293,14 @@ impl Screen {
         assert_eq!(told, (format!("Added {name}."), false));
     }
 
+    fn sign_in(&mut self, name: &str) {
+        self.begin(name, McpIntent::SignIn);
+        let page = self.page();
+        come_back(&page, "code=good");
+        assert_eq!(self.finish(), (format!("Signed in to {name}."), false));
+        assert!(self.state(name, State::Connected).signed_in);
+    }
+
     /// The page to sign in on.
     fn page(&mut self) -> String {
         self.wait("the page", |s| {
@@ -369,7 +389,7 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     assert_eq!(screen.shown.list, Some(vec![]));
     let notes = desk.dir.join("started");
     let command = format!(
-        "node '{}' stdio {} \"two words\" ''",
+        "node '{}' stdio {} \"two words\" '' ~/x",
         stand_in(),
         notes.display()
     );
@@ -388,7 +408,9 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     let reply = "It said: Script completed";
     talk.says("greet with my_notes", reply);
     let items = format!("{:?}", talk.room.chat.transcript.items);
-    assert!(items.contains("Hello from two words|"), "{items}");
+    // Pi knows what ~ is.
+    let hello = format!("Hello from two words||{}/user/x", desk.dir.display());
+    assert!(items.contains(&hello), "{items}");
 
     let again = new_server("my_notes", "true").unwrap();
     let (text, problem) = screen.want("my_notes", McpIntent::Add(again));
@@ -397,8 +419,11 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     let told = screen.want("my-notes", McpIntent::Turn(false));
     assert_eq!(told.0, "Turned off my-notes.");
     screen.state("my-notes", State::Off);
-    let (before, _) = desk.started("started");
+    let (before, looks) = (desk.started("started").0, desk.looks());
     screen.look(None);
+    wait_until("Pi has looked", || {
+        desk.looks() > looks && desk.helpers("list") == 0
+    });
     screen.state("my-notes", State::Off);
     assert_eq!(desk.started("started").0, before, "it is not started");
     screen.want("my-notes", McpIntent::Turn(true));
@@ -471,6 +496,123 @@ fn a_server_that_needs_a_sign_in_can_be_used_after_it() {
     assert!(!screen.want("my-web", McpIntent::Remove).1);
     let left = desk.read("agent/mcp-auth.json").to_string();
     assert!(!left.contains("secret-"), "{left}");
+}
+
+#[test]
+fn a_server_that_never_answers_holds_nothing_up() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let notes = desk.dir.join("stuck");
+    let command = format!("sh -c 'echo $$ >> {}; exec sleep 1000'", notes.display());
+    screen.add(new_server("stuck", &command).unwrap());
+    wait_until("it runs", || desk.started("stuck").1 == 1);
+
+    // Pi gives it a minute.
+    let begun = Instant::now();
+    let url = format!("http://127.0.0.1:{}/mcp", desk.port);
+    screen.add(new_server("my-web", &url).unwrap());
+    screen.state("my-web", State::Checking);
+    wait_until("it runs again", || desk.started("stuck").0 == 2);
+    assert_eq!(desk.started("stuck").1, 1, "the first one was stopped");
+    let told = screen.want("stuck", McpIntent::Remove);
+    assert_eq!(told, ("Removed stuck.".into(), false));
+    let is_gone = |s: &McpServers| s.list.iter().flatten().all(|s| *s.name != *"stuck");
+    screen.wait("it is gone", is_gone);
+    screen.state("my-web", State::NeedsSignIn);
+    assert!(is_gone(&screen.shown));
+    assert!(begun.elapsed() < Duration::from_secs(40));
+    assert_eq!(desk.started("stuck").1, 0);
+    assert_eq!(desk.helpers("list"), 0);
+}
+
+#[test]
+fn a_server_can_be_removed_whatever_its_sign_in_is() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let url = format!("http://127.0.0.1:{}/mcp", desk.port);
+    let is_kept = || {
+        let saved = desk.read("agent/mcp-auth.json").to_string();
+        saved.contains("secret-")
+    };
+    let sign_in = |screen: &mut Screen| {
+        screen.add(new_server("my-web", &url).unwrap());
+        screen.state("my-web", State::NeedsSignIn);
+        screen.sign_in("my-web");
+        assert!(is_kept());
+    };
+
+    // The terminal keeps the sign-in, and the name is now that of a program.
+    sign_in(&mut screen);
+    desk.in_terminal(&["remove", "my-web"]);
+    screen.wait("it is gone", |s| s.list == Some(vec![]));
+    let command = format!(
+        "node '{}' stdio {}",
+        stand_in(),
+        desk.dir.join("started").display()
+    );
+    screen.add(new_server("my-web", &command).unwrap());
+    assert!(!screen.state("my-web", State::Connected).signed_in);
+    let told = screen.want("my-web", McpIntent::Remove);
+    assert_eq!(told, ("Removed my-web.".into(), false));
+    assert!(!is_kept());
+
+    // It has got a key, or another address.
+    let with_key = json!({"url": url, "headers": {"authorization": "Bearer x"}});
+    let moved = json!({"url": format!("{url}?a=1")});
+    for (now, state) in [(with_key, State::Failed), (moved, State::NeedsSignIn)] {
+        screen.wait("it is gone", |s| s.list == Some(vec![]));
+        sign_in(&mut screen);
+        let config = json!({"mcpServers": {"my-web": now}}).to_string();
+        std::fs::write(desk.config(), config).unwrap();
+        assert!(!screen.state("my-web", state).signed_in);
+        let told = screen.want("my-web", McpIntent::Remove);
+        assert_eq!(told, ("Removed my-web.".into(), false));
+        assert_eq!(desk.read("agent/mcp.json"), json!({"mcpServers": {}}));
+        assert!(!is_kept());
+    }
+    assert!(!desk.dir.join("agent/mcp-auth.json.lock").exists());
+}
+
+#[test]
+fn a_change_in_the_terminal_reaches_a_session_that_rests() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    talk.says("hi", "Nothing to do.");
+    let mut screen = Screen::open(&host, None);
+    let notes = desk.dir.join("started").display().to_string();
+    let program = stand_in();
+    let command = [
+        "add", "notes", "--", "node", &program, "stdio", &notes, "you",
+    ];
+    desk.in_terminal(&command);
+    screen.state("notes", State::Connected);
+    talk.says("greet with notes", "Hello from you");
+}
+
+#[test]
+fn one_thing_is_done_at_a_time() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let url = format!("http://127.0.0.1:{}/mcp", desk.port);
+    screen.add(new_server("my-web", &url).unwrap());
+    screen.state("my-web", State::NeedsSignIn);
+    screen.begin("my-web", McpIntent::SignIn);
+    let page = screen.page();
+    // The window does not offer it now.
+    let turn = json!({"turn": {"name": "my-web", "on": false}});
+    screen.send(serde_json::from_value(turn).unwrap());
+    let (text, problem) = screen.finish();
+    assert!(problem && text.contains("still being done"), "{text}");
+    assert_eq!(
+        desk.read("agent/mcp.json")["mcpServers"]["my-web"]["enabled"],
+        Value::Null
+    );
+    come_back(&page, "code=good");
+    assert!(screen.state("my-web", State::Connected).signed_in);
 }
 
 #[test]

@@ -254,6 +254,9 @@ pub fn new_server(name: &str, target: &str) -> Result<NewMcpServer, String> {
     if !name.chars().all(allowed) {
         return Err("The name can have only letters, digits, - and _ in it.".into());
     }
+    if name.starts_with('-') {
+        return Err("The name can't begin with -.".into());
+    }
     if target.contains("://") && !target.contains(char::is_whitespace) {
         if !target.starts_with("https://") && !target.starts_with("http://") {
             return Err("The address must begin with https:// or http://.".into());
@@ -286,7 +289,8 @@ pub fn new_server(name: &str, target: &str) -> Result<NewMcpServer, String> {
 }
 
 /// Splits a command as a shell does. What only a shell can do is refused,
-/// because Pi does not use one.
+/// because Pi does not use one. Pi itself puts the home folder in place of a
+/// `~` at the start of a word.
 fn words(text: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
@@ -309,6 +313,26 @@ fn words(text: &str) -> Result<Vec<String>, String> {
                 word.push(next);
             }
             (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (None | Some('"'), '$')
+                if chars
+                    .clone()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || "_{(".contains(c)) =>
+            {
+                return Err(
+                    "Pi starts the program without a shell, so nothing takes the place of the $ \
+                     part. Write out what it stands for, or put it in single quotes if you mean \
+                     it as it is."
+                        .into(),
+                );
+            }
+            (None, '*') => {
+                return Err(
+                    "Pi starts the program without a shell, so * does not find files. Put it in \
+                     quotes if you mean it as it is."
+                        .into(),
+                );
+            }
             (None, '|' | ';' | '&' | '<' | '>') | (_, '`') => {
                 return Err(format!(
                     "Pi starts one program without a shell, so {c} does not work here. Put it in \
@@ -373,6 +397,19 @@ mod tests {
             &["run", "a b", "c \"d\" $E", "f g", "", "\\n"],
         );
         is("run a='x;y' https://z", &["run", "a=x;y", "https://z"]);
+        is(
+            r#"run ~/x '*.md' "*" "\$A" '$B' 5$ https://z?a=[1]"#,
+            &[
+                "run",
+                "~/x",
+                "*.md",
+                "*",
+                "$A",
+                "$B",
+                "5$",
+                "https://z?a=[1]",
+            ],
+        );
         for text in [
             "a | b",
             "a; b",
@@ -380,6 +417,10 @@ mod tests {
             "a > b",
             "a `b`",
             "a \"`b`\"",
+            "a $HOME/x",
+            "a \"${HOME}\"",
+            "a $(b)",
+            "a *.md",
             "a 'b",
             "a \\",
             "",
@@ -391,7 +432,10 @@ mod tests {
 
     #[test]
     fn what_is_agreed_to_is_what_is_sent() {
-        for text in ["npx -y server .", r#"run "a b" 'it'"'"'s' "" "$(x)" ünï"#] {
+        for text in [
+            "npx -y server .",
+            r#"run "a b" 'it'"'"'s' "" '$(x)' '*' ünï"#,
+        ] {
             let new = new_server("a", text).unwrap();
             let mut servers = McpServers::default();
             assert_eq!(servers.want("a", McpIntent::Add(new.clone())), None);
@@ -418,6 +462,7 @@ mod tests {
         assert!(new_server("docs", "file:///etc/passwd").is_err());
         assert!(new_server("my docs", "https://example.com").is_err());
         assert!(new_server("", "https://example.com").is_err());
+        assert!(new_server("-x", "https://example.com").is_err());
     }
 
     #[test]
