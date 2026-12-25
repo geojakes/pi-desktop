@@ -13,7 +13,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { CredentialSynchronizationError, type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const CHANNEL = "pi-host:providers";
 
@@ -173,14 +173,8 @@ class Helper {
     return new Promise<string>((resolve, reject) => {
       signal.throwIfAborted();
       const id = `q${++this.questions}`;
-      signal.addEventListener(
-        "abort",
-        () => {
-          if (this.asked?.id === id) this.asked = undefined;
-          reject(signal.reason);
-        },
-        { once: true },
-      );
+      // An answer that comes later does nothing.
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       const answer = (value: string) => {
         this.asked = undefined;
         resolve(value);
@@ -278,13 +272,13 @@ class Helper {
       },
     };
     doubt(keychainAccount(id));
-    const old = JSON.stringify(readStoredCredential(id));
     try {
       const settings = SettingsManager.create(process.cwd());
       await this.runtime!.login(id, "oauth", interaction, { getDeviceId: () => settings.getOrCreateDeviceId() });
     } catch (error) {
-      // It may be saved all the same: Pi then failed to load its models.
-      if (JSON.stringify(readStoredCredential(id)) === old) {
+      // This one means that it is saved, and that only its models are missing.
+      // What is stored does not tell: another Pi can have changed it meanwhile.
+      if (!(error instanceof CredentialSynchronizationError)) {
         await sweepKeychain();
         if (patience.aborted && !signal.aborted) throw new Error("This took too long. Try again.");
         throw new Error(withoutTokens(text(error)));

@@ -475,14 +475,17 @@ pub fn actions(provider: &Provider) -> Vec<(String, Intent)> {
     actions
 }
 
-/// The same way as before. `None` if the user has to choose.
-fn way_to_mend(provider: &Provider) -> Option<Intent> {
-    let ways = actions(provider);
-    let mut ways = ways.iter().map(|(_, intent)| *intent);
+/// The same way as before, or the other one if the app does not have that.
+/// `None` if the user has to choose, or has to do it with Pi.
+pub(crate) fn way_to_mend(provider: &Provider) -> Option<Intent> {
+    let account = provider.account_sign_in.as_ref().map(|_| Intent::SignIn);
+    let key = provider.takes_key.then_some(Intent::Connect);
     match provider.from {
-        Some(ProviderFrom::Account) => ways.find(|w| *w == Intent::SignIn),
-        Some(ProviderFrom::Key) => ways.find(|w| *w == Intent::Connect),
-        _ => ways.next().filter(|_| ways.next().is_none()),
+        Some(ProviderFrom::Account) => account.or(key),
+        // Pi prefers what is saved to its settings and the environment.
+        Some(_) => key.or(account),
+        None if account.is_some() && key.is_some() => None,
+        None => account.or(key),
     }
 }
 
@@ -551,6 +554,12 @@ pub fn confirmation(provider: &Provider, intent: Intent, sessions: &[SessionInfo
                  {THIS_COMPUTER}."
             ));
         }
+        if provider.from == Some(ProviderFrom::Account) && provider.account_sign_in.is_none() {
+            why.push(format!(
+                "Pi Desktop can't sign you in to {name} with an account. To keep using yours, \
+                 cancel, and sign in again with Pi in the terminal."
+            ));
+        }
         if intent == Intent::SignIn && provider.id == AI_ULTRA {
             why.push(
                 "With this plan, Google may log your prompts and the replies, and people may \
@@ -597,6 +606,9 @@ pub fn about_key(provider: &Provider) -> Vec<String> {
              apps to sign in with a Claude plan."
                 .to_owned(),
         );
+    }
+    if provider.from == Some(ProviderFrom::Environment) {
+        about.push("Pi then uses this key, not the one from your environment.".into());
     }
     about.push(format!(
         "To check the key, Pi asks a model of {name} to say hi. That is one small paid request."
@@ -822,7 +834,19 @@ mod tests {
         let from = |from| account("openai", "connected", Some(from));
         assert_eq!(mend(&from("account")), Some(Intent::SignIn));
         assert_eq!(mend(&from("key")), Some(Intent::Connect));
-        assert_eq!(mend(&from("environment")), None);
+        // A saved one goes before it.
+        assert_eq!(mend(&from("environment")), Some(Intent::Connect));
+        // Its account is from Pi in the terminal.
+        let anthropic = provider("anthropic", "connected", Some("account"));
+        assert_eq!(mend(&anthropic), Some(Intent::Connect));
+        let said = |p| confirmation(p, Intent::Connect, &[]).why.concat();
+        assert!(said(&anthropic).contains("with Pi in the terminal"));
+        assert!(!said(&from("account")).contains("with Pi in the terminal"));
+        let mut only_account = from("environment");
+        only_account.takes_key = false;
+        assert_eq!(mend(&only_account), Some(Intent::SignIn));
+        only_account.account_sign_in = None;
+        assert_eq!(mend(&only_account), None);
     }
 
     #[test]
