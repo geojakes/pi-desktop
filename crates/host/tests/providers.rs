@@ -94,20 +94,25 @@ fn stand_in(stream: TcpStream) -> std::io::Result<()> {
 /// Does what macOS's `security` does for the commands used here. Notes its
 /// arguments, as another program could see them.
 const SECURITY: &str = r#"#!/usr/bin/env python3
-import json, os, shlex, sys
+import json, os, shlex, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
 with open(here + "/security.log", "a") as log: log.write(json.dumps(args) + "\n")
 if os.path.exists(here + "/locked"): sys.exit(36)
+auth = here + "/agent/auth.json"
 store = here + "/keychain.json"
 items = json.load(open(store)) if os.path.exists(store) else {}
 def run(args):
     options = dict(zip(args[1::2], args[2::2]))
     item = options.get("-s", "") + "/" + options.get("-a", "")
     if args[0] == "add-generic-password":
+        if os.path.exists(here + "/slow"): time.sleep(2)
         items[item] = bytes.fromhex(options["-X"]).decode()
     elif item not in items: return 44
-    elif args[0] == "delete-generic-password": del items[item]
+    elif args[0] == "delete-generic-password":
+        used = os.path.exists(auth) and options["-a"] in open(auth).read()
+        if used: open(here + "/deleted-in-use", "w").close()
+        del items[item]
     elif args[0] == "find-generic-password" and args[-1] == "-w": print(items[item])
     else: return 2
     with open(store, "w") as f: json.dump(items, f)
@@ -406,6 +411,60 @@ fn a_key_from_the_app_works_in_pi_everywhere() {
     assert_eq!(screen.state(), "Not connected");
     assert_eq!(desk.auth(), others);
     assert!(desk.kept().is_empty());
+    assert!(!desk.dir.join("deleted-in-use").exists());
+}
+
+#[test]
+fn a_key_that_could_not_be_deleted_is_not_forgotten() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let locked = desk.dir.join("locked");
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    std::fs::write(&locked, "").unwrap();
+    let (text, problem) = screen.sign_out();
+    assert!(problem && text.starts_with("Signed out of Anthropic."));
+    assert!(text.contains("still in your Keychain"), "{text}");
+    assert!(text.contains("“Pi Desktop: Anthropic”, account “anthropic."));
+    assert_eq!(desk.auth(), json!({}));
+    assert_eq!(desk.kept(), ["good-1"]);
+
+    std::fs::remove_file(&locked).unwrap();
+    drop(screen);
+    let mut screen = Screen::open(&host);
+    wait_until("the key is deleted", || desk.kept().is_empty());
+    // The one in use stays, of course.
+    assert!(!screen.connect("good-2").1);
+    drop(screen);
+    let screen = Screen::open(&host);
+    drop(screen);
+    wait_until("the helper is gone", || desk.helpers() == 0);
+    assert_eq!(desk.kept(), ["good-2"]);
+    assert_eq!(desk.terminal_key(), "good-2");
+}
+
+#[test]
+fn closing_while_a_key_is_saved_leaves_one_that_works() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    let slow = desk.dir.join("slow");
+    std::fs::write(&slow, "").unwrap();
+    let writes = || {
+        let log = std::fs::read_to_string(desk.dir.join("security.log")).unwrap();
+        log.lines().filter(|l| *l == "[\"-i\"]").count()
+    };
+    screen.give("good-2");
+    wait_until("the write", || writes() == 2);
+    drop(screen);
+    wait_until("the helper is gone", || desk.helpers() == 0);
+    std::fs::remove_file(&slow).unwrap();
+    // Nothing else goes on after it.
+    std::thread::sleep(Duration::from_secs(3));
+    let kept = desk.kept();
+    assert_eq!(kept, [desk.terminal_key()]);
+    assert_eq!(kept, ["good-2"], "it was not interrupted");
 }
 
 #[test]

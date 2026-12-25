@@ -1239,6 +1239,23 @@
         }
       }
     },
+    "ProviderDisconnected": {
+      "description": "See ProviderDisconnectedMessage.",
+      "type": "object",
+      "required": ["provider"],
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "keyLeft": {
+          "$ref": "#/$defs/KeyLeft"
+        }
+      }
+    },
+    "KeyLeft": {
+      "description": "The account name of the Keychain item with the old key, if it could not be deleted. The host tries again later.",
+      "type": "string"
+    },
     "ProviderDisconnectedMessage": {
       "description": "The sign-in is removed. The provider can still be connected, by a variable for example: see the list.",
       "type": "object",
@@ -1248,7 +1265,7 @@
       "additionalProperties": false,
       "properties": {
         "disconnected": {
-          "$ref": "#/$defs/ProviderName"
+          "$ref": "#/$defs/ProviderDisconnected"
         }
       }
     },
@@ -1360,6 +1377,9 @@
         "notChecked": {
           "description": "Why the provider did not say whether the key is right.",
           "type": "string"
+        },
+        "keyLeft": {
+          "$ref": "#/$defs/KeyLeft"
         },
         "noCredit": {
           "description": "The key is right, but the account cannot pay: what the provider said.",

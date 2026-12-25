@@ -176,7 +176,7 @@ impl Providers {
             }
             ProvidersHostMessage::ConnectedMessage(m) => {
                 let name = self.name(&m.connected.provider);
-                let note = match (m.connected.no_credit, m.connected.not_checked) {
+                let mut note = match (m.connected.no_credit, m.connected.not_checked) {
                     (Some(why), _) => Note {
                         text: format!(
                             "The key is saved, but {name} says that the account can't pay: {why}"
@@ -189,6 +189,10 @@ impl Providers {
                     },
                     _ => good(format!("{name} is connected.")),
                 };
+                if let Some(item) = m.connected.key_left {
+                    note.text = format!("{}\n{}", note.text, left_behind(&name, &item));
+                    note.is_problem = true;
+                }
                 (m.connected.provider, Some(note))
             }
             ProvidersHostMessage::DisconnectedMessage(m) => {
@@ -207,7 +211,14 @@ impl Providers {
                                 own settings."
                         .into(),
                 };
-                (id, Some(good(text)))
+                let note = match m.disconnected.key_left {
+                    None => good(text),
+                    Some(item) => Note {
+                        text: format!("{text}\n{}", left_behind(&name, &item)),
+                        is_problem: true,
+                    },
+                };
+                (id, Some(note))
             }
             ProvidersHostMessage::CancelledMessage(m) => (m.cancelled.provider, None),
             ProvidersHostMessage::FailedMessage(m) => {
@@ -290,6 +301,15 @@ impl Providers {
             Some(_) => serde_json::from_value(json!({"cancel": {}})).ok(),
         }
     }
+}
+
+/// `item` is the account name of a Keychain item.
+fn left_behind(name: &str, item: &str) -> String {
+    format!(
+        "The old key is still in your Keychain: it could not be deleted. Pi Desktop tries again \
+         when you open this screen. You can also delete it in Keychain Access: “Pi Desktop: \
+         {name}”, account “{item}”."
+    )
 }
 
 /// Whether there is a sign-in that can be replaced or removed.

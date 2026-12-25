@@ -77,6 +77,13 @@ export type ProvidersHostMessage =
   | ProviderDisconnectedMessage
   | ProviderCancelledMessage
   | ProviderFailedMessage;
+/**
+ * The account name of the Keychain item with the old key, if it could not be deleted. The host tries again later.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "KeyLeft".
+ */
+export type KeyLeft = string;
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -855,6 +862,7 @@ export interface ProviderConnected {
    * Why the provider did not say whether the key is right.
    */
   notChecked?: string;
+  keyLeft?: KeyLeft;
   /**
    * The key is right, but the account cannot pay: what the provider said.
    */
@@ -867,7 +875,17 @@ export interface ProviderConnected {
  * via the `definition` "ProviderDisconnectedMessage".
  */
 export interface ProviderDisconnectedMessage {
-  disconnected: ProviderName;
+  disconnected: ProviderDisconnected;
+}
+/**
+ * See ProviderDisconnectedMessage.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ProviderDisconnected".
+ */
+export interface ProviderDisconnected {
+  provider: string;
+  keyLeft?: KeyLeft;
 }
 /**
  * Nothing was changed.

@@ -11,7 +11,7 @@
 // nothing here may be logged.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential } from "@earendil-works/pi-coding-agent";
 
@@ -40,6 +40,8 @@ const CATALOG_TIMEOUT_MS = 15_000;
 const WATCH_MS = 1_000;
 
 const KEYCHAIN_SERVICE = "Pi Desktop";
+/** A file here names a Keychain item that may have to be deleted. */
+const DOUBTFUL_ITEMS = join(process.cwd(), "keychain-items");
 /** Set by pi-host where there is a Keychain: the `security` tool of macOS. */
 const securityTool = process.env.PI_HOST_SECURITY_TOOL || undefined;
 
@@ -80,7 +82,11 @@ class Helper {
   }
 
   take(message: any) {
-    if (message.watch) this.list();
+    if (message.watch) {
+      this.list();
+      // What could not be deleted the last time.
+      this.listing = this.listing.then(async () => void (await sweepKeychain()));
+    }
     else if (message.connect) this.start(message.connect.provider, (id, signal) => this.connect(id, signal));
     else if (message.disconnect) this.start(message.disconnect.provider, (id) => this.disconnect(id));
     else if (message.cancel) this.work?.stop.abort();
@@ -126,6 +132,7 @@ class Helper {
     const run = async () => {
       let result: object;
       try {
+        await this.listing;
         this.runtime ??= await ModelRuntime.create();
         result = await act(provider, stop.signal);
       } catch (error) {
@@ -187,11 +194,13 @@ class Helper {
     const note = await check(this.runtime!, id, provider.name, key, signal);
     signal.throwIfAborted();
 
-    const before = keychainAccount(id);
+    // Whatever happens next, one of these two is not needed after it.
+    doubt(keychainAccount(id));
     const account = securityTool && `${id}.${randomBytes(6).toString("hex")}`;
-    if (account) await addToKeychain(account, provider.name, key);
+    doubt(account);
     const saved = account ? readCommand(account) : literal(key);
     try {
+      if (account) await addToKeychain(account, provider.name, key);
       let next = 0;
       await this.runtime!.login(id, "api_key", {
         notify: () => {},
@@ -203,28 +212,28 @@ class Helper {
     } catch (error) {
       // It may be saved all the same: Pi then failed to load its models.
       if (storedKey(id) !== saved) {
-        if (account) await removeFromKeychain(account);
+        await sweepKeychain();
         throw error;
       }
     }
-    if (before) await removeFromKeychain(before);
+    const keyLeft = await sweepKeychain(id);
 
     // For providers that tell which models a key may use.
     this.send({ progress: { message: `Getting the models of ${provider.name}…` } });
     const patience = AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]);
     await this.runtime!.refresh({ providers: [id], allowNetwork: true, signal: patience }).catch(() => {});
-    return { connected: { provider: id, ...note } };
+    return { connected: { provider: id, ...note, ...(keyLeft && { keyLeft }) } };
   }
 
   private async disconnect(id: string): Promise<object> {
-    const account = keychainAccount(id);
+    doubt(keychainAccount(id));
     try {
       await this.runtime!.logout(id);
     } catch (error) {
       if (readStoredCredential(id)) throw error;
     }
-    if (account) await removeFromKeychain(account);
-    return { disconnected: { provider: id } };
+    const keyLeft = await sweepKeychain(id);
+    return { disconnected: { provider: id, ...(keyLeft && { keyLeft }) } };
   }
 }
 
@@ -291,6 +300,8 @@ async function check(runtime: Runtime, id: string, name: string, key: string, si
     if (status === 401 || /(invalid|incorrect|expired|unknown)[^.]{0,20}api.?key|api.?key[^.]{0,20}(invalid|not valid|incorrect|expired)/i.test(why)) {
       throw new Refused(`${name} did not accept this key: ${plain(why)}`);
     }
+    // Google says "check your plan and billing details" when it is only too much at once.
+    if (status === 429 && id === "google") break;
     if (status === 402 || /credit|billing|insufficient.{0,10}(quota|balance|funds)/i.test(why)) {
       return { noCredit: plain(why) };
     }
@@ -349,17 +360,64 @@ async function addToKeychain(account: string, name: string, key: string) {
   });
   // The tool does not say whether that worked. This is what Pi will do.
   const read = await security("find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w");
-  if (read?.trim() !== key) {
-    await removeFromKeychain(account);
+  if (read.said.trim() !== key) {
     throw new Error("The key could not be saved in the Keychain. Is it locked?");
   }
 }
 
-const removeFromKeychain = (account: string) =>
-  security("delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account);
+/** Notes an item before anything is done that can leave it behind. */
+function doubt(account: string | undefined) {
+  if (!account) return;
+  mkdirSync(DOUBTFUL_ITEMS, { recursive: true });
+  writeFileSync(join(DOUBTFUL_ITEMS, account), String(process.pid));
+}
+
+/**
+ * Deletes the noted items that `auth.json` does not use. Returns the one of
+ * this provider that is still there. It is tried again the next time.
+ */
+async function sweepKeychain(id?: string) {
+  if (!securityTool) return undefined;
+  let left: string | undefined;
+  try {
+    const items = readdirSync(DOUBTFUL_ITEMS);
+    const path = join(getAgentDir(), "auth.json");
+    // If this cannot be read, nothing is deleted.
+    const inUse = statSync(path, { throwIfNoEntry: false }) ? JSON.stringify(JSON.parse(readFileSync(path, "utf8"))) : "";
+    for (const account of items) {
+      const note = join(DOUBTFUL_ITEMS, account);
+      const owner = Number(readFileSync(note, "utf8"));
+      if (owner !== process.pid && isRunning(owner)) continue;
+      if (!inUse.includes(`'${account}'`)) {
+        const { code } = await security("delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account);
+        if (code !== 0 && code !== ITEM_NOT_FOUND) {
+          if (account.slice(0, account.lastIndexOf(".")) === id) left = account;
+          continue;
+        }
+      }
+      rmSync(note, { force: true });
+    }
+  } catch {
+    // Nothing was ever noted, or another helper is doing the same.
+  }
+  return left;
+}
+
+function isRunning(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const ITEM_NOT_FOUND = 44;
 
 function security(...args: string[]) {
-  return new Promise<string | undefined>((resolve) => {
-    execFile(securityTool!, args, { timeout: 60_000 }, (error, stdout) => resolve(error ? undefined : stdout));
+  return new Promise<{ code: unknown; said: string }>((resolve) => {
+    execFile(securityTool!, args, { timeout: 60_000 }, (error, said) => {
+      resolve({ code: error ? (error.code ?? "stopped") : 0, said: error ? "" : said });
+    });
   });
 }

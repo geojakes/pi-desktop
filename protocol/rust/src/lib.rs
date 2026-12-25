@@ -283,6 +283,7 @@ mod tests {
             json!({"progress": {"message": "Checking…"}}),
             json!({"connected": {"provider": "openai", "notChecked": "It did not answer."}}),
             json!({"disconnected": {"provider": "openai"}}),
+            json!({"disconnected": {"provider": "openai", "keyLeft": "openai.0a"}}),
             json!({"cancelled": {"provider": "openai"}}),
             json!({"failed": {"message": "Pi could not start."}}),
         ] {

@@ -11,7 +11,9 @@ use pi_session::{
     Host, Intent, Providers, ProvidersClient, ProvidersUpdate, Step, about_key, confirmation,
     describe, has_saved,
 };
-use pi_session_protocol::{Provider, ProviderState, ProvidersClientMessage, ProvidersHostMessage};
+use pi_session_protocol::{
+    Provider, ProviderFrom, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
+};
 
 use crate::view::AppView;
 
@@ -333,7 +335,12 @@ impl AppView {
                         row.child(act("connect", "Connect", Intent::Connect))
                     })
                     .when(provider.takes_key && saved, |row| {
-                        row.child(act("replace", "Replace key", Intent::Connect))
+                        let label = if provider.from == Some(ProviderFrom::Account) {
+                            "Use an API key"
+                        } else {
+                            "Replace key"
+                        };
+                        row.child(act("replace", label, Intent::Connect))
                     })
                     .when(saved, |row| {
                         row.child(act("sign-out", "Sign out", Intent::Disconnect))
@@ -387,18 +394,21 @@ impl AppView {
                 area.child(div().font_weight(FontWeight::SEMIBOLD).child(text.question))
                     .children(text.why)
                     .child(
-                        h_flex().gap_2().child(cancel("Cancel").primary()).child(
-                            Button::new("step-yes")
-                                .label(text.yes)
-                                .danger()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                        h_flex()
+                            .gap_2()
+                            .child(cancel("Cancel").primary())
+                            .child(Button::new("step-yes").label(text.yes).danger().on_click(
+                                cx.listener(|this, _, _, cx| {
                                     if let Some(screen) = &mut this.providers {
                                         let message = screen.providers.confirm();
                                         screen.send(message);
                                     }
                                     cx.notify();
-                                })),
-                        ),
+                                }),
+                            ))
+                            .when(*intent == Intent::Disconnect, |row| {
+                                row.children(key_page(provider, "Open the page with your keys"))
+                            }),
                     )
             }
             Step::Ask { .. } => area
@@ -419,13 +429,14 @@ impl AppView {
                                 .on_click(cx.listener(|this, _, _, cx| this.give_key(cx))),
                         )
                         .child(cancel("Cancel"))
-                        .children(provider.key_page.clone().map(|page| {
-                            Button::new("key-page")
-                                .label("Get a key")
-                                .ghost()
-                                .on_click(move |_, _, cx| cx.open_url(&page))
-                        })),
+                        .children(key_page(provider, "Get a key")),
                 ),
         }
     }
+}
+
+fn key_page(provider: &Provider, label: &'static str) -> Option<Button> {
+    let page = provider.key_page.clone()?;
+    let button = Button::new("key-page").label(label).ghost();
+    Some(button.on_click(move |_, _, cx| cx.open_url(&page)))
 }
