@@ -115,18 +115,21 @@ if (mode === "stdio") {
   server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 }
 
-/** Calls the tool, and then says what that gave. */
+/** Calls the tool, or the one that the text names with its arguments, and then says what that gave. */
 function model({ messages }, res) {
   const text = ({ content }) => (typeof content === "string" ? content : (content ?? []).map((c) => c.text ?? "").join(""));
   const last = messages.at(-1);
   const name = /greet with (\w+)/.exec(text(last))?.[1];
   const code = `return await tools.mcp__${name}__greet({})`;
+  const [, tool, args] = /^use (\w+) (.*)$/s.exec(text(last)) ?? [];
   const delta =
     last.role === "tool"
       ? { content: `It said: ${text(last)}` }
-      : name
-        ? { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }
-        : { content: "Nothing to do." };
+      : tool
+        ? { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: tool, arguments: args } }] }
+        : name
+          ? { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }
+          : { content: "Nothing to do." };
   res.writeHead(200, { "content-type": "text/event-stream" });
   const send = (choice) =>
     res.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{ index: 0, ...choice }] })}\n\n`);

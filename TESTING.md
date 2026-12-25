@@ -20,7 +20,7 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 
 **What to try:**
 
-1. Choose a folder, type `list the files here` and press Enter. Pi's reply streams in, and its tools show as cards.
+1. Choose a folder, type `list the files here` and press Enter. Pi's reply streams in, and its tools show as cards. Ask for a change to a file: its card shows the lines that went and came. If an extension asks before an edit, the card shows what Pi means to do.
 2. Ask for something that takes a minute, quit the app, and open it again. Pi has carried on.
 3. In a project with its own `.pi` folder, the app asks whether to use its settings. If terminal Pi has your answer already, the app uses that.
 4. If an extension asks a question, it appears above the prompt box. It waits for you, also while the app is closed, but then for 30 minutes at most. After that it is declined, and the sidebar says that the session needs you. On a Mac, the app's icon in the Dock counts such sessions.
@@ -54,6 +54,10 @@ These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted 
 | A project with its own settings | A question, after reopening | Done while the app was closed |
 |---|---|---|
 | ![trust](docs/l1/trust.png) | ![question](docs/l1/question.png) | ![reopened](docs/l1/reopened.png) |
+
+| What an edit changed | What Pi means to change, while an extension asks |
+|---|---|
+| ![diff](docs/l3/diff.png) | ![approve](docs/l3/approve.png) |
 
 ![The sidebar with a session at work and one that needs an answer](docs/l1/sidebar.png)
 

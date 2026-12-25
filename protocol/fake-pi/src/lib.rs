@@ -15,6 +15,7 @@ pub const RECORDINGS: &[(&str, &str)] = &[
         "tool-call",
         include_str!("../../recordings/tool-call.jsonl"),
     ),
+    ("edits", include_str!("../../recordings/edits.jsonl")),
     ("error", include_str!("../../recordings/error.jsonl")),
     ("abort", include_str!("../../recordings/abort.jsonl")),
     ("retry", include_str!("../../recordings/retry.jsonl")),

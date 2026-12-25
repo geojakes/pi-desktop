@@ -611,7 +611,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&mut self, i: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = &self.session else {
             return div().into_any_element();
         };
@@ -619,7 +619,7 @@ impl AppView {
         let row = div().w_full().pb_3();
         match chat.transcript.items.get(i) {
             Some(item) if is_shown(item) => {
-                row.child(render_item(i, item, session, &mut self.rows, cx))
+                row.child(render_item(i, item, session, &mut self.rows, window, cx))
             }
             Some(_) => div(),
             None => {
@@ -901,7 +901,7 @@ impl AppView {
             let text = "Pi runs in the folder above. Ask it something to start.";
             return area.when(chat.loaded, |area| area.p_4().child(hint(text)));
         }
-        let row = cx.processor(|this, i, _, cx| this.row(i, cx));
+        let row = cx.processor(|this, i, window, cx| this.row(i, window, cx));
         area.child(self.rows.draw(row))
     }
 

@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::change::FileChange;
 use crate::events::{AssistantEvent, Event};
 use crate::message::Message;
 use crate::trouble::{Trouble, readable};
@@ -43,6 +44,8 @@ pub enum TranscriptItem {
         name: String,
         summary: String,
         output: String,
+        /// What it changes in a file, or changed once it is done.
+        change: Option<FileChange>,
         status: ToolStatus,
     },
     /// Something an extension asked the user.
@@ -180,6 +183,7 @@ impl Transcript {
                     name: tool_name.clone(),
                     summary: summarize_args(tool_name, args),
                     output: String::new(),
+                    change: FileChange::planned(tool_name, args),
                     status: ToolStatus::Running,
                 });
                 true
@@ -200,17 +204,24 @@ impl Transcript {
             }
             Event::ToolExecutionEnd {
                 tool_call_id,
+                tool_name,
                 result,
                 is_error,
-                ..
             } => {
                 let text = result_text(result);
                 match self.tool_mut(tool_call_id) {
-                    Some(TranscriptItem::Tool { output, status, .. }) => {
+                    Some(TranscriptItem::Tool {
+                        output,
+                        change,
+                        status,
+                        ..
+                    }) => {
                         *output = text;
+                        let planned = change.take();
                         *status = if *is_error {
                             ToolStatus::Failed
                         } else {
+                            *change = planned.and_then(|c| c.done(tool_name, result));
                             ToolStatus::Done
                         };
                         true
@@ -447,6 +458,7 @@ fn summarize_args(tool: &str, args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change::ChangeKind;
 
     fn apply_all(t: &mut Transcript, records: &[&str]) {
         for r in records {
@@ -514,6 +526,7 @@ mod tests {
                 name: "bash".into(),
                 summary: "ls -la".into(),
                 output: "part".into(),
+                change: None,
                 status: ToolStatus::Running
             }
         );
@@ -528,6 +541,46 @@ mod tests {
         };
         assert_eq!(output, "all");
         assert_eq!(*status, ToolStatus::Failed);
+    }
+
+    /// The recording was made with pi-host's guard, which tells what `write` did.
+    #[test]
+    fn a_tool_call_shows_what_it_changes_and_then_what_it_changed() {
+        let mut t = Transcript::new();
+        let mut planned = Vec::new();
+        for line in include_str!("../../../protocol/recordings/edits.jsonl").lines() {
+            let line: Value = serde_json::from_str(line).unwrap();
+            let Some(out) = line.get("out") else { continue };
+            t.apply(&out.clone().into());
+            if out["type"] == "tool_execution_start"
+                && let Some(TranscriptItem::Tool { change, .. }) = t.items.last()
+            {
+                let change = change.as_ref().unwrap();
+                planned.push((change.kind, change.len()));
+            }
+        }
+        let (plan, write) = (ChangeKind::Planned, ChangeKind::ToWrite);
+        assert_eq!(planned, [(plan, 5), (write, 3), (write, 3), (plan, 2)]);
+        let done = t.items.iter().filter_map(|item| match item {
+            TranscriptItem::Tool { change, status, .. } => {
+                let change = change.as_ref().map(|c| (c.path.as_str(), c.kind, c.len()));
+                Some((*status, change))
+            }
+            _ => None,
+        });
+        let expected = [
+            (
+                ToolStatus::Done,
+                Some(("src/main.rs", ChangeKind::Edited, 5)),
+            ),
+            (
+                ToolStatus::Done,
+                Some(("docs/hello.md", ChangeKind::Created, 3)),
+            ),
+            (ToolStatus::Done, Some(("README.md", ChangeKind::Edited, 4))),
+            (ToolStatus::Failed, None),
+        ];
+        assert_eq!(done.collect::<Vec<_>>(), expected);
     }
 
     #[test]

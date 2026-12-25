@@ -7,7 +7,9 @@ use std::rc::Rc;
 
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
-use pi_session::{AssistantBlock, Transcript, TranscriptItem};
+use pi_session::{AssistantBlock, FileChange, Transcript, TranscriptItem};
+
+use crate::change::Drawn;
 
 /// What a row that was never drawn is taken for. Without a guess such rows have
 /// no height, and scrolling back would jump over hundreds of them.
@@ -24,6 +26,8 @@ pub struct Rows {
     width: Rc<Cell<Pixels>>,
     /// The answers that were drawn or are long, by item and block.
     texts: HashMap<(usize, usize), (Entity<TextViewState>, Subscription)>,
+    /// The changes to files that were drawn, by item.
+    changes: HashMap<usize, Drawn>,
 }
 
 impl Rows {
@@ -32,7 +36,13 @@ impl Rows {
         list.set_follow_mode(FollowMode::Tail);
         let texts = HashMap::new();
         let width = Rc::default();
-        Self { list, width, texts }
+        let changes = HashMap::new();
+        Self {
+            list,
+            width,
+            texts,
+            changes,
+        }
     }
 
     pub fn show_the_end(&self) {
@@ -118,6 +128,22 @@ impl Rows {
         });
         state.clone()
     }
+
+    /// What item `i` changes in a file, ready to draw.
+    pub fn change(&mut self, i: usize, change: &FileChange, cx: &mut App) -> &Drawn {
+        let open = self.changes.get(&i).is_some_and(|d| d.open);
+        if !self.changes.get(&i).is_some_and(|d| d.is_of(change)) {
+            self.changes.insert(i, Drawn::new(change, open, cx));
+        }
+        &self.changes[&i]
+    }
+
+    /// Folds or unfolds the change that item `i` shows.
+    pub fn fold(&mut self, i: usize, change: &FileChange, cx: &mut App) {
+        let open = !self.change(i, change, cx).open;
+        self.changes.insert(i, Drawn::new(change, open, cx));
+        self.list.remeasure_items(i..i + 1);
+    }
 }
 
 /// Fills in only what has no height yet.
@@ -141,7 +167,7 @@ mod tests {
     impl Render for TestWindow {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.rows.update(&mut self.transcript, 0, cx);
-            let row = cx.processor(|this, i, _, cx| {
+            let row = cx.processor(|this, i, window, cx| {
                 let row = div().w_full().pb_3();
                 match &this.transcript.items[i] {
                     TranscriptItem::Assistant { blocks, .. } => {
@@ -149,6 +175,11 @@ mod tests {
                             unreachable!()
                         };
                         row.child(TextView::new(&this.rows.text(i, 0, text, cx)))
+                    }
+                    TranscriptItem::Tool { change, .. } => {
+                        let change = change.as_ref().unwrap();
+                        let drawn = this.rows.change(i, change, cx).render(window, cx);
+                        row.children(drawn)
                     }
                     _ => row.h(px(60.)),
                 }
@@ -184,7 +215,7 @@ mod tests {
         cx.update(|window, cx| {
             for _ in 0..times {
                 let event = ScrollEvent {
-                    position: point(px(100.), px(100.)),
+                    position: point(px(100.), px(20.)),
                     delta: ScrollDelta::Pixels(point(px(0.), px(lines * 20.))),
                     ..Default::default()
                 };
@@ -285,6 +316,90 @@ mod tests {
             "{:?}, before {before:?}",
             height(cx)
         );
+    }
+
+    /// A step that writes a file of so many lines.
+    fn write(lines: usize) -> TranscriptItem {
+        let content = (0..lines).map(|n| format!("let x = {n};\n"));
+        let content = content.collect::<String>();
+        let args = serde_json::json!({"path": "a.rs", "content": content});
+        step("write", args)
+    }
+
+    /// A step that changes a file.
+    fn step(tool: &str, args: serde_json::Value) -> TranscriptItem {
+        let start = serde_json::json!({"type": "tool_execution_start", "toolCallId": "c",
+            "toolName": tool, "args": args});
+        let mut transcript = Transcript::new();
+        transcript.apply(&start.into());
+        transcript.items.remove(0)
+    }
+
+    #[gpui::test]
+    fn a_long_change_is_folded_and_opens(cx: &mut TestAppContext) {
+        let mut items = vec![write(1000), write(3)];
+        items.extend((0..100).map(|_| answer("Because.")));
+        let (view, cx) = open(items, cx);
+        let to_top = |cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| {
+                v.rows.list.scroll_to(ListOffset::default());
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let height = |i: usize, cx: &mut VisualTestContext| {
+            let drawn = view.read_with(cx, |v, _| v.rows.list.bounds_for_item(i));
+            drawn.unwrap().size.height
+        };
+        to_top(cx);
+        let (folded, short) = (height(0, cx), height(1, cx));
+        assert!(
+            folded > short * 2. && folded < px(400.),
+            "{folded:?}, {short:?}"
+        );
+        view.update(cx, |v, cx| {
+            let TranscriptItem::Tool { change, .. } = &v.transcript.items[0] else {
+                unreachable!()
+            };
+            v.rows.fold(0, change.as_ref().unwrap(), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let open = height(0, cx);
+        assert!(open > folded * 2. && open < px(800.), "{open:?}");
+        // Now it scrolls by itself.
+        wheel(1, -1., cx);
+        assert_eq!(top(&view, cx), (0, px(0.)));
+    }
+
+    #[gpui::test]
+    fn the_wheel_over_a_change_moves_the_conversation(cx: &mut TestAppContext) {
+        let edits = |n| vec![serde_json::json!({"oldText": "one", "newText": "two"}); n];
+        let edit = |n| serde_json::json!({"path": "a.rs", "edits": edits(n)});
+        let mut items = vec![write(30), write(1), write(1000)];
+        items.extend([1, 6, 15].map(|n| step("edit", edit(n))));
+        let changes = items.len();
+        items.extend((0..100).map(|_| answer("Because.")));
+        let (view, cx) = open(items, cx);
+        for i in 0..changes {
+            view.update(cx, |v, cx| {
+                let TranscriptItem::Tool { change, .. } = &v.transcript.items[i] else {
+                    unreachable!()
+                };
+                if change.as_ref().unwrap().len() < 100 {
+                    v.rows.fold(i, change.as_ref().unwrap(), cx);
+                }
+                v.rows.list.scroll_to(ListOffset {
+                    item_ix: i,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            // So little that the pointer, near the top, stays over this one.
+            wheel(1, -0.1, cx);
+            assert_eq!(top(&view, cx), (i, px(2.)));
+        }
     }
 
     #[gpui::test]

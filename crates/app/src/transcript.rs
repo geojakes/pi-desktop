@@ -1,11 +1,13 @@
 //! How the items of a transcript look.
 
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{AssistantBlock, Message, ToolStatus, TranscriptItem};
 
+use crate::change;
 use crate::open::OpenSession;
 use crate::rows::Rows;
 use crate::view::AppView;
@@ -51,6 +53,7 @@ pub fn render_item(
     item: &TranscriptItem,
     session: &OpenSession,
     rows: &mut Rows,
+    window: &Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     let theme = &cx.theme().clone();
@@ -86,6 +89,7 @@ pub fn render_item(
             name,
             summary,
             output,
+            change,
             status,
             ..
         } => {
@@ -94,6 +98,11 @@ pub fn render_item(
                 ToolStatus::Done => ("done", theme.success),
                 ToolStatus::Failed => ("failed", theme.danger),
                 ToolStatus::CutOff => ("interrupted", theme.warning),
+            };
+            // "Successfully replaced 1 block(s)" says less than the change.
+            let output = match change {
+                Some(_) if *status == ToolStatus::Done => "",
+                _ => output,
             };
             let shown: String = output.lines().take(12).collect::<Vec<_>>().join("\n");
             let more = output.lines().count().saturating_sub(12);
@@ -115,8 +124,32 @@ pub fn render_item(
                                 .font_family("monospace")
                                 .child(summary.clone()),
                         )
+                        .children(change.as_ref().map(|c| change::extent(c, cx)))
                         .child(div().text_xs().text_color(color).child(label)),
                 )
+                .when_some(change.as_ref(), |card, change| {
+                    let drawn = rows.change(i, change, cx);
+                    let label = match drawn.open {
+                        true => "Show less".into(),
+                        false => format!("Show all {} lines", change.len()),
+                    };
+                    card.children(drawn.render(window, cx))
+                        .when(change::is_long(change), |card| {
+                            let change = change.clone();
+                            card.child(
+                                h_flex().child(
+                                    Button::new(("fold", i))
+                                        .label(label)
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.rows.fold(i, &change, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        })
+                })
                 .when(!shown.is_empty(), |card| {
                     card.child(
                         div()

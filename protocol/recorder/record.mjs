@@ -61,6 +61,27 @@ const scenarios = {
       { waitFor: (r) => r.type === "agent_settled" },
     ],
   },
+  edits: {
+    description: "Pi changes files: an edit in two places, a new file, a file written over, and an edit that fails.",
+    guard: true,
+    model: [
+      {
+        toolCall: {
+          id: "call_edit_1",
+          name: "edit",
+          args: { path: "src/main.rs", edits: [{ oldText: "fn main() {", newText: "/// Says hello.\nfn main() {" }, { oldText: '"hello"', newText: '"hello, world"' }] },
+        },
+      },
+      { toolCall: { id: "call_write_1", name: "write", args: { path: "docs/hello.md", content: "# Hello\n\nIt says hello.\n" } } },
+      { toolCall: { id: "call_write_2", name: "write", args: { path: "README.md", content: "# Hello\n\nSee docs.\n" } } },
+      { toolCall: { id: "call_edit_2", name: "edit", args: { path: "README.md", edits: [{ oldText: "not there", newText: "x" }] } } },
+      { text: "Done.", chunk: 5 },
+    ],
+    steps: [
+      { send: { id: "r-1", type: "prompt", message: "Document the program" } },
+      { waitFor: (r) => r.type === "agent_settled" },
+    ],
+  },
   error: {
     description: "The model API keeps failing (HTTP 400); Pi retries once, then reports the final error.",
     settings: { retry: { baseDelayMs: 100, maxRetries: 1 } },
@@ -398,8 +419,8 @@ async function record(name, scenario, version) {
   fs.writeFileSync(path.join(dirs.agent, "settings.json"), JSON.stringify(scenario.settings ?? {}, null, 2));
 
   const args = ["--mode", "rpc", "--no-session", "--provider", "mock", "--model", "mock-1", "--no-skills", "--no-context-files", "--approve"];
-  // pi-host's guard, first as pi-host loads it: it reports dialogs that Pi closed.
-  if (scenario.extension === "ask.ts") args.push("-e", path.resolve(here, "../../crates/host/assets/guard.ts"));
+  // pi-host's guard, first as pi-host loads it: it reports dialogs that Pi closed, and what a write changed.
+  if (scenario.guard || scenario.extension === "ask.ts") args.push("-e", path.resolve(here, "../../crates/host/assets/guard.ts"));
   if (scenario.extension) args.push("-e", path.join(here, scenario.extension));
 
   const started = Date.now();

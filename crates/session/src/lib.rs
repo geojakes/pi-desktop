@@ -17,6 +17,7 @@
 
 #![cfg(unix)]
 
+mod change;
 mod chat;
 mod client;
 mod controls;
@@ -34,6 +35,7 @@ mod sent;
 mod transcript;
 mod trouble;
 
+pub use change::{ChangeKind, FileChange};
 pub use chat::{Chat, Connection, Question, Reply, Todo};
 pub use client::{SessionClient, Update};
 pub use controls::{Controls, Model, SlashCommand};

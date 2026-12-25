@@ -11,6 +11,7 @@
 //! and starts a separate host for them, without a launch agent.
 
 mod card;
+mod change;
 mod dock;
 mod mcp;
 mod open;
