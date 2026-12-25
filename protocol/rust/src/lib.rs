@@ -264,7 +264,8 @@ mod tests {
     #[test]
     fn messages_about_providers_are_valid() {
         for message in [
-            json!({"connect": {"provider": "openai"}}),
+            json!({"connect": {"provider": "openai", "with": "key"}}),
+            json!({"connect": {"provider": "openai", "with": "account"}}),
             json!({"disconnect": {"provider": "openai"}}),
             json!({"answer": {"id": "q1", "value": "a key"}}),
             json!({"cancel": {}}),
@@ -273,6 +274,10 @@ mod tests {
             let read: ProvidersClientMessage = decode(&message.to_string()).unwrap();
             assert_eq!(serde_json::to_value(read).unwrap(), message);
         }
+        // From an app that knows only keys.
+        let old = r#"{"connect": {"provider": "openai"}}"#;
+        let read: ProvidersClientMessage = decode(old).unwrap();
+        assert_eq!(json!(read)["connect"]["with"], "key");
         for message in [
             json!({"providers": [
                 {"id": "openai", "name": "OpenAI", "takesKey": true, "state": "notConnected"},
@@ -281,6 +286,7 @@ mod tests {
             ]}),
             json!({"ask": {"id": "q1", "message": "Enter an API key"}}),
             json!({"progress": {"message": "Checking…"}}),
+            json!({"progress": {"message": "Enter this", "url": "https://x/", "code": "A-1"}}),
             json!({"connected": {"provider": "openai", "notChecked": "It did not answer."}}),
             json!({"disconnected": {"provider": "openai"}}),
             json!({"disconnected": {"provider": "openai", "keyLeft": "openai.0a"}}),

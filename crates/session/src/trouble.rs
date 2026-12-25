@@ -2,10 +2,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_session_protocol::{Provider, ProviderState};
+use pi_session_protocol::{Provider, ProviderFrom, ProviderState};
 use serde_json::Value;
 
 use crate::chat::Chat;
+use crate::providers::{Intent, way_to_mend};
 
 /// A run ended because the provider does not take the user's sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,14 +78,6 @@ impl Trouble {
         let is_new = provider.changed_at.is_some_and(|at| at > self.at);
         provider.state == ProviderState::Connected && (is_new || is_back)
     }
-
-    /// What the button says that puts it right.
-    pub fn remedy(&self) -> &'static str {
-        match self.kind {
-            TroubleKind::Refused(_) => "Replace key",
-            _ => "Sign in again",
-        }
-    }
 }
 
 /// What the window knows of the user's sign-ins, to tell what a chat needs.
@@ -112,6 +105,23 @@ impl SignIns {
         let mut all = self.providers.iter();
         let provider = all.find(|p| p.id == trouble.provider);
         provider.is_some_and(|p| trouble.is_mended(p, self.looked))
+    }
+
+    /// What the button says that puts it right. It opens what
+    /// [`way_to_mend`] says.
+    pub fn remedy(&self, trouble: &Trouble) -> &'static str {
+        let provider = self.providers.iter().find(|p| p.id == trouble.provider);
+        let Some(provider) = provider else {
+            return "Connect again";
+        };
+        match (way_to_mend(provider), provider.from) {
+            // There is no sign-in any more.
+            (_, None) => "Sign in again",
+            (Some(Intent::Connect), Some(ProviderFrom::Account)) => "Use an API key",
+            (Some(Intent::Connect), _) => "Replace key",
+            (Some(_), _) => "Sign in again",
+            (None, _) => "Show providers",
+        }
     }
 
     /// Whether the host has to be asked, so that the chat says what is true.
@@ -358,6 +368,37 @@ mod tests {
                 over,
                 "{trouble:?} {state} {changed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_button_says_what_it_opens() {
+        let trouble = Trouble {
+            provider: "x".into(),
+            kind: TroubleKind::Refused("no".into()),
+            at: 1,
+        };
+        assert_eq!(SignIns::default().remedy(&trouble), "Connect again");
+        for (from, account, key, says) in [
+            (None, true, true, "Sign in again"),
+            (Some("account"), true, true, "Sign in again"),
+            (Some("account"), false, true, "Use an API key"),
+            (Some("key"), true, true, "Replace key"),
+            (Some("environment"), true, true, "Replace key"),
+            (Some("environment"), true, false, "Sign in again"),
+            (Some("environment"), false, false, "Show providers"),
+        ] {
+            let mut p = json!({"id": "x", "name": "X", "takesKey": key,
+                "state": "connected"});
+            if let Some(from) = from {
+                p["from"] = json!(from);
+            }
+            if account {
+                p["accountSignIn"] = json!("Sign in with X");
+            }
+            let mut sign_ins = SignIns::default();
+            sign_ins.take_in(&[serde_json::from_value(p).unwrap()], 2);
+            assert_eq!(sign_ins.remedy(&trouble), says, "{from:?} {account} {key}");
         }
     }
 

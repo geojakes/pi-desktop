@@ -559,7 +559,7 @@ impl AppView {
         Some(
             row.child(text(trouble.text())).child(
                 Button::new("mend")
-                    .label(trouble.remedy())
+                    .label(self.sign_ins.remedy(&trouble))
                     .primary()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_providers(Purpose::Mend(trouble.clone()), window, cx);

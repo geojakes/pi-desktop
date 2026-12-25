@@ -17,17 +17,88 @@ use std::time::{Duration, Instant};
 use host_conformance::scratch_dir;
 use pi_session::{
     Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Purpose, Room,
-    SessionClient, SignIns, Starter, Step, Update, When, describe, now_ms,
+    SessionClient, SignIns, Starter, Step, Trouble, TroubleKind, Update, When, describe, now_ms,
 };
-use pi_session_protocol::{CreateSession, ProviderState, ProvidersClientMessage, Status};
+use pi_session_protocol::{
+    CreateSession, ProviderAsk, ProviderAskKind, ProviderFrom, ProviderState,
+    ProvidersClientMessage, Status,
+};
 use serde_json::{Value, json};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// Has Pi's calls to `https://host/path` go to `/host/path` of the stand-in,
+/// so that nothing here reaches a real provider. With the file `hurry`, the 15
+/// minutes for a sign-in are over at once.
+const REDIRECT: &str = r#"
+import { existsSync } from "node:fs";
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) =>
+    timeout(ms === 15 * 60_000 && existsSync(`${process.env.HOME}/../hurry`) ? 1_500 : ms);
+let real = globalThis.fetch;
+const redirected = (what, options) => {
+    const url = new URL(what instanceof Request ? what.url : what);
+    if (url.protocol === "https:") {
+        const there = `${process.env.STAND_IN}/${url.host}${url.pathname}${url.search}`;
+        return real(there, what instanceof Request ? { ...what, ...options } : options);
+    }
+    return real(what, options);
+};
+Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    get: () => redirected,
+    set: (next) => { if (next !== redirected) real = next; },
+});
+"#;
+
+/// Answers for the servers that people sign in to with an account. The files
+/// `entered` and `denied` say what the user did on the page of the code.
+fn account_server(path: &str, asked: &str, dir: &Path) -> (u16, Value) {
+    let has = |part: &str| asked.split('&').any(|p| p == part);
+    let models = json!([
+        {"id": "gpt-5.3-codex", "model_picker_enabled": true, "capabilities": {"type": "chat"}},
+    ]);
+    let token = "tid=secret-copilot;proxy-ep=proxy.individual.githubcopilot.com;";
+    match path {
+        "/auth.openai.com/api/accounts/oauth/token" if has("code=good") => {
+            let answer = json!({"access_token": "secret-access", "refresh_token": "secret-refresh",
+                "id_token": "secret-id", "expires_in": 3600,
+                "scope": "openid chatgpt.tokens.use.direct"});
+            (200, answer)
+        }
+        "/auth.openai.com/api/accounts/oauth/token" if has("code=odd") => {
+            (500, json!({"access_token": "secret-odd"}))
+        }
+        "/auth.openai.com/api/accounts/oauth/token" => (400, json!({"error": "invalid_grant"})),
+        "/github.com/login/device/code" => {
+            let answer = json!({"device_code": "secret-device", "user_code": "ABCD-1234",
+                "verification_uri": "https://github.com/login/device",
+                "interval": 1, "expires_in": 900});
+            (200, answer)
+        }
+        "/github.com/login/oauth/access_token" if dir.join("denied").exists() => {
+            (200, json!({"error": "access_denied"}))
+        }
+        "/github.com/login/oauth/access_token" if dir.join("entered").exists() => {
+            (200, json!({"access_token": "secret-github"}))
+        }
+        "/github.com/login/oauth/access_token" => (200, json!({"error": "authorization_pending"})),
+        "/api.github.com/copilot_internal/v2/token" => (
+            200,
+            json!({"token": token, "expires_at": 4_000_000_000_u64}),
+        ),
+        "/api.individual.githubcopilot.com/models" => (200, json!({"data": models})),
+        _ => (404, json!({"error": {"message": "Not here."}})),
+    }
+}
+
 /// Answers like Anthropic. What it says depends on the key.
-fn stand_in(stream: TcpStream) -> std::io::Result<()> {
+fn stand_in(stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let (mut key, mut length) = (String::new(), 0);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let path = first.split([' ', '?']).nth(1).unwrap_or_default();
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -45,6 +116,10 @@ fn stand_in(stream: TcpStream) -> std::io::Result<()> {
     }
     let mut asked = String::new();
     reader.take(length).read_to_string(&mut asked)?;
+    if !path.starts_with("/v1/") {
+        let (status, body) = account_server(path, &asked, dir);
+        return answer(&stream, status, "application/json", &body.to_string());
+    }
     let wants_tool = asked.contains("use a tool") && !asked.contains("tool_result");
     let error = |kind: &str, message: &str| {
         json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
@@ -98,8 +173,12 @@ fn stand_in(stream: TcpStream) -> std::io::Result<()> {
     } else {
         ("application/json", body)
     };
+    answer(&stream, status, kind, &body)
+}
+
+fn answer(mut stream: &TcpStream, status: u16, kind: &str, body: &str) -> std::io::Result<()> {
     write!(
-        &stream,
+        stream,
         "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
          connection: close\r\n\r\n{body}",
         body.len()
@@ -156,9 +235,11 @@ impl Desk {
     fn with_tool(dir: PathBuf, tool: Option<PathBuf>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let provider = format!("http://{}", listener.local_addr().unwrap());
+        let folder = dir.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                std::thread::spawn(move || stand_in(stream));
+                let folder = folder.clone();
+                std::thread::spawn(move || stand_in(stream, &folder));
             }
         });
         for folder in ["agent", "user", "project"] {
@@ -167,6 +248,7 @@ impl Desk {
         let models = json!({"providers": {"anthropic": {"baseUrl": provider}}});
         std::fs::write(dir.join("agent/models.json"), models.to_string()).unwrap();
         std::fs::write(dir.join("variables"), "").unwrap();
+        std::fs::write(dir.join("redirect.mjs"), REDIRECT).unwrap();
 
         let modules = "../../protocol/recorder/node_modules/@earendil-works/pi-coding-agent";
         let cli = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -176,7 +258,8 @@ impl Desk {
         // None of the developer's own keys.
         let script = format!(
             "#!/bin/sh\necho \"$$ $*\" >> '{dir}/pis.log'\nexec env -i PATH=\"$PATH\" HOME='{dir}/user' PI_OFFLINE=1 \
-             PI_CODING_AGENT_DIR='{dir}/agent' \
+             PI_CODING_AGENT_DIR='{dir}/agent' STAND_IN='{provider}' \
+             NODE_OPTIONS='--import={dir}/redirect.mjs' \
              ${{PI_HOST_SECURITY_TOOL:+PI_HOST_SECURITY_TOOL=\"$PI_HOST_SECURITY_TOOL\"}} \
              $(cat '{dir}/variables') node '{cli}' \"$@\"\n",
             dir = dir.display(),
@@ -223,8 +306,12 @@ impl Desk {
 
     /// The key that Pi in the terminal would use.
     fn terminal_key(&self) -> String {
+        self.terminal_says("print-api-key", "anthropic")
+    }
+
+    fn terminal_says(&self, command: &str, provider: &str) -> String {
         let out = Command::new(self.dir.join("pi"))
-            .args(["auth", "print-api-key", "--provider", "anthropic"])
+            .args(["auth", command, "--provider", provider])
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -300,16 +387,26 @@ struct Screen {
     client: ProvidersClient,
     updates: Receiver<ProvidersUpdate>,
     shown: Providers,
+    /// The provider that everything is done with.
+    id: &'static str,
+    /// What the browser was told to show.
+    opened: Vec<String>,
 }
 
 impl Screen {
     fn open(host: &Host) -> Self {
+        Self::open_for(host, Purpose::Browse)
+    }
+
+    fn open_for(host: &Host, purpose: Purpose) -> Self {
         let (tx, updates) = channel();
         let client = ProvidersClient::connect(host, move |u| drop(tx.send(u))).unwrap();
         let mut screen = Self {
             client,
             updates,
-            shown: Providers::default(),
+            shown: Providers::new(purpose),
+            id: "anthropic",
+            opened: Vec::new(),
         };
         screen.wait("the list", |s| s.list.is_some());
         screen
@@ -320,7 +417,13 @@ impl Screen {
         while !done(&self.shown) {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.updates.recv_timeout(left) {
-                Ok(update) => drop(self.shown.apply(update)),
+                Ok(update) => {
+                    let effect = self.shown.apply(update);
+                    self.opened.extend(effect.open);
+                    if let Some(message) = effect.send {
+                        self.client.send(&message);
+                    }
+                }
                 Err(e) => panic!("waiting for {what}: {e}: {:?}", self.shown.step),
             }
         }
@@ -330,16 +433,34 @@ impl Screen {
         self.client.send(&message.expect("something to send"));
     }
 
-    /// Up to where the host has the key.
-    fn give(&mut self, key: &str) {
-        let first = self.shown.want("anthropic", Intent::Connect);
+    /// Up to the first question.
+    fn begin(&mut self, intent: Intent) -> ProviderAsk {
+        let first = self.shown.want(self.id, intent);
         let message = first.or_else(|| self.shown.confirm());
         self.send(message);
         self.wait("the question", |s| {
-            matches!(&s.step, Some((_, Step::Ask { .. })))
+            matches!(&s.step, Some((_, Step::Ask(_))))
         });
+        match &self.shown.step {
+            Some((_, Step::Ask(ask))) => ask.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Up to where the host has the key.
+    fn give(&mut self, key: &str) {
+        let ask = self.begin(Intent::Connect);
+        // The host does not count on the window to leave out an empty one.
+        let raw = json!({"answer": {"id": ask.id, "value": key}});
         let answer = self.shown.answer(key);
-        self.send(answer);
+        self.send(answer.or_else(|| serde_json::from_value(raw).ok()));
+    }
+
+    fn cancel(&mut self) {
+        let cancel = self.shown.cancel();
+        self.send(cancel);
+        self.wait("the end", |s| s.step.is_none());
+        assert_eq!(self.shown.note, None);
     }
 
     /// Returns what the user is told, and whether that is a problem.
@@ -349,7 +470,7 @@ impl Screen {
     }
 
     fn sign_out(&mut self) -> (String, bool) {
-        assert_eq!(self.shown.want("anthropic", Intent::Disconnect), None);
+        assert_eq!(self.shown.want(self.id, Intent::Disconnect), None);
         let message = self.shown.confirm();
         self.send(message);
         self.finish()
@@ -359,12 +480,18 @@ impl Screen {
         self.wait("the result", |s| s.step.is_none());
         assert_eq!(self.shown.problem, None);
         let (id, note) = self.shown.note.clone().expect("a result");
-        assert_eq!(id, "anthropic");
+        assert_eq!(id, self.id);
         (note.text, note.is_problem)
     }
 
+    fn remedy(&self, trouble: &Trouble) -> &'static str {
+        let mut sign_ins = SignIns::default();
+        sign_ins.take_in(self.shown.list.as_ref().unwrap(), now_ms());
+        sign_ins.remedy(trouble)
+    }
+
     fn state(&self) -> String {
-        describe(self.shown.get("anthropic").unwrap())
+        describe(self.shown.get(self.id).unwrap())
     }
 }
 
@@ -533,10 +660,7 @@ fn stopping_halfway_changes_nothing_and_leaves_nothing_running() {
         "the check",
         |s| matches!(&s.step, Some((_, Step::Busy(what))) if what.contains("with Anthropic")),
     );
-    let cancel = screen.shown.cancel();
-    screen.send(cancel);
-    screen.wait("the end", |s| s.step.is_none());
-    assert_eq!(screen.shown.note, None);
+    screen.cancel();
     assert_eq!(screen.state(), "Connected with an API key");
 
     // The window closes instead.
@@ -552,6 +676,246 @@ fn stopping_halfway_changes_nothing_and_leaves_nothing_running() {
     assert!(closed.elapsed() < Duration::from_secs(20), "it was killed");
     assert_eq!(desk.auth(), before);
     assert_eq!(desk.kept(), ["good-1"]);
+}
+
+const CALLBACK: &str = "127.0.0.1:1455";
+
+/// Where the provider sends the browser back to, for this sign-in.
+fn way_back(authorize: &str, code: &str) -> String {
+    let state = authorize
+        .split(['?', '&'])
+        .find(|p| p.starts_with("state="));
+    let state = state.expect("a state");
+    format!("/auth/callback?code={code}&client_id=c1&{state}")
+}
+
+/// Returns the page that the user sees at the end.
+fn browse(path: &str) -> String {
+    let mut stream = TcpStream::connect(CALLBACK).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut page = String::new();
+    let _ = stream.read_to_string(&mut page);
+    page
+}
+
+// One test, because this sign-in always uses the same port.
+#[test]
+fn an_account_signs_in_through_the_browser() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    screen.id = "openai";
+    // The stand-in has no such models, so this key is saved without a check.
+    let (text, _) = screen.connect("some-key");
+    assert!(text.contains("could not be checked"), "{text}");
+    assert_eq!(desk.kept(), ["some-key"]);
+    let with_key = desk.auth();
+
+    // Not finished, in different ways: the key stays.
+    let ask = screen.begin(Intent::SignIn);
+    assert_eq!(ask.kind, ProviderAskKind::Code);
+    let page = screen.opened.pop().expect("a page");
+    let start = "https://auth.openai.com/api/accounts/authorize?";
+    assert!(page.starts_with(start), "{page}");
+    assert!(browse("/auth/callback?code=good&client_id=c1&state=x").contains("mismatch"));
+    screen.cancel();
+    wait_until("the port is free", || TcpStream::connect(CALLBACK).is_err());
+    for (code, why) in [("late", "invalid_grant"), ("odd", "(500)")] {
+        screen.begin(Intent::SignIn);
+        browse(&way_back(&screen.opened.pop().unwrap(), code));
+        let (text, problem) = screen.finish();
+        assert!(problem && text.contains(why), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+    }
+    std::fs::write(desk.dir.join("hurry"), "").unwrap();
+    screen.begin(Intent::SignIn);
+    let (text, problem) = screen.finish();
+    assert!(problem && text.contains("took too long"), "{text}");
+    std::fs::remove_file(desk.dir.join("hurry")).unwrap();
+    wait_until("the port is free", || TcpStream::connect(CALLBACK).is_err());
+    let other = TcpListener::bind(CALLBACK).unwrap();
+    let message = screen.shown.want("openai", Intent::SignIn);
+    assert_eq!(message, None);
+    let message = screen.shown.confirm();
+    screen.send(message);
+    let (text, problem) = screen.finish();
+    assert!(problem && text.contains("Port 1455 is in use"), "{text}");
+    drop(other);
+    assert_eq!(desk.auth(), with_key);
+    assert_eq!(desk.kept(), ["some-key"]);
+
+    screen.begin(Intent::SignIn);
+    browse(&way_back(&screen.opened.pop().unwrap(), "good"));
+    assert_eq!(screen.finish(), ("OpenAI is connected.".into(), false));
+    assert_eq!(screen.state(), "Signed in with an account");
+    assert_eq!(desk.auth()["openai"]["type"], "oauth");
+    assert!(desk.kept().is_empty(), "the key is of no more use");
+    assert_eq!(
+        desk.terminal_says("print-bearer-token", "openai"),
+        "secret-access"
+    );
+
+    // Another Pi renews its token, or signs out, while the browser is open.
+    let mut renewed = desk.auth();
+    renewed["openai"]["access"] = json!("renewed");
+    for other in [renewed, json!({})] {
+        let with_account = desk.auth();
+        screen.begin(Intent::SignIn);
+        desk.write_auth(&other);
+        screen.cancel();
+        assert_eq!(desk.auth(), other);
+        desk.write_auth(&with_account);
+        screen.wait("the account", |s| {
+            s.get("openai").unwrap().from == Some(ProviderFrom::Account)
+        });
+        screen.begin(Intent::SignIn);
+        desk.write_auth(&other);
+        browse(&way_back(&screen.opened.pop().unwrap(), "late"));
+        let (text, problem) = screen.finish();
+        assert!(problem && text.contains("invalid_grant"), "{text}");
+        assert_eq!(desk.auth(), other);
+        desk.write_auth(&with_account);
+        screen.wait("the account", |s| {
+            s.get("openai").unwrap().from == Some(ProviderFrom::Account)
+        });
+    }
+
+    // The window closes while the browser is open.
+    let with_account = desk.auth();
+    screen.begin(Intent::SignIn);
+    drop(screen);
+    wait_until("the helper is gone", || desk.helpers() == 0);
+    assert!(TcpStream::connect(CALLBACK).is_err());
+    assert_eq!(desk.auth(), with_account);
+
+    let mut screen = Screen::open(&host);
+    screen.id = "openai";
+    assert_eq!(screen.sign_out().0, "Signed out of OpenAI.");
+    assert_eq!(desk.auth(), json!({}));
+
+    // The browser runs on another computer, or could not come back.
+    screen.begin(Intent::SignIn);
+    let address = way_back(&screen.opened.pop().unwrap(), "good");
+    let answer = screen.shown.answer(&format!("http://{CALLBACK}{address}"));
+    screen.send(answer);
+    assert_eq!(screen.finish(), ("OpenAI is connected.".into(), false));
+    // A key takes the place of the account.
+    screen.connect("some-key");
+    assert_eq!(desk.auth()["openai"]["type"], "api_key");
+    assert_eq!(desk.terminal_says("print-api-key", "openai"), "some-key");
+}
+
+#[test]
+fn an_account_signs_in_with_a_code() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    screen.id = "github-copilot";
+    let start = |screen: &mut Screen| {
+        // Whose GitHub: nothing means github.com.
+        assert_eq!(screen.begin(Intent::SignIn).kind, ProviderAskKind::Text);
+        let answer = screen.shown.answer("");
+        screen.send(answer);
+        screen.wait("the code", |s| s.page.is_some());
+        let page = screen.shown.page.clone().unwrap();
+        assert_eq!(page.url, "https://github.com/login/device");
+        assert_eq!(page.code.as_deref(), Some("ABCD-1234"));
+        assert!(screen.opened.is_empty(), "the code has to be read first");
+    };
+    start(&mut screen);
+    screen.cancel();
+    assert_eq!(screen.shown.page, None);
+
+    std::fs::write(desk.dir.join("denied"), "").unwrap();
+    start(&mut screen);
+    let (text, problem) = screen.finish();
+    assert!(problem && text.contains("access_denied"), "{text}");
+    assert_eq!(desk.auth()["github-copilot"], Value::Null);
+    std::fs::remove_file(desk.dir.join("denied")).unwrap();
+
+    start(&mut screen);
+    std::fs::write(desk.dir.join("entered"), "").unwrap();
+    let done = screen.finish();
+    assert_eq!(done, ("GitHub Copilot is connected.".into(), false));
+    assert_eq!(screen.state(), "Signed in with an account");
+    assert_eq!(desk.auth()["github-copilot"]["refresh"], "secret-github");
+    assert!(
+        desk.terminal_says("print-bearer-token", "github-copilot")
+            .contains("secret-copilot")
+    );
+    let models = Command::new(desk.dir.join("pi"))
+        .arg("--list-models")
+        .output()
+        .unwrap();
+    let models = String::from_utf8_lossy(&models.stdout).into_owned();
+    assert!(models.contains("gpt-5.3-codex"), "{models}");
+    assert_eq!(models.matches("github-copilot").count(), 1, "{models}");
+    assert_eq!(screen.sign_out().0, "Signed out of GitHub Copilot.");
+    assert_eq!(desk.auth(), json!({}));
+}
+
+/// Its terms do not allow it in other apps.
+#[test]
+fn anthropic_is_never_offered_with_an_account() {
+    let desk = Desk::new(true);
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    let offers = |s: &Screen| s.shown.get("anthropic").unwrap().account_sign_in.clone();
+    assert_eq!(offers(&screen), None);
+    assert!(screen.shown.want("anthropic", Intent::Connect).is_some());
+    // Whatever a window sends.
+    let raw = json!({"connect": {"provider": "anthropic", "with": "account"}});
+    screen.send(serde_json::from_value(raw).ok());
+    let (text, problem) = screen.finish();
+    assert!(
+        problem && text.contains("no sign-in with an account"),
+        "{text}"
+    );
+
+    // One from Pi in the terminal ends: the way on is a key.
+    let account = json!({"type": "oauth", "access": "a", "refresh": "r", "expires": 1});
+    desk.write_auth(&json!({"anthropic": account}));
+    screen.wait("the account", |s| {
+        s.get("anthropic").unwrap().from == Some(ProviderFrom::Account)
+    });
+    assert_eq!(offers(&screen), None);
+    let trouble = Trouble {
+        provider: "anthropic".into(),
+        kind: TroubleKind::Expired,
+        at: now_ms(),
+    };
+    assert_eq!(screen.remedy(&trouble), "Use an API key");
+    assert_eq!(
+        screen.connect("good-1"),
+        ("Anthropic is connected.".into(), false)
+    );
+    assert_eq!(desk.terminal_key(), "good-1");
+}
+
+#[test]
+fn a_refused_key_of_the_environment_is_replaced_by_a_saved_one() {
+    let desk = Desk::new(true);
+    std::fs::write(desk.dir.join("variables"), "ANTHROPIC_API_KEY=revoked-1").unwrap();
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    talk.say("one");
+    talk.until("the refusal", |r| r.chat.trouble.is_some());
+    let trouble = talk.room.chat.trouble.clone().unwrap();
+    // What the button opens.
+    let mut screen = Screen::open_for(&host, Purpose::Mend(trouble.clone()));
+    assert_eq!(screen.remedy(&trouble), "Replace key");
+    screen.wait("the question", |s| {
+        matches!(&s.step, Some((_, Step::Ask(_))))
+    });
+    let answer = screen.shown.answer("good-1");
+    screen.send(answer);
+    assert_eq!(screen.finish(), ("Anthropic is connected.".into(), false));
+    talk.room.carry_on();
+    talk.until("the reply", |r| shows(r, "Hi from the stand-in."));
 }
 
 #[test]
@@ -706,7 +1070,7 @@ fn a_run_that_loses_its_sign_in_goes_on_after_the_next() {
     talk.until("Pi rests", |r| !r.chat.is_working());
     let trouble = talk.room.chat.trouble.clone().unwrap();
     assert_eq!(trouble.text(), "Signed out of Anthropic.");
-    assert_eq!(trouble.remedy(), "Sign in again");
+    assert_eq!(screen.remedy(&trouble), "Sign in again");
     assert!(shows(&talk.room, "status: Done"));
 
     assert!(!screen.connect("good-2").1);
@@ -720,8 +1084,38 @@ fn a_run_that_loses_its_sign_in_goes_on_after_the_next() {
     talk.say("more");
     talk.until("the refusal", |r| r.chat.trouble.is_some());
     let trouble = talk.room.chat.trouble.as_ref().unwrap();
-    assert_eq!(trouble.remedy(), "Replace key");
+    screen.wait("the key", |s| {
+        s.get("anthropic").unwrap().state == ProviderState::Connected
+    });
+    assert_eq!(screen.remedy(trouble), "Replace key");
     assert!(trouble.text().contains("invalid x-api-key"));
+}
+
+#[test]
+fn signing_out_leaves_a_run_with_another_provider_alone() {
+    let desk = Desk::new(true);
+    let file = desk.dir.join("agent/models.json");
+    let mut models: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let other = json!({"baseUrl": models["providers"]["anthropic"]["baseUrl"], "apiKey": "good-other",
+        "api": "anthropic-messages", "models": [{"id": "m", "contextWindow": 200_000, "maxTokens": 8000}]});
+    models["providers"]["other"] = other;
+    std::fs::write(file, models.to_string()).unwrap();
+    let settings = json!({"defaultProvider": "other", "defaultModel": "m"});
+    std::fs::write(desk.dir.join("agent/settings.json"), settings.to_string()).unwrap();
+
+    let host = desk.host();
+    let mut screen = Screen::open(&host);
+    assert!(!screen.connect("good-1").1);
+    let mut talk = Talk::new(&desk, &host);
+    talk.say("use a tool");
+    talk.until("the tool", |r| shows(r, "Running"));
+    let provider = host.sessions().unwrap()[0].provider.clone();
+    assert_eq!(provider.as_deref(), Some("other"));
+    assert_eq!(screen.sign_out().0, "Signed out of Anthropic.");
+    assert!(talk.room.chat.is_working(), "signed out during the run");
+    talk.until("the reply", |r| shows(r, "Hi from the stand-in."));
+    assert!(shows(&talk.room, "the tool ran"));
+    assert_eq!(talk.room.chat.trouble, None);
 }
 
 /// A window that was opened later has only the session and the host.

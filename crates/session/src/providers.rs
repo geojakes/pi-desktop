@@ -3,8 +3,8 @@
 use std::thread;
 
 use pi_session_protocol::{
-    self as proto, Provider, ProviderFrom, ProviderState, ProvidersClientMessage,
-    ProvidersHostMessage, SessionInfo, Status,
+    self as proto, Provider, ProviderAsk, ProviderAskKind, ProviderFrom, ProviderState,
+    ProvidersClientMessage, ProvidersHostMessage, SessionInfo, Status,
 };
 use pi_session_wire as wire;
 use serde_json::json;
@@ -102,13 +102,26 @@ pub enum Step {
     Confirm(Intent),
     /// Waits for the host.
     Busy(String),
-    /// The user has to give a key.
-    Ask { id: String, message: String },
+    /// The user has to answer.
+    Ask(ProviderAsk),
+}
+
+/// Where the user goes on with a sign-in, outside of the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// What to do there.
+    pub message: String,
+    pub url: String,
+    /// What to enter there.
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
+    /// With an API key.
     Connect,
+    /// With an account.
+    SignIn,
     Disconnect,
 }
 
@@ -139,6 +152,8 @@ pub struct Effect {
     pub has_model: bool,
     /// The user wanted a model, and this found one that was not connected here.
     pub found_model: bool,
+    /// Show this page in the browser.
+    pub open: Option<String>,
     /// The purpose is fulfilled.
     pub done: bool,
 }
@@ -151,6 +166,8 @@ pub struct Providers {
     pub list: Option<Vec<Provider>>,
     /// The provider that something is being done with.
     pub step: Option<(String, Step)>,
+    /// Goes with the step, also while something is asked.
+    pub page: Option<Page>,
     /// The latest result, for the provider it is about.
     pub note: Option<(String, Note)>,
     /// Why there is no connection, or no list.
@@ -203,7 +220,19 @@ impl Providers {
         if let Ok(ProvidersHostMessage::ConnectedMessage(m)) = &update {
             effect.connected = Some(m.connected.provider.clone());
         }
+        let before = self.page.clone();
         self.take_in(update);
+        if self.step.is_none() {
+            self.page = None;
+        }
+        // Somebody has to see a code before the page.
+        if let Some(Page {
+            url, code: None, ..
+        }) = &self.page
+            && before.is_none_or(|before| before.url != *url)
+        {
+            effect.open = Some(url.clone());
+        }
         let has_model = self.any_connected();
         effect.has_model = is_list && has_model;
         match self.purpose.clone() {
@@ -221,7 +250,8 @@ impl Providers {
                 if self.get(id).is_some_and(is_mended) {
                     effect.done = true;
                 } else {
-                    effect.send = self.want(id, Intent::Connect);
+                    let way = self.get(id).and_then(way_to_mend);
+                    effect.send = way.and_then(|intent| self.want(id, intent));
                 }
             }
             _ => {}
@@ -255,16 +285,21 @@ impl Providers {
             }
             ProvidersHostMessage::AskMessage(m) => {
                 if let Some((_, step)) = &mut self.step {
-                    *step = Step::Ask {
-                        id: m.ask.id,
-                        message: m.ask.message,
-                    };
+                    *step = Step::Ask(m.ask);
                 }
                 return;
             }
             ProvidersHostMessage::ProgressMessage(m) => {
                 if let Some((_, step)) = &mut self.step {
-                    *step = Step::Busy(m.progress.message);
+                    let message = m.progress.message;
+                    *step = Step::Busy(message.clone());
+                    let code = m.progress.code;
+                    // Only what a browser shows, whoever sent it.
+                    let url = m
+                        .progress
+                        .url
+                        .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+                    self.page = url.map(|url| Page { message, url, code });
                 }
                 return;
             }
@@ -345,7 +380,7 @@ impl Providers {
         }
         self.note = None;
         let saved = self.get(id).is_some_and(has_saved);
-        if saved || intent == Intent::Disconnect {
+        if saved || intent == Intent::Disconnect || intent == Intent::SignIn && id == AI_ULTRA {
             self.step = Some((id.to_owned(), Step::Confirm(intent)));
             return None;
         }
@@ -366,20 +401,33 @@ impl Providers {
     fn begin(&mut self, id: String, intent: Intent) -> ProvidersClientMessage {
         let (message, doing) = match intent {
             Intent::Connect => (json!({"connect": {"provider": id}}), "One moment…"),
+            Intent::SignIn => (
+                json!({"connect": {"provider": id, "with": "account"}}),
+                "One moment…",
+            ),
             Intent::Disconnect => (json!({"disconnect": {"provider": id}}), "Signing out…"),
         };
         self.step = Some((id, Step::Busy(doing.into())));
         serde_json::from_value(message).expect("the schema has it")
     }
 
-    /// The user's key, if one is asked for.
-    pub fn answer(&mut self, key: &str) -> Option<ProvidersClientMessage> {
+    /// The user's answer, if something is asked.
+    pub fn answer(&mut self, value: &str) -> Option<ProvidersClientMessage> {
         let (_, step) = self.step.as_mut()?;
-        let Step::Ask { id, .. } = step else {
+        let Step::Ask(ask) = step else {
             return None;
         };
-        let message = json!({"answer": {"id": id, "value": key}});
-        *step = Step::Busy("Checking the key…".into());
+        let needs_text = ask.kind != ProviderAskKind::Text;
+        if needs_text && value.is_empty() {
+            return None;
+        }
+        let message = json!({"answer": {"id": ask.id, "value": value}});
+        let doing = match ask.kind {
+            ProviderAskKind::Secret => "Checking the key…",
+            _ => "One moment…",
+        };
+        *step = Step::Busy(doing.into());
+        self.page = None;
         serde_json::from_value(message).ok()
     }
 
@@ -396,6 +444,52 @@ impl Providers {
         }
     }
 }
+
+/// What can be done with a provider, for its buttons.
+pub fn actions(provider: &Provider) -> Vec<(String, Intent)> {
+    let saved = has_saved(provider);
+    if !saved && provider.state != ProviderState::NotConnected {
+        // Not saved by Pi, so it is not for the app to change.
+        return Vec::new();
+    }
+    let from = provider.from.filter(|_| saved);
+    let mut actions = Vec::new();
+    if let Some(label) = &provider.account_sign_in {
+        let label = match from {
+            Some(ProviderFrom::Account) => "Sign in again".into(),
+            _ => label.clone(),
+        };
+        actions.push((label, Intent::SignIn));
+    }
+    if provider.takes_key {
+        let label = match from {
+            Some(ProviderFrom::Key) => "Replace key",
+            None if provider.account_sign_in.is_none() => "Connect",
+            _ => "Use an API key",
+        };
+        actions.push((label.into(), Intent::Connect));
+    }
+    if saved {
+        actions.push(("Sign out".into(), Intent::Disconnect));
+    }
+    actions
+}
+
+/// The same way as before, or the other one if the app does not have that.
+/// `None` if the user has to choose, or has to do it with Pi.
+pub(crate) fn way_to_mend(provider: &Provider) -> Option<Intent> {
+    let account = provider.account_sign_in.as_ref().map(|_| Intent::SignIn);
+    let key = provider.takes_key.then_some(Intent::Connect);
+    match provider.from {
+        Some(ProviderFrom::Account) => account.or(key),
+        // Pi prefers what is saved to its settings and the environment.
+        Some(_) => key.or(account),
+        None if account.is_some() && key.is_some() => None,
+        None => account.or(key),
+    }
+}
+
+const AI_ULTRA: &str = "google-ai-ultra";
 
 /// `item` is the account name of a Keychain item.
 fn left_behind(name: &str, item: &str) -> String {
@@ -452,24 +546,42 @@ pub struct Confirmation {
 /// `sessions` is the sidebar's list: those at work can lose their model.
 pub fn confirmation(provider: &Provider, intent: Intent, sessions: &[SessionInfo]) -> Confirmation {
     let name = &provider.name;
-    if intent == Intent::Connect {
-        return Confirmation {
-            question: format!("Replace the sign-in for {name}?"),
-            why: vec![format!(
-                "The new key also replaces the sign-in that Pi in the terminal uses on \
+    if intent != Intent::Disconnect {
+        let mut why = Vec::new();
+        if has_saved(provider) {
+            why.push(format!(
+                "The new one also replaces the sign-in that Pi in the terminal uses on \
                  {THIS_COMPUTER}."
-            )],
-            yes: "Replace",
+            ));
+        }
+        if provider.from == Some(ProviderFrom::Account) && provider.account_sign_in.is_none() {
+            why.push(format!(
+                "Pi Desktop can't sign you in to {name} with an account. To keep using yours, \
+                 cancel, and sign in again with Pi in the terminal."
+            ));
+        }
+        if intent == Intent::SignIn && provider.id == AI_ULTRA {
+            why.push(
+                "With this plan, Google may log your prompts and the replies, and people may \
+                 read them. The sign-in ends after 7 days."
+                    .into(),
+            );
+        }
+        let (question, yes) = if has_saved(provider) {
+            (format!("Replace the sign-in for {name}?"), "Replace")
+        } else {
+            (format!("Sign in to {name}?"), "Go on")
         };
+        return Confirmation { question, why, yes };
     }
     let mut why = vec![format!(
         "This also signs out Pi in the terminal on {THIS_COMPUTER}."
     )];
-    if provider.from == Some(ProviderFrom::Key) {
-        why.push(format!(
-            "The key itself stays valid. You can delete it on the website of {name}."
-        ));
-    }
+    why.push(if provider.from == Some(ProviderFrom::Key) {
+        format!("The key itself stays valid. You can delete it on the website of {name}.")
+    } else {
+        format!("{name} is not told. You can end the access in your account there.")
+    });
     let working = sessions
         .iter()
         .filter(|s| s.status == Status::Working && s.provider.as_ref() == Some(&provider.id));
@@ -494,6 +606,9 @@ pub fn about_key(provider: &Provider) -> Vec<String> {
              apps to sign in with a Claude plan."
                 .to_owned(),
         );
+    }
+    if provider.from == Some(ProviderFrom::Environment) {
+        about.push("Pi then uses this key, not the one from your environment.".into());
     }
     about.push(format!(
         "To check the key, Pi asks a model of {name} to say hi. That is one small paid request."
@@ -526,6 +641,12 @@ mod tests {
             kind: TroubleKind::Refused("no".into()),
             at: 100,
         })
+    }
+
+    fn account(id: &str, state: &str, from: Option<&str>) -> Provider {
+        let mut p = provider(id, state, from);
+        p.account_sign_in = Some("Sign in with X".into());
+        p
     }
 
     fn told(providers: &mut Providers, message: serde_json::Value) {
@@ -580,7 +701,8 @@ mod tests {
 
         p.want("anthropic", Intent::Connect);
         let sent = serde_json::to_value(p.confirm().unwrap()).unwrap();
-        assert_eq!(sent, json!({"connect": {"provider": "anthropic"}}));
+        let connect = json!({"connect": {"provider": "anthropic", "with": "key"}});
+        assert_eq!(sent, connect);
     }
 
     #[test]
@@ -590,6 +712,7 @@ mod tests {
         p.want("openai", Intent::Connect);
         assert!(p.answer("k").is_none());
         told(&mut p, json!({"ask": {"id": "q1", "message": "Key?"}}));
+        assert!(p.answer("").is_none());
         let sent = serde_json::to_value(p.answer("k").unwrap()).unwrap();
         assert_eq!(sent, json!({"answer": {"id": "q1", "value": "k"}}));
         assert!(!format!("{p:?}").contains("\"k\""));
@@ -655,6 +778,86 @@ mod tests {
         assert!(connect(mend(), fine()));
         assert!(!connect(Purpose::Start, poor));
         assert!(!connect(Purpose::Browse, fine()));
+    }
+
+    #[test]
+    fn a_page_is_opened_once_and_stays_with_the_question() {
+        let mut p = with(&[account("openai", "notConnected", None)]);
+        let sent = p.want("openai", Intent::SignIn).unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap(),
+            json!({"connect": {"provider": "openai", "with": "account"}})
+        );
+        let page = json!({"progress": {"message": "Go on.", "url": "https://a/b"}});
+        let opened = effect(&mut p, page.clone()).open;
+        assert_eq!(opened.as_deref(), Some("https://a/b"));
+        assert_eq!(effect(&mut p, page).open, None);
+        let ask = json!({"ask": {"id": "q", "message": "Or paste", "kind": "code"}});
+        assert_eq!(effect(&mut p, ask).open, None);
+        assert!(p.page.is_some() && matches!(p.step, Some((_, Step::Ask(_)))));
+        // The browser came back by itself.
+        told(&mut p, json!({"progress": {"message": "One moment"}}));
+        assert!(p.page.is_none() && p.answer("x").is_none());
+
+        let code = json!({"progress": {"message": "Enter", "url": "https://a", "code": "AB-1"}});
+        assert_eq!(effect(&mut p, code).open, None, "the code is read first");
+        assert_eq!(p.page.as_ref().unwrap().code.as_deref(), Some("AB-1"));
+        for url in ["file:///etc/passwd", "vscode://x"] {
+            let odd = json!({"progress": {"message": "Go on.", "url": url}});
+            assert_eq!(effect(&mut p, odd).open, None);
+            assert_eq!(p.page, None);
+        }
+    }
+
+    #[test]
+    fn the_buttons_fit_the_sign_in() {
+        let labels = |p: &Provider| -> Vec<String> {
+            actions(p).into_iter().map(|(label, _)| label).collect()
+        };
+        let off = "notConnected";
+        assert_eq!(labels(&provider("groq", off, None)), ["Connect"]);
+        let both = |state, from| labels(&account("openai", state, from));
+        assert_eq!(both(off, None), ["Sign in with X", "Use an API key"]);
+        assert_eq!(
+            both("connected", Some("account")),
+            ["Sign in again", "Use an API key", "Sign out"]
+        );
+        assert_eq!(
+            both("unreadable", Some("key")),
+            ["Sign in with X", "Replace key", "Sign out"]
+        );
+        assert!(both("connected", Some("environment")).is_empty());
+
+        let mend = |p: &Provider| way_to_mend(p);
+        assert_eq!(mend(&account("openai", off, None)), None, "there are two");
+        assert_eq!(mend(&provider("groq", off, None)), Some(Intent::Connect));
+        let from = |from| account("openai", "connected", Some(from));
+        assert_eq!(mend(&from("account")), Some(Intent::SignIn));
+        assert_eq!(mend(&from("key")), Some(Intent::Connect));
+        // A saved one goes before it.
+        assert_eq!(mend(&from("environment")), Some(Intent::Connect));
+        // Its account is from Pi in the terminal.
+        let anthropic = provider("anthropic", "connected", Some("account"));
+        assert_eq!(mend(&anthropic), Some(Intent::Connect));
+        let said = |p| confirmation(p, Intent::Connect, &[]).why.concat();
+        assert!(said(&anthropic).contains("with Pi in the terminal"));
+        assert!(!said(&from("account")).contains("with Pi in the terminal"));
+        let mut only_account = from("environment");
+        only_account.takes_key = false;
+        assert_eq!(mend(&only_account), Some(Intent::SignIn));
+        only_account.account_sign_in = None;
+        assert_eq!(mend(&only_account), None);
+    }
+
+    #[test]
+    fn what_google_does_with_prompts_is_said_before() {
+        let ultra = account(AI_ULTRA, "notConnected", None);
+        let mut p = with(std::slice::from_ref(&ultra));
+        assert!(p.want(AI_ULTRA, Intent::SignIn).is_none());
+        assert!(matches!(p.step, Some((_, Step::Confirm(Intent::SignIn)))));
+        let text = confirmation(&ultra, Intent::SignIn, &[]);
+        assert!(text.why.concat().contains("7 days"));
+        assert!(p.confirm().is_some());
     }
 
     #[test]

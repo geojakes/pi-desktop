@@ -13,12 +13,12 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential } from "@earendil-works/pi-coding-agent";
+import { CredentialSynchronizationError, type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const CHANNEL = "pi-host:providers";
 
 /** Need more than one key, credentials of a cloud, or an account. */
-const SET_UP_IN_PI = [
+const TAKE_NO_KEY = [
   "amazon-bedrock",
   "azure",
   "cloudflare-ai-gateway",
@@ -36,6 +36,8 @@ const KEY_PAGES: Record<string, string> = {
 
 const CHECK_TIMEOUT_MS = 30_000;
 const CATALOG_TIMEOUT_MS = 15_000;
+/** The codes that the user types elsewhere are good for as long. */
+const SIGN_IN_TIMEOUT_MS = 15 * 60_000;
 /** How often to look whether Pi in the terminal has changed something. */
 const WATCH_MS = 1_000;
 
@@ -48,6 +50,9 @@ const CHANGES = join(process.cwd(), "changes.json");
 const securityTool = process.env.PI_HOST_SECURITY_TOOL || undefined;
 
 type Runtime = Awaited<ReturnType<typeof ModelRuntime.create>>;
+type Provider = NonNullable<ReturnType<Runtime["getProvider"]>>;
+type Interaction = Parameters<Runtime["login"]>[2];
+type Question = Parameters<Interaction["prompt"]>[0];
 type Send = (message: object) => void;
 
 class Refused extends Error {}
@@ -90,8 +95,10 @@ class Helper {
       this.list();
       // What could not be deleted the last time.
       this.listing = this.listing.then(async () => void (await sweepKeychain()));
-    }
-    else if (message.connect) this.start(message.connect.provider, (id, signal) => this.connect(id, signal));
+    } else if (message.connect)
+      this.start(message.connect.provider, (id, signal) =>
+        message.connect.with === "account" ? this.signIn(id, signal) : this.connect(id, signal),
+      );
     else if (message.disconnect) this.start(message.disconnect.provider, (id) => this.disconnect(id));
     else if (message.cancel) this.work?.stop.abort();
     else if (message.answer && message.answer.id === this.asked?.id) this.asked?.answer(message.answer.value);
@@ -160,24 +167,34 @@ class Helper {
     return provider;
   }
 
-  private ask(question: { message: string }, signal: AbortSignal) {
+  private ask(question: Question, whole: AbortSignal) {
+    // A sign-in withdraws a question once the browser has come back.
+    const signal = question.signal ? AbortSignal.any([whole, question.signal]) : whole;
     return new Promise<string>((resolve, reject) => {
       signal.throwIfAborted();
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       const id = `q${++this.questions}`;
+      // An answer that comes later does nothing.
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       const answer = (value: string) => {
         this.asked = undefined;
         resolve(value);
       };
       this.asked = { id, answer };
-      this.send({ ask: { id, message: question.message } });
+      const kind = { secret: "secret", text: "text", select: "choice", manual_code: "code" }[question.type];
+      const ask = { id, message: question.message, kind };
+      if (question.type === "select") {
+        const options = question.options.map(({ id, label }) => ({ id, label }));
+        this.send({ ask: { ...ask, options } });
+      } else {
+        this.send({ ask: { ...ask, ...(question.placeholder && { placeholder: question.placeholder }) } });
+      }
     });
   }
 
   private async connect(id: string, signal: AbortSignal): Promise<object> {
     const provider = this.provider(id);
     const login = provider.auth.apiKey?.login;
-    if (!login || SET_UP_IN_PI.includes(id)) throw new Error(`${provider.name} can't be connected with only a key.`);
+    if (!login || TAKE_NO_KEY.includes(id)) throw new Error(`${provider.name} can't be connected with only a key.`);
 
     // Pi's own questions, but its answer is not saved yet.
     const answers: string[] = [];
@@ -223,12 +240,54 @@ class Helper {
     }
     this.saved.add(id);
     const keyLeft = await sweepKeychain(id);
+    await this.getModels(provider, signal);
+    return { connected: { provider: id, ...note, ...(keyLeft && { keyLeft }) } };
+  }
 
-    // For providers that tell which models a key may use.
-    this.send({ progress: { message: `Getting the models of ${provider.name}…` } });
+  /** For providers that tell which models the user may use. */
+  private async getModels({ id, name }: Provider, signal: AbortSignal) {
+    this.send({ progress: { message: `Getting the models of ${name}…` } });
     const patience = AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]);
     await this.runtime!.refresh({ providers: [id], allowNetwork: true, signal: patience }).catch(() => {});
-    return { connected: { provider: id, ...note, ...(keyLeft && { keyLeft }) } };
+  }
+
+  private async signIn(id: string, signal: AbortSignal): Promise<object> {
+    const provider = this.provider(id);
+    if (!accountSignIn(provider)) throw new Error(`${provider.name} has no sign-in with an account here.`);
+    const patience = AbortSignal.any([signal, AbortSignal.timeout(SIGN_IN_TIMEOUT_MS)]);
+    let progress: { message: string; url?: string; code?: string } = { message: "" };
+    const interaction: Interaction = {
+      signal: patience,
+      prompt: (question) => this.ask(question, patience),
+      notify: (event) => {
+        if (event.type === "progress") progress = { message: event.message };
+        else if (event.type === "info") progress.message = `${progress.message}\n${event.message}`.trim();
+        else if (event.type === "auth_url") {
+          progress = { message: "Finish the sign-in in your browser.", url: webPage(event.url) };
+        } else {
+          const { userCode: code, verificationUri } = event;
+          progress = { message: "Enter this code in your browser:", url: webPage(verificationUri), code };
+        }
+        this.send({ progress });
+      },
+    };
+    doubt(keychainAccount(id));
+    try {
+      const settings = SettingsManager.create(process.cwd());
+      await this.runtime!.login(id, "oauth", interaction, { getDeviceId: () => settings.getOrCreateDeviceId() });
+    } catch (error) {
+      // This one means that it is saved, and that only its models are missing.
+      // What is stored does not tell: another Pi can have changed it meanwhile.
+      if (!(error instanceof CredentialSynchronizationError)) {
+        await sweepKeychain();
+        if (patience.aborted && !signal.aborted) throw new Error("This took too long. Try again.");
+        throw new Error(withoutTokens(text(error)));
+      }
+    }
+    this.saved.add(id);
+    const keyLeft = await sweepKeychain(id);
+    await this.getModels(provider, signal);
+    return { connected: { provider: id, ...(keyLeft && { keyLeft }) } };
   }
 
   private async disconnect(id: string): Promise<object> {
@@ -251,6 +310,26 @@ function files() {
       return stat ? `${stat.ino} ${stat.mtimeNs} ${stat.size}` : "";
     })
     .join("|");
+}
+
+/** What the button says, if the app can offer it. */
+function accountSignIn({ id, name, auth }: Provider) {
+  // Anthropic does not allow it in other apps than its own.
+  if (!auth.oauth || id === "anthropic") return undefined;
+  return auth.oauth.loginLabel ?? `Sign in with ${name}`;
+}
+
+/** The provider's server can name it, so it could be a file or a program. */
+function webPage(url: string) {
+  const { protocol, href } = new URL(url);
+  if (protocol !== "https:" && protocol !== "http:") throw new Error("The provider sent an unknown kind of link.");
+  return href;
+}
+
+/** An odd answer of the provider can be a part of the error. */
+function withoutTokens(why: string) {
+  const said = plain(why);
+  return /_token|bearer/i.test(said) && said.includes("{") ? said.slice(0, said.indexOf("{")).trim() : said;
 }
 
 /**
@@ -305,11 +384,13 @@ function describe(runtime: Runtime, saved: ReadonlySet<string>) {
       : status.source === "environment"
         ? "environment"
         : "settings";
-    const takesKey = provider.auth.apiKey?.login !== undefined && !SET_UP_IN_PI.includes(id);
+    const takesKey = provider.auth.apiKey?.login !== undefined && !TAKE_NO_KEY.includes(id);
+    const signIn = accountSignIn(provider);
     return {
       id,
       name,
       takesKey,
+      ...(signIn && { accountSignIn: signIn }),
       state: status.configured ? "connected" : stored ? "unreadable" : "notConnected",
       ...((status.configured || stored) && { from }),
       ...(from === "environment" && status.label && { variable: status.label }),

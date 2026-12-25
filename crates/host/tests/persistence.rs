@@ -123,7 +123,9 @@ fn a_session_carries_on_after_the_host_is_killed() {
     // A retry of the command the old host accepted is not run again.
     let mut between = Vec::new();
     assert_eq!(b.command("k-1", prompt("Say hello"), &mut between), ack);
-    if !between.iter().any(|m| m["status"] == "idle") {
+    // The new Pi may have been there before this client was.
+    let mut known = r.messages.iter().chain(&between);
+    if !known.any(|m| m["status"] == "idle") {
         between.extend(b.until_status("idle"));
     }
     // A new one runs, under an id that was never used.
