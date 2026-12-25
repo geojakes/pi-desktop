@@ -379,10 +379,12 @@ impl Providers {
     }
 }
 
-/// What can be done with a provider, for its buttons.
-pub fn actions(provider: &Provider) -> Vec<(String, Intent)> {
+/// What can be done with a provider, for its buttons. `needs_attention` is
+/// whether [`attention`] says something.
+pub fn actions(provider: &Provider, needs_attention: bool) -> Vec<(String, Intent)> {
     let saved = has_saved(provider);
-    if !saved && provider.state != ProviderState::NotConnected {
+    let is_from_outside = !saved && provider.state != ProviderState::NotConnected;
+    if is_from_outside && !needs_attention {
         // Not saved by Pi, so it is not for the app to change.
         return Vec::new();
     }
@@ -398,6 +400,8 @@ pub fn actions(provider: &Provider) -> Vec<(String, Intent)> {
     if provider.takes_key {
         let label = match from {
             Some(ProviderFrom::Key) => "Replace key",
+            // Pi prefers a saved one.
+            None if is_from_outside => "Replace key",
             None if provider.account_sign_in.is_none() => "Connect",
             _ => "Use an API key",
         };
@@ -466,8 +470,19 @@ pub fn describe(provider: &Provider) -> String {
 pub fn attention(provider: &Provider, trouble: Option<&Trouble>) -> Option<String> {
     let trouble = trouble.filter(|t| t.provider == provider.id)?;
     let is_there = provider.state == ProviderState::Connected;
-    (is_there && !trouble.is_mended(provider, now_ms()))
-        .then(|| format!("Needs attention. {}", trouble.text()))
+    if !is_there || trouble.is_mended(provider, now_ms()) {
+        return None;
+    }
+    // Where to put it right, if not here.
+    let source = match (provider.from, &provider.variable) {
+        _ if has_saved(provider) => String::new(),
+        (Some(ProviderFrom::Environment), Some(variable)) => {
+            format!("The sign-in is from your environment ({variable}). ")
+        }
+        (Some(ProviderFrom::Environment), None) => "The sign-in is from your environment. ".into(),
+        _ => "The sign-in is from Pi's own settings. ".into(),
+    };
+    Some(format!("Needs attention. {source}{}", trouble.text()))
 }
 
 /// The name of this computer in a sentence.
@@ -768,12 +783,27 @@ mod tests {
         assert_eq!(attention(&gone, Some(&refused)), None);
         key.changed_at = Some(101);
         assert_eq!(attention(&key, Some(&refused)), None);
+
+        // It is not the app's, but a saved one goes before it.
+        let mut outside = provider("openai", "connected", Some("environment"));
+        outside.variable = Some("OPENAI_API_KEY".into());
+        let said = attention(&outside, Some(&refused)).unwrap();
+        assert!(
+            said.contains("from your environment (OPENAI_API_KEY). ") && said.ends_with(": no")
+        );
+        assert_eq!(
+            actions(&outside, true),
+            [("Replace key".into(), Intent::Connect)]
+        );
+        assert_eq!(way_to_mend(&outside), Some(Intent::Connect));
+        assert!(actions(&outside, false).is_empty());
     }
 
     #[test]
     fn the_buttons_fit_the_sign_in() {
         let labels = |p: &Provider| -> Vec<String> {
-            actions(p).into_iter().map(|(label, _)| label).collect()
+            let actions = actions(p, false).into_iter();
+            actions.map(|(label, _)| label).collect()
         };
         let off = "notConnected";
         assert_eq!(labels(&provider("groq", off, None)), ["Connect"]);

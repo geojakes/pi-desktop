@@ -25,7 +25,7 @@ use pi_session_wire::{Receiver, Sender};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::keychain::Keychain;
+use crate::keychain::{Deleted, Keychain};
 use crate::launch::Found;
 use crate::{process, trust};
 
@@ -60,7 +60,7 @@ struct Pi {
     projects: Projects,
 }
 
-type Projects = Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+type Projects = Box<dyn Fn() -> Option<Vec<PathBuf>> + Send + Sync>;
 
 /// What the threads of one client share.
 struct Shared {
@@ -91,7 +91,7 @@ impl Mcp {
         mut client: Receiver,
         mut to_client: Sender,
         trusted: impl Fn(&Path) -> Option<bool> + Send + 'static,
-        projects: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static,
+        projects: impl Fn() -> Option<Vec<PathBuf>> + Send + Sync + 'static,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<()> {
         let pi = match (
@@ -258,9 +258,9 @@ impl Shared {
                     Ok(())
                 })?;
                 if !keys.is_empty() {
-                    let projects = (pi.projects)();
-                    let is_done = pi.keychain.delete_unused(keys, &config, &projects, stop);
-                    if !is_done {
+                    let keychain = &pi.keychain;
+                    let deleted = keychain.delete_unused(keys, &config, &pi.projects, stop);
+                    if deleted != Deleted::All {
                         left.push(
                             "its key is still in your Keychain: it could not be deleted. Pi \
                              Desktop tries again when you open this screen."
@@ -309,7 +309,7 @@ impl Shared {
     fn sweep(self: Arc<Self>) {
         thread::spawn(move || {
             let pi = &self.pi;
-            pi.keychain.sweep(&pi.config(), &(pi.projects)());
+            pi.keychain.sweep(&pi.config(), &pi.projects);
         });
     }
 

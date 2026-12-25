@@ -383,23 +383,25 @@ impl AppView {
         let busy = screen.providers.step.is_some() || screen.client.is_none();
         let mine = screen.providers.step.as_ref().filter(|(of, _)| of == id);
         let note = screen.providers.note.as_ref().filter(|(of, _)| of == id);
-        let buttons = actions(provider).into_iter().map(|(label, intent)| {
-            let id = id.clone();
-            Button::new(SharedString::from(format!("{intent:?}-{id}")))
-                .label(label)
-                .small()
-                .disabled(busy)
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.want(&id, intent, window, cx)),
-                )
-        });
-        let buttons: Vec<_> = buttons.collect();
-        let is_for_pi = buttons.is_empty() && provider.state == ProviderState::NotConnected;
         let trouble = self.session.as_ref().and_then(|s| {
             let chat = &s.as_ref().chat;
             chat.trouble.as_ref()
         });
         let attention = attention(provider, trouble);
+        let buttons = actions(provider, attention.is_some())
+            .into_iter()
+            .map(|(label, intent)| {
+                let id = id.clone();
+                Button::new(SharedString::from(format!("{intent:?}-{id}")))
+                    .label(label)
+                    .small()
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.want(&id, intent, window, cx)),
+                    )
+            });
+        let buttons: Vec<_> = buttons.collect();
+        let is_for_pi = buttons.is_empty() && provider.state == ProviderState::NotConnected;
         let color = match provider.state {
             _ if attention.is_some() => theme.danger,
             ProviderState::Connected => theme.success,
