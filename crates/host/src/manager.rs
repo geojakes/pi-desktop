@@ -16,11 +16,12 @@ use std::thread;
 use std::time::Duration;
 
 use pi_session_protocol::{
-    ApiProblem, ChangeFolder, ChangeSession, CreateSession, Folder, SessionInfo, SessionList,
-    Status,
+    ApiProblem, ChangeFolder, ChangeSession, CreateSession, FindFiles, Folder, FoundFiles,
+    SessionInfo, SessionList, Status,
 };
 use serde_json::json;
 
+use crate::files::Files;
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
 use crate::launch::{self, PiFinder};
@@ -95,6 +96,7 @@ pub struct Manager {
     pub pi: Arc<PiFinder>,
     guard: PathBuf,
     pub providers: Providers,
+    files: Files,
     loaded: Mutex<HashMap<String, Slot>>,
     /// Held while a session is made, so that a repeated request waits for
     /// the first one's session.
@@ -126,6 +128,7 @@ impl Manager {
             pi,
             guard,
             providers,
+            files: Files::default(),
             loaded: Mutex::default(),
             making: Mutex::new(()),
             retiring: Mutex::new(()),
@@ -451,6 +454,11 @@ impl Manager {
         for session in self.all_loaded() {
             session.renew_pi();
         }
+    }
+
+    pub fn find_files(&self, id: &str, wanted: &FindFiles) -> Result<FoundFiles, Problem> {
+        let folder = self.info(id)?.workspace.folder.to_string();
+        Ok(self.files.find(Path::new(&folder), &wanted.text))
     }
 
     /// Stops the session's Pi. The next command starts it again.

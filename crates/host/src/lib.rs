@@ -8,6 +8,7 @@
 #![cfg(unix)]
 
 pub mod api;
+pub mod files;
 pub mod index;
 pub mod journal;
 pub mod launch;

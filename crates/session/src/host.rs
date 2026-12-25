@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pi_session_protocol::{
-    ApiError, ApiProblem, ChangeFolder, ChangeSession, CreateSession, Folder, PiCheck, SessionInfo,
-    SessionList,
+    ApiError, ApiProblem, ChangeFolder, ChangeSession, CreateSession, FindFiles, Folder,
+    FoundFiles, PiCheck, SessionInfo, SessionList,
 };
 use pi_session_wire as wire;
 use serde::Deserialize;
@@ -156,6 +156,13 @@ impl Host {
     pub fn create(&self, request: &CreateSession) -> Result<SessionInfo, ApiFailure> {
         let body = serde_json::to_string(request).expect("serializes");
         self.call("POST", "/sessions", &body)
+    }
+
+    /// Looks for files in the session's folder by a part of their path.
+    pub fn find_files(&self, session: &str, text: &str) -> Result<FoundFiles, ApiFailure> {
+        let body = FindFiles { text: text.into() };
+        let body = serde_json::to_string(&body).expect("serializes");
+        self.call("POST", &format!("/sessions/{session}/files"), &body)
     }
 
     /// Stops the session's Pi. The next command starts it again.

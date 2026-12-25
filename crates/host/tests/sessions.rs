@@ -1828,3 +1828,19 @@ fn an_answer_is_kept_but_never_typed_text() {
         assert!(!hit, "{} has the typed text", file.display());
     }
 }
+
+#[test]
+fn files_are_found_in_the_sessions_own_folder() {
+    let desk = Desk::new(&[("app", "chat 0"), ("other", "chat 0")]);
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let other = desk.create(&host, "other");
+    std::fs::write(desk.dir.join("app/my notes.md"), "").unwrap();
+    std::fs::write(desk.dir.join("other/nothing.md"), "").unwrap();
+    let find = |id: &str, text: &str| host.find_files(id, text).unwrap().files;
+    assert_eq!(find(&app.id, "NOTE"), ["my notes.md"]);
+    assert!(find(&other.id, "note").is_empty());
+    // No text gets out of the folder.
+    assert!(find(&app.id, "../other/nothing").is_empty());
+    assert!(host.find_files("no-such-session", "").is_err());
+}

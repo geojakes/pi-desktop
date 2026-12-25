@@ -11,6 +11,7 @@ name = "pi-host"
 path = "src/main.rs"
 
 [dependencies]
+ignore = "0.4.35"
 nix = { version = "0.32", features = ["fs", "poll", "process", "resource", "signal", "user"] }
 pi-session-protocol = { path = "../../protocol/rust" }
 pi-session-wire = { path = "../wire" }
@@ -19,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 signal-hook = "0.4"
 thiserror.workspace = true
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 fake-pi = { path = "../../protocol/fake-pi" }

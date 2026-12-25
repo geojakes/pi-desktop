@@ -969,3 +969,31 @@ export interface ProviderFailed {
    */
   refused?: boolean;
 }
+/**
+ * The body of `POST /sessions/{id}/files`, which looks for files in the session's folder. The answer is FoundFiles.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "FindFiles".
+ */
+export interface FindFiles {
+  /**
+   * A part of the path, in any case. With an empty one, the files at the top come first.
+   */
+  text: string;
+}
+/**
+ * Files and folders, without `.git` and what Git ignores.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "FoundFiles".
+ */
+export interface FoundFiles {
+  /**
+   * Paths from the session's folder with `/` between the names, the best fit first, and not more than a user would look through. A folder ends with `/`.
+   */
+  files: string[];
+  /**
+   * The folder has more in it than the host looks at.
+   */
+  partial?: boolean;
+}

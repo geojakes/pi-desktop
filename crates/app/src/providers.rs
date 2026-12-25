@@ -549,6 +549,9 @@ impl AppView {
     }
 }
 
+/// Opening a session closes the screen too.
+pub const STAY: &str = "Leaving this screen ends the sign-in.";
+
 /// What to do on the page where the user goes on, and the button for it.
 fn render_page(page: &Page, cx: &App) -> (Div, Button) {
     let (url, code) = (page.url.clone(), page.code.clone());
@@ -565,7 +568,8 @@ fn render_page(page: &Page, cx: &App) -> (Div, Button) {
                 .font_family("monospace")
                 .text_color(cx.theme().foreground)
                 .child(code)
-        }));
+        }))
+        .child(STAY);
     let button = Button::new("step-page")
         .label(label)
         .on_click(move |_, _, cx| {
