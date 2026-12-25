@@ -974,6 +974,94 @@
         }
       }
     },
+    "SessionChanges": {
+      "description": "The answer to `GET /sessions/{id}/changes`: how the files in the session's folder differ from an earlier state that Git knows. Whoever changed them. Asking changes nothing in the folder, and runs no program that the repository's own settings name.",
+      "type": "object",
+      "required": [
+        "since",
+        "files"
+      ],
+      "properties": {
+        "since": {
+          "$ref": "#/$defs/ChangesSince"
+        },
+        "hadChanges": {
+          "description": "When the session started, there were changes already that were not committed. They are among the files too.",
+          "type": "boolean",
+          "default": false
+        },
+        "partial": {
+          "description": "There are more files than are listed.",
+          "type": "boolean",
+          "default": false
+        },
+        "files": {
+          "description": "By path. Files that Git ignores are not among them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChangedFile"
+          }
+        }
+      }
+    },
+    "ChangesSince": {
+      "description": "What the files are compared with. `start`: the commit that was checked out when the session started. The others compare with the last commit: `startUnknown` if the host did not note that commit, `startGone` if it is not a part of the current branch any more. With `noGit` and `gitMissing` nothing is compared: the folder does not use Git, or Git is not installed.",
+      "type": "string",
+      "enum": [
+        "start",
+        "startUnknown",
+        "startGone",
+        "noGit",
+        "gitMissing"
+      ]
+    },
+    "ChangedFile": {
+      "description": "A file that is not as it was.",
+      "type": "object",
+      "required": [
+        "path",
+        "status"
+      ],
+      "properties": {
+        "path": {
+          "description": "From the session's folder, with `/` between the names. Another Git repository in the folder that is new ends with `/`.",
+          "type": "string"
+        },
+        "oldPath": {
+          "description": "The name that a renamed file had.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ChangedFileStatus"
+        },
+        "hunks": {
+          "description": "The parts of a unified diff, without the names of the file above them. Not there if no line changed, and if they are not shown.",
+          "type": "string"
+        },
+        "notShown": {
+          "$ref": "#/$defs/NotShown"
+        }
+      }
+    },
+    "ChangedFileStatus": {
+      "type": "string",
+      "enum": [
+        "added",
+        "deleted",
+        "modified",
+        "renamed"
+      ]
+    },
+    "NotShown": {
+      "description": "Why the lines of a changed file are not told. `binary`: it is not text. `large`: it, or its diff, is very large. `kind`: it became another kind of file, such as a link. `limit`: the files before it have used up what one answer can hold.",
+      "type": "string",
+      "enum": [
+        "binary",
+        "large",
+        "kind",
+        "limit"
+      ]
+    },
     "ApiError": {
       "description": "The body of every answer of the session API with a status of 400 or more.",
       "type": "object",

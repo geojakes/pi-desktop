@@ -11,6 +11,7 @@
 //! - [`Providers`] is what a window shows of the model providers.
 //! - [`McpServers`] is what it shows of the MCP servers.
 //! - [`Finder`] finds the files that they mention with `@`.
+//! - [`Changes`] is what it shows of the files that changed in the folder.
 //! - [`Drafts`] keeps what they have not sent.
 //!
 //! No UI code, so all of it is tested against pi-host and Fake Pi.
@@ -18,6 +19,7 @@
 #![cfg(unix)]
 
 mod change;
+mod changes;
 mod chat;
 mod client;
 mod controls;
@@ -36,6 +38,7 @@ mod transcript;
 mod trouble;
 
 pub use change::{ChangeKind, FileChange};
+pub use changes::{Changes, Review, ReviewedFile, review};
 pub use chat::{Chat, Connection, Question, Reply, Todo};
 pub use client::{SessionClient, Update};
 pub use controls::{Controls, Model, SlashCommand};

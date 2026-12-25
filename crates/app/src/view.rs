@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    ApiFailure, Drafts, Effect, Host, Left, ListClient, ListUpdate, Purpose, Reply, Room,
+    ApiFailure, Changes, Drafts, Effect, Host, Left, ListClient, ListUpdate, Purpose, Reply, Room,
     SessionClient, SignIns, Starter, Update, When, provider_name,
 };
 use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, Status, Workspace};
@@ -22,6 +22,7 @@ use crate::mcp::McpScreen;
 use crate::open::OpenSession;
 use crate::prompt::{self, PromptBox, StopPi};
 use crate::providers::ProvidersScreen;
+use crate::review::ReviewScreen;
 use crate::rows::Rows;
 use crate::sidebar::{self, Asking, Sidebar};
 use crate::transcript::{is_shown, render_item, render_message};
@@ -56,6 +57,8 @@ pub struct AppView {
     pub providers: Option<ProvidersScreen>,
     /// The same.
     pub mcp: Option<McpScreen>,
+    /// The same.
+    pub review: Option<ReviewScreen>,
     pub sign_ins: SignIns,
     pub rows: Rows,
 }
@@ -108,6 +111,7 @@ impl AppView {
             card: None,
             providers: None,
             mcp: None,
+            review: None,
             sign_ins: SignIns::default(),
             rows: Rows::new(),
         };
@@ -115,6 +119,7 @@ impl AppView {
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.look_at_sign_ins(true, window, cx);
+                view.look_at_changes(window, cx);
             }
         })
         .detach();
@@ -447,6 +452,7 @@ impl AppView {
             self.providers = None;
         }
         self.mcp = None;
+        self.review = None;
         let id = info.id.to_string();
         if self.current_session() == Some(&id) {
             return self.focus_prompt(window, cx);
@@ -459,6 +465,7 @@ impl AppView {
         if let Some(session) = self.left.take(&id) {
             session.prompt.focus(window, cx);
             self.session = Some(session);
+            self.look_at_changes(window, cx);
             // Draws the card, if there is a question.
             return self.apply(&id, Vec::new(), window, cx);
         }
@@ -487,6 +494,7 @@ impl AppView {
         self.session = Some(OpenSession {
             room: Room::new(id, client),
             folder: info.workspace.folder.as_str().into(),
+            changes: Changes::default(),
             prompt,
             drafts: self.drafts.clone(),
             drawn: RefCell::default(),
@@ -528,6 +536,7 @@ impl AppView {
             || self.sidebar.is_renaming()
             || self.card.is_some()
             || self.mcp.is_some()
+            || self.review.is_some()
     }
 
     /// The latest run ended because of a sign-in: why, and what helps.
@@ -598,7 +607,11 @@ impl AppView {
         let Some(session) = self.session_mut(id) else {
             return;
         };
+        // What it knows about the folder is old after that.
+        let is_done = |s: &OpenSession| s.room.chat.loaded && !s.room.chat.is_working();
+        let was_done = is_done(session);
         session.apply(updates, window, cx);
+        let ended = !was_done && is_done(session);
         self.left.let_go();
         let Some(session) = self.session.as_ref().filter(|s| s.room.id == id) else {
             return;
@@ -608,6 +621,9 @@ impl AppView {
             self.card = first.map(|d| QuestionCard::new(d.clone(), window, cx));
         }
         self.look_at_sign_ins(false, window, cx);
+        if ended {
+            self.look_at_changes(window, cx);
+        }
         cx.notify();
     }
 
@@ -774,6 +790,7 @@ impl AppView {
                             .child(line),
                     ),
             )
+            .children(self.changes_button(cx))
     }
 
     /// Problems that the user can do something about.
@@ -972,6 +989,11 @@ impl Render for AppView {
                 .children(self.mcp.as_ref().map(|screen| self.render_mcp(screen, cx)))
                 .children(trust)
                 .children(asking),
+            None if self.review.is_some() => main
+                .child(self.banners(cx))
+                .children(self.review.as_ref().and_then(|s| self.render_review(s, cx)))
+                .children(trust)
+                .children(asking),
             None => main
                 .child(self.header(cx))
                 .child(self.banners(cx))
@@ -991,7 +1013,10 @@ impl Render for AppView {
                 if this.sidebar.stop_renaming() {
                     return cx.notify();
                 }
-                if this.leave_providers(window, cx) || this.leave_mcp(window, cx) {
+                if this.leave_providers(window, cx)
+                    || this.leave_mcp(window, cx)
+                    || this.leave_review(window, cx)
+                {
                     return;
                 }
                 let writing = this.session.as_ref();
@@ -1001,7 +1026,8 @@ impl Render for AppView {
                 }
             }))
             .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
-                if this.shown_providers().is_none() && this.mcp.is_none() {
+                let is_chat = this.mcp.is_none() && this.review.is_none();
+                if this.shown_providers().is_none() && is_chat {
                     this.add_files(files.paths(), window, cx);
                 }
             }))

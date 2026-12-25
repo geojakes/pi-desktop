@@ -70,6 +70,7 @@ impl AppView {
         // The old one goes first: it has a connection.
         self.mcp = None;
         self.providers = None;
+        self.review = None;
         let (tx, mut rx) = unbounded::<McpUpdate>();
         let connect = cx.background_executor().spawn(async move {
             McpClient::connect(&host, move |update| {

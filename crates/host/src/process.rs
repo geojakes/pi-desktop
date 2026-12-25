@@ -228,6 +228,31 @@ pub fn run_unless(
     needless: impl Fn() -> bool,
     busy: Busy,
 ) -> Result<Finished, String> {
+    let (code, stdout) = run_until(cmd, input, limit, u64::MAX, needless, busy)?;
+    Ok(Finished {
+        code,
+        stdout: String::from_utf8_lossy(&stdout).trim().to_owned(),
+    })
+}
+
+/// Like [`run`], but returns the first `most` bytes that the program writes,
+/// as they are. It cannot write more, which ends most programs.
+pub fn read_from(
+    cmd: &mut Command,
+    limit: Duration,
+    most: u64,
+) -> Result<(Option<i32>, Vec<u8>), String> {
+    run_until(cmd, "", limit, most, || false, Arc::new(|| false))
+}
+
+fn run_until(
+    cmd: &mut Command,
+    input: &str,
+    limit: Duration,
+    most: u64,
+    needless: impl Fn() -> bool,
+    busy: Busy,
+) -> Result<(Option<i32>, Vec<u8>), String> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     // SAFETY: setsid is async-signal-safe. Without a session of its own, an
     // interactive shell would fight over the terminal pi-host runs in.
@@ -248,10 +273,10 @@ pub fn run_unless(
         .take()
         .expect("piped")
         .write_all(input.as_bytes());
-    let mut out = child.stdout.take().expect("piped");
+    let mut out = child.stdout.take().expect("piped").take(most);
     let (send, output) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = [0; 4096];
+        let mut buf = [0; 16 * 1024];
         while let Ok(n @ 1..) = out.read(&mut buf) {
             if send.send(buf[..n].to_vec()).is_err() {
                 break;
@@ -287,10 +312,7 @@ pub fn run_unless(
     while let Ok(bytes) = output.recv_timeout(Duration::from_millis(100)) {
         stdout.extend(bytes);
     }
-    Ok(Finished {
-        code: status.code(),
-        stdout: String::from_utf8_lossy(&stdout).trim().to_owned(),
-    })
+    Ok((status.code(), stdout))
 }
 
 /// Kills the helpers that are running, and lets no new one start. One that stays busy is left to end by

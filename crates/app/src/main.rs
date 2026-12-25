@@ -18,6 +18,7 @@ mod open;
 mod pictures;
 mod prompt;
 mod providers;
+mod review;
 mod rows;
 mod sidebar;
 mod transcript;

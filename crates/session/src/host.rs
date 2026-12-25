@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pi_session_protocol::{
     ApiError, ApiProblem, ChangeFolder, ChangeSession, CreateSession, FindFiles, Folder,
-    FoundFiles, PiCheck, SessionInfo, SessionList,
+    FoundFiles, PiCheck, SessionChanges, SessionInfo, SessionList,
 };
 use pi_session_wire as wire;
 use serde::Deserialize;
@@ -163,6 +163,11 @@ impl Host {
         let body = FindFiles { text: text.into() };
         let body = serde_json::to_string(&body).expect("serializes");
         self.call("POST", &format!("/sessions/{session}/files"), &body)
+    }
+
+    /// What is different in the session's folder since it started.
+    pub fn changes(&self, session: &str) -> Result<SessionChanges, ApiFailure> {
+        self.call("GET", &format!("/sessions/{session}/changes"), "")
     }
 
     /// Stops the session's Pi. The next command starts it again.

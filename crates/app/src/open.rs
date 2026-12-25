@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::{Context, Task, Window};
-use pi_session::{Drafts, Picture, Room, Update};
+use pi_session::{Changes, Drafts, Picture, Room, Update};
 
 use crate::pictures::Thumbnail;
 use crate::prompt::PromptBox;
@@ -16,6 +16,8 @@ type Drawn = HashMap<*const u8, (Picture, Option<Thumbnail>)>;
 pub struct OpenSession {
     pub room: Room,
     pub folder: PathBuf,
+    /// Of the files in the folder.
+    pub changes: Changes,
     pub prompt: PromptBox,
     pub drafts: Drafts,
     /// By where their data is. That stays there as long as it is here.

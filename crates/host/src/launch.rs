@@ -168,7 +168,7 @@ pub fn find_pi(env: &Env) -> Result<PathBuf, String> {
         .ok_or_else(|| "Pi is not installed. Get it from https://pi.dev.".into())
 }
 
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
