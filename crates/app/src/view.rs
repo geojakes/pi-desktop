@@ -18,6 +18,7 @@ use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, Status, Wor
 
 use crate::card::{self, QuestionCard};
 use crate::dock;
+use crate::mcp::McpScreen;
 use crate::open::OpenSession;
 use crate::prompt::{self, PromptBox, StopPi};
 use crate::providers::ProvidersScreen;
@@ -53,6 +54,8 @@ pub struct AppView {
     card: Option<QuestionCard>,
     /// Shown in place of the session.
     pub providers: Option<ProvidersScreen>,
+    /// The same.
+    pub mcp: Option<McpScreen>,
     pub sign_ins: SignIns,
     pub rows: Rows,
 }
@@ -104,6 +107,7 @@ impl AppView {
             _list: None,
             card: None,
             providers: None,
+            mcp: None,
             sign_ins: SignIns::default(),
             rows: Rows::new(),
         };
@@ -442,6 +446,7 @@ impl AppView {
         if self.shown_providers().is_some() {
             self.providers = None;
         }
+        self.mcp = None;
         let id = info.id.to_string();
         if self.current_session() == Some(&id) {
             return self.focus_prompt(window, cx);
@@ -522,6 +527,7 @@ impl AppView {
         self.session.as_ref().is_some_and(typed)
             || self.sidebar.is_renaming()
             || self.card.is_some()
+            || self.mcp.is_some()
     }
 
     /// The latest run ended because of a sign-in: why, and what helps.
@@ -961,6 +967,11 @@ impl Render for AppView {
                 .child(self.render_providers(screen, cx))
                 .children(trust)
                 .children(asking),
+            None if self.mcp.is_some() => main
+                .child(self.banners(cx))
+                .children(self.mcp.as_ref().map(|screen| self.render_mcp(screen, cx)))
+                .children(trust)
+                .children(asking),
             None => main
                 .child(self.header(cx))
                 .child(self.banners(cx))
@@ -980,7 +991,7 @@ impl Render for AppView {
                 if this.sidebar.stop_renaming() {
                     return cx.notify();
                 }
-                if this.leave_providers(window, cx) {
+                if this.leave_providers(window, cx) || this.leave_mcp(window, cx) {
                     return;
                 }
                 let writing = this.session.as_ref();
@@ -990,7 +1001,7 @@ impl Render for AppView {
                 }
             }))
             .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
-                if this.shown_providers().is_none() {
+                if this.shown_providers().is_none() && this.mcp.is_none() {
                     this.add_files(files.paths(), window, cx);
                 }
             }))

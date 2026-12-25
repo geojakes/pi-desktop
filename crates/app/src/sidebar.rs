@@ -172,16 +172,28 @@ impl AppView {
                 )
             })
             .child(
-                div().p_2().border_t_1().border_color(border).child(
-                    Button::new("model-providers")
-                        .label("Model providers")
-                        .ghost()
-                        .small()
-                        .disabled(self.host().is_none())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_providers(Purpose::Browse, window, cx);
-                        })),
-                ),
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("model-providers")
+                            .label("Model providers")
+                            .ghost()
+                            .small()
+                            .disabled(self.host().is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_providers(Purpose::Browse, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("mcp-servers")
+                            .label("MCP servers")
+                            .ghost()
+                            .small()
+                            .disabled(self.host().is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.show_mcp(window, cx))),
+                    ),
             )
     }
 

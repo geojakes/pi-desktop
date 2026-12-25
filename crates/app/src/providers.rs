@@ -130,6 +130,7 @@ impl AppView {
         self.providers = None;
         let screen = ProvidersScreen::new(purpose, host, window, cx);
         if screen.is_shown() {
+            self.mcp = None;
             screen.focus.focus(window, cx);
         }
         self.providers = Some(screen);

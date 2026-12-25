@@ -9,6 +9,7 @@
 //! - [`Room`] is the two together, with the rules for what the user has sent.
 //!   [`Left`] holds the sessions that they have gone away from.
 //! - [`Providers`] is what a window shows of the model providers.
+//! - [`McpServers`] is what it shows of the MCP servers.
 //! - [`Finder`] finds the files that they mention with `@`.
 //! - [`Drafts`] keeps what they have not sent.
 //!
@@ -23,6 +24,8 @@ mod drafts;
 mod events;
 mod host;
 mod list;
+mod live;
+mod mcp;
 mod mentions;
 mod message;
 mod providers;
@@ -38,6 +41,11 @@ pub use drafts::Drafts;
 pub use events::{AssistantEvent, Event};
 pub use host::{ApiFailure, Host, Starter};
 pub use list::{Group, ListClient, ListUpdate, ago, groups};
+pub use live::{Live, Topic};
+pub use mcp::{
+    McpClient, McpIntent, McpServers, McpStep, McpUpdate, describe_server, new_server,
+    server_actions, server_confirmation,
+};
 pub use mentions::{Finder, Mention, mention};
 pub use message::{Message, Picture, When};
 pub use providers::{

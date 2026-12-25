@@ -84,6 +84,28 @@ export type ProvidersHostMessage =
  * via the `definition` "KeyLeft".
  */
 export type KeyLeft = string;
+/**
+ * A message from a client to a local host on the WebSocket at `GET /mcp/live`, about the MCP servers that the user's Pi has everywhere, in the terminal too. The first one is `list`. The host answers each of the others with one `done`, `cancelled` or `failed`, and does one at a time. Closing the connection cancels a sign-in. Neither side may keep or log these messages: a command can contain a key.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpClientMessage".
+ */
+export type McpClientMessage =
+  | ListMcpServersMessage
+  | AddMcpServerMessage
+  | RemoveMcpServerMessage
+  | TurnMcpServerMessage
+  | SignInMcpServerMessage
+  | SignOutMcpServerMessage
+  | CancelMcpMessage;
+/**
+ * A message from a local host to a client on the WebSocket at `GET /mcp/live`.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpHostMessage".
+ */
+export type McpHostMessage =
+  McpServersMessage | McpProgressMessage | McpDoneMessage | McpCancelledMessage | McpFailedMessage;
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -103,6 +125,8 @@ export interface PiSessionProtocol {
   changeFolder?: ChangeFolder;
   providersClient?: ProvidersClientMessage;
   providersHost?: ProvidersHostMessage;
+  mcpClient?: McpClientMessage;
+  mcpHost?: McpHostMessage;
 }
 /**
  * The first message on every connection. The host answers with `welcome` or `refused`.
@@ -968,6 +992,215 @@ export interface ProviderFailed {
    * The provider says that the key is wrong. It was not saved.
    */
   refused?: boolean;
+}
+/**
+ * Connects to all servers to see how they are. This runs the programs of those with a command. The list comes at once, and again when more is known.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ListMcpServersMessage".
+ */
+export interface ListMcpServersMessage {
+  /**
+   * See ListMcpServersMessage.
+   */
+  list: {
+    /**
+     * Also list the servers that this project brings along, if the user trusts it.
+     */
+    folder?: string;
+  };
+}
+/**
+ * Saves a server. It fails if there is one of that name. The user has agreed to run the command.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "AddMcpServerMessage".
+ */
+export interface AddMcpServerMessage {
+  add: NewMcpServer;
+}
+/**
+ * Has a `url` or a `command`.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "NewMcpServer".
+ */
+export interface NewMcpServer {
+  /**
+   * Letters, digits, `_` and `-`.
+   */
+  name: string;
+  /**
+   * Of a server that speaks streamable HTTP.
+   */
+  url?: string;
+  /**
+   * One program, without its arguments. It is not run by a shell.
+   */
+  command?: string;
+  args?: string[];
+}
+/**
+ * Removes a server and its sign-in.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "RemoveMcpServerMessage".
+ */
+export interface RemoveMcpServerMessage {
+  remove: McpServerName;
+}
+/**
+ * Which server.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpServerName".
+ */
+export interface McpServerName {
+  name: string;
+}
+/**
+ * Turns a server on or off.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "TurnMcpServerMessage".
+ */
+export interface TurnMcpServerMessage {
+  /**
+   * See TurnMcpServerMessage.
+   */
+  turn: {
+    name: string;
+    on: boolean;
+  };
+}
+/**
+ * Signs in to a server. The host's Pi opens the browser.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "SignInMcpServerMessage".
+ */
+export interface SignInMcpServerMessage {
+  signIn: McpServerName;
+}
+/**
+ * Deletes the sign-in for a server.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "SignOutMcpServerMessage".
+ */
+export interface SignOutMcpServerMessage {
+  signOut: McpServerName;
+}
+/**
+ * Stops a sign-in.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "CancelMcpMessage".
+ */
+export interface CancelMcpMessage {
+  cancel: {};
+}
+/**
+ * All servers. Each message is complete.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpServersMessage".
+ */
+export interface McpServersMessage {
+  servers: McpServer[];
+  /**
+   * Entries that Pi cannot use, for people to read.
+   */
+  problems?: string[];
+}
+/**
+ * An MCP server in Pi's settings.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpServer".
+ */
+export interface McpServer {
+  name: string;
+  /**
+   * Its URL, or its command with the arguments.
+   */
+  target: string;
+  /**
+   * `unknown`: only a session can tell.
+   */
+  state: "checking" | "connected" | "needsSignIn" | "failed" | "off" | "unknown";
+  /**
+   * With `connected`: their names.
+   */
+  tools?: string[];
+  /**
+   * With `failed`: why, for people to read.
+   */
+  error?: string;
+  /**
+   * The project brings it along. It cannot be changed here.
+   */
+  fromProject?: boolean;
+  /**
+   * A sign-in is saved, which can be deleted.
+   */
+  signedIn?: boolean;
+}
+/**
+ * The user has to go on in the browser.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpProgressMessage".
+ */
+export interface McpProgressMessage {
+  /**
+   * See McpProgressMessage.
+   */
+  progress: {
+    /**
+     * The page that is open there, with `http` or `https`.
+     */
+    url: string;
+  };
+}
+/**
+ * It worked. The next list shows it.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpDoneMessage".
+ */
+export interface McpDoneMessage {
+  done: McpServerName;
+}
+/**
+ * Nothing was changed.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpCancelledMessage".
+ */
+export interface McpCancelledMessage {
+  cancelled: McpServerName;
+}
+/**
+ * It did not work.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "McpFailedMessage".
+ */
+export interface McpFailedMessage {
+  /**
+   * See McpFailedMessage.
+   */
+  failed: {
+    /**
+     * Not there if it is about the list.
+     */
+    name?: string;
+    /**
+     * For people to read.
+     */
+    message: string;
+  };
 }
 /**
  * The body of `POST /sessions/{id}/files`, which looks for files in the session's folder. The answer is FoundFiles.

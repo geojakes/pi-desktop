@@ -302,6 +302,43 @@ mod tests {
     }
 
     #[test]
+    fn messages_about_mcp_servers_are_valid() {
+        for message in [
+            json!({"list": {}}),
+            json!({"list": {"folder": "/a"}}),
+            json!({"add": {"name": "docs", "url": "https://example.com/mcp"}}),
+            json!({"add": {"name": "docs", "command": "npx", "args": ["-y", "x"]}}),
+            json!({"remove": {"name": "docs"}}),
+            json!({"turn": {"name": "docs", "on": false}}),
+            json!({"signIn": {"name": "docs"}}),
+            json!({"signOut": {"name": "docs"}}),
+            json!({"cancel": {}}),
+        ] {
+            check("mcpClient", message.clone());
+            let read: McpClientMessage = decode(&message.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), message);
+        }
+        for message in [
+            json!({"servers": [
+                {"name": "docs", "target": "https://a", "state": "needsSignIn"},
+                {"name": "git", "target": "x y", "state": "connected", "tools": ["a"],
+                    "signedIn": true},
+                {"name": "its", "target": "z", "state": "unknown", "fromProject": true},
+                {"name": "bad", "target": "z", "state": "failed", "error": "No."},
+            ], "problems": ["mcp.json: no"]}),
+            json!({"progress": {"url": "https://a/authorize"}}),
+            json!({"done": {"name": "docs"}}),
+            json!({"cancelled": {"name": "docs"}}),
+            json!({"failed": {"name": "docs", "message": "No."}}),
+            json!({"failed": {"message": "Pi could not start."}}),
+        ] {
+            check("mcpHost", message.clone());
+            decode::<McpHostMessage>(&message.to_string()).unwrap();
+        }
+        reject("mcpClient", json!({"signIn": {}}));
+    }
+
+    #[test]
     fn unicode_separators_stay_inside_one_line() {
         let m = ClientMessage::command("k", json!({"type":"prompt","message":"a\u{2028}b\nc"}));
         let line = encode(&m);

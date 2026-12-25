@@ -33,7 +33,11 @@ impl AsRef<Room> for OpenSession {
 
 impl OpenSession {
     pub fn apply(&mut self, updates: Vec<Update>, window: &mut Window, cx: &mut Context<AppView>) {
+        let chosen = self.chosen_model(cx);
         let outcome = self.room.apply(updates);
+        if let Some(model) = chosen.filter(|m| self.chosen_model(cx).as_ref() != Some(m)) {
+            self.keep_chosen(&model, cx);
+        }
         if !outcome.back.is_empty() {
             self.prompt.put_before(outcome.back, window, cx);
         }

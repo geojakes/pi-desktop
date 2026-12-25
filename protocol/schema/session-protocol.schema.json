@@ -46,6 +46,12 @@
     },
     "providersHost": {
       "$ref": "#/$defs/ProvidersHostMessage"
+    },
+    "mcpClient": {
+      "$ref": "#/$defs/McpClientMessage"
+    },
+    "mcpHost": {
+      "$ref": "#/$defs/McpHostMessage"
     }
   },
   "$defs": {
@@ -1080,6 +1086,355 @@
         "retired": {
           "description": "False if a session is working or waits for an answer. The host then carries on.",
           "type": "boolean"
+        }
+      }
+    },
+    "McpClientMessage": {
+      "description": "A message from a client to a local host on the WebSocket at `GET /mcp/live`, about the MCP servers that the user's Pi has everywhere, in the terminal too. The first one is `list`. The host answers each of the others with one `done`, `cancelled` or `failed`, and does one at a time. Closing the connection cancels a sign-in. Neither side may keep or log these messages: a command can contain a key.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ListMcpServersMessage"
+        },
+        {
+          "$ref": "#/$defs/AddMcpServerMessage"
+        },
+        {
+          "$ref": "#/$defs/RemoveMcpServerMessage"
+        },
+        {
+          "$ref": "#/$defs/TurnMcpServerMessage"
+        },
+        {
+          "$ref": "#/$defs/SignInMcpServerMessage"
+        },
+        {
+          "$ref": "#/$defs/SignOutMcpServerMessage"
+        },
+        {
+          "$ref": "#/$defs/CancelMcpMessage"
+        }
+      ]
+    },
+    "ListMcpServersMessage": {
+      "description": "Connects to all servers to see how they are. This runs the programs of those with a command. The list comes at once, and again when more is known.",
+      "type": "object",
+      "required": [
+        "list"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "list": {
+          "description": "See ListMcpServersMessage.",
+          "type": "object",
+          "required": [],
+          "properties": {
+            "folder": {
+              "description": "Also list the servers that this project brings along, if the user trusts it.",
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "AddMcpServerMessage": {
+      "description": "Saves a server. It fails if there is one of that name. The user has agreed to run the command.",
+      "type": "object",
+      "required": [
+        "add"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "add": {
+          "$ref": "#/$defs/NewMcpServer"
+        }
+      }
+    },
+    "RemoveMcpServerMessage": {
+      "description": "Removes a server and its sign-in.",
+      "type": "object",
+      "required": [
+        "remove"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "remove": {
+          "$ref": "#/$defs/McpServerName"
+        }
+      }
+    },
+    "TurnMcpServerMessage": {
+      "description": "Turns a server on or off.",
+      "type": "object",
+      "required": [
+        "turn"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "turn": {
+          "description": "See TurnMcpServerMessage.",
+          "type": "object",
+          "required": [
+            "name",
+            "on"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "on": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "SignInMcpServerMessage": {
+      "description": "Signs in to a server. The host's Pi opens the browser.",
+      "type": "object",
+      "required": [
+        "signIn"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "signIn": {
+          "$ref": "#/$defs/McpServerName"
+        }
+      }
+    },
+    "SignOutMcpServerMessage": {
+      "description": "Deletes the sign-in for a server.",
+      "type": "object",
+      "required": [
+        "signOut"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "signOut": {
+          "$ref": "#/$defs/McpServerName"
+        }
+      }
+    },
+    "CancelMcpMessage": {
+      "description": "Stops a sign-in.",
+      "type": "object",
+      "required": [
+        "cancel"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cancel": {
+          "type": "object",
+          "additionalProperties": false
+        }
+      }
+    },
+    "McpServerName": {
+      "description": "Which server.",
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "NewMcpServer": {
+      "description": "Has a `url` or a `command`.",
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Letters, digits, `_` and `-`.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Of a server that speaks streamable HTTP.",
+          "type": "string"
+        },
+        "command": {
+          "description": "One program, without its arguments. It is not run by a shell.",
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "McpHostMessage": {
+      "description": "A message from a local host to a client on the WebSocket at `GET /mcp/live`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/McpServersMessage"
+        },
+        {
+          "$ref": "#/$defs/McpProgressMessage"
+        },
+        {
+          "$ref": "#/$defs/McpDoneMessage"
+        },
+        {
+          "$ref": "#/$defs/McpCancelledMessage"
+        },
+        {
+          "$ref": "#/$defs/McpFailedMessage"
+        }
+      ]
+    },
+    "McpServersMessage": {
+      "description": "All servers. Each message is complete.",
+      "type": "object",
+      "required": [
+        "servers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/McpServer"
+          }
+        },
+        "problems": {
+          "description": "Entries that Pi cannot use, for people to read.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "McpProgressMessage": {
+      "description": "The user has to go on in the browser.",
+      "type": "object",
+      "required": [
+        "progress"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "progress": {
+          "description": "See McpProgressMessage.",
+          "type": "object",
+          "required": [
+            "url"
+          ],
+          "properties": {
+            "url": {
+              "description": "The page that is open there, with `http` or `https`.",
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "McpDoneMessage": {
+      "description": "It worked. The next list shows it.",
+      "type": "object",
+      "required": [
+        "done"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "done": {
+          "$ref": "#/$defs/McpServerName"
+        }
+      }
+    },
+    "McpCancelledMessage": {
+      "description": "Nothing was changed.",
+      "type": "object",
+      "required": [
+        "cancelled"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cancelled": {
+          "$ref": "#/$defs/McpServerName"
+        }
+      }
+    },
+    "McpFailedMessage": {
+      "description": "It did not work.",
+      "type": "object",
+      "required": [
+        "failed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "failed": {
+          "description": "See McpFailedMessage.",
+          "type": "object",
+          "required": [
+            "message"
+          ],
+          "properties": {
+            "name": {
+              "description": "Not there if it is about the list.",
+              "type": "string"
+            },
+            "message": {
+              "description": "For people to read.",
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "McpServer": {
+      "description": "An MCP server in Pi's settings.",
+      "type": "object",
+      "required": [
+        "name",
+        "target",
+        "state"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "description": "Its URL, or its command with the arguments.",
+          "type": "string"
+        },
+        "state": {
+          "description": "`unknown`: only a session can tell.",
+          "type": "string",
+          "enum": [
+            "checking",
+            "connected",
+            "needsSignIn",
+            "failed",
+            "off",
+            "unknown"
+          ]
+        },
+        "tools": {
+          "description": "With `connected`: their names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "description": "With `failed`: why, for people to read.",
+          "type": "string"
+        },
+        "fromProject": {
+          "description": "The project brings it along. It cannot be changed here.",
+          "type": "boolean",
+          "default": false
+        },
+        "signedIn": {
+          "description": "A sign-in is saved, which can be deleted.",
+          "type": "boolean",
+          "default": false
         }
       }
     },

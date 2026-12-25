@@ -12,6 +12,7 @@
 
 mod card;
 mod dock;
+mod mcp;
 mod open;
 mod pictures;
 mod prompt;

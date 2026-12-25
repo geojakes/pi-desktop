@@ -543,6 +543,12 @@ fn model_level_commands_and_pictures() {
         w.ask("What is this?");
         let models = |m: &&serde_json::Value| m["record"]["command"] == "get_available_models";
         assert_eq!(w.seen.iter().filter(models).count(), 1);
+        // The picker asks each time it opens, and shows the old list until then.
+        w.seen.clear();
+        w.room.ask_again("get_available_models");
+        assert!(w.room.chat.controls.models.is_some());
+        w.ask("What is this?");
+        assert_eq!(w.seen.iter().filter(models).count(), 1);
         host.stop(&session.id).unwrap();
         w.until("stopped", |c| c.controls.models.is_none());
     }

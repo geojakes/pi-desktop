@@ -1,15 +1,12 @@
 //! The model providers that Pi can use, and connecting them.
 
-use std::thread;
-
 use pi_session_protocol::{
-    self as proto, Provider, ProviderAsk, ProviderAskKind, ProviderFrom, ProviderState,
-    ProvidersClientMessage, ProvidersHostMessage, SessionInfo, Status,
+    Provider, ProviderAsk, ProviderAskKind, ProviderFrom, ProviderState, ProvidersClientMessage,
+    ProvidersHostMessage, SessionInfo, Status,
 };
-use pi_session_wire as wire;
 use serde_json::json;
 
-use crate::host::{ApiFailure, Host, is_gone, refusal};
+use crate::live::Live;
 use crate::trouble::{Trouble, now_ms};
 
 /// Shown first, in this order.
@@ -22,71 +19,8 @@ const FIRST: &[&str] = &[
     "openrouter",
 ];
 
-/// A connection to the host for as long as the providers are on the screen.
-/// Dropping it cancels what is being done.
-pub struct ProvidersClient {
-    sender: wire::Sender,
-    closer: wire::Closer,
-}
-
+pub type ProvidersClient = Live<ProvidersClientMessage>;
 pub type ProvidersUpdate = Result<ProvidersHostMessage, String>;
-
-impl ProvidersClient {
-    /// Blocks until the host has answered. `on_update` is called on a thread
-    /// of the client, last with the reason why the connection has ended.
-    pub fn connect(
-        host: &Host,
-        mut on_update: impl FnMut(ProvidersUpdate) + Send + 'static,
-    ) -> Result<Self, ApiFailure> {
-        let open = || wire::open(host.socket(), "/providers/live");
-        let opened = match open() {
-            Err(e) if is_gone(&e) => {
-                host.ensure()?;
-                open()?
-            }
-            opened => opened?,
-        };
-        let (mut receiver, sender) = match opened {
-            Ok(ends) => ends,
-            Err((404, _)) => {
-                return Err(ApiFailure::Unreachable(
-                    "it is from an older version, and is replaced when no session works".into(),
-                ));
-            }
-            Err((status, body)) => return Err(refusal(status, &body)),
-        };
-        let closer = sender.closer()?;
-        thread::Builder::new()
-            .name("providers".into())
-            .spawn(move || {
-                let why = loop {
-                    match receiver.receive() {
-                        // One of a newer host.
-                        Ok(Some(line)) => {
-                            if let Ok(message) = proto::decode(&line) {
-                                on_update(Ok(message));
-                            }
-                        }
-                        Ok(None) => break "The connection was closed.".into(),
-                        Err(e) => break e.to_string(),
-                    }
-                };
-                on_update(Err(why));
-            })?;
-        Ok(Self { sender, closer })
-    }
-
-    /// If it does not arrive, the connection has ended, and `on_update` says so.
-    pub fn send(&mut self, message: &ProvidersClientMessage) {
-        let _ = self.sender.send([&*proto::encode(message)]);
-    }
-}
-
-impl Drop for ProvidersClient {
-    fn drop(&mut self) {
-        self.closer.close();
-    }
-}
 
 /// What the user is told about a provider after they did something.
 #[derive(Debug, Clone, PartialEq, Eq)]

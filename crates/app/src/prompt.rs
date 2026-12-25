@@ -271,6 +271,26 @@ impl OpenSession {
         Some(files.into_iter().map(row).collect())
     }
 
+    /// The model that Return would choose. `None` if no models are shown.
+    pub fn chosen_model(&self, cx: &App) -> Option<String> {
+        if !matches!(self.prompt.list, List::Models { .. }) {
+            return None;
+        }
+        let rows = self.rows(cx)?;
+        let row = rows.get(self.prompt.chosen.min(rows.len().saturating_sub(1)));
+        Some(row.map(|r| r.detail.clone()).unwrap_or_default())
+    }
+
+    /// The list of models can change while it is open. The choice stays on its
+    /// model, or goes to the one in use.
+    pub fn keep_chosen(&mut self, model: &str, cx: &App) {
+        let rows = self.rows(cx).unwrap_or_default();
+        let kept = rows.iter().position(|r| r.detail == model);
+        let kept = kept.or_else(|| rows.iter().position(|r| r.current));
+        self.prompt.chosen = kept.unwrap_or(0);
+        self.prompt.scroll.scroll_to_item(self.prompt.chosen);
+    }
+
     /// The list is Pi's to tell, and Pi has not yet.
     fn list_is_loading(&self, cx: &App) -> bool {
         let c = &self.room.chat.controls;
@@ -289,7 +309,9 @@ impl OpenSession {
             List::Typing if self.prompt.typed_command(cx).is_some() => {
                 self.room.ask("get_commands")
             }
-            List::Models { .. } => self.room.ask("get_available_models"),
+            // While Pi starts, it can name models that the account does not
+            // have, so its first answer must not stay.
+            List::Models { .. } => self.room.ask_again("get_available_models"),
             List::Levels => self.room.ask("get_available_thinking_levels"),
             _ => {}
         }

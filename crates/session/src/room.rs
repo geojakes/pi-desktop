@@ -108,6 +108,13 @@ impl Room {
         }
     }
 
+    /// Asks Pi also if it has answered before. The old answer stays until the
+    /// new one is here.
+    pub fn ask_again(&mut self, what: &'static str) {
+        self.asked.remove(what);
+        self.ask(what);
+    }
+
     pub fn set(&mut self, command: Value) {
         if command["type"] == "set_model" {
             self.asked.remove("get_available_thinking_levels");
