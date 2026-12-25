@@ -265,8 +265,8 @@ function changes(ids: readonly string[], saved: ReadonlySet<string>) {
   } catch {
     // Never written, or not to be read any more.
   }
-  // Nothing in the file changed after this.
-  const latest = statSync(join(getAgentDir(), "auth.json"), { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+  // Nothing in the file changed after this. Its other time can be set.
+  const latest = statSync(join(getAgentDir(), "auth.json"), { throwIfNoEntry: false })?.ctimeMs ?? Date.now();
   const now: typeof old = {};
   for (const id of ids) {
     const stored = readStoredCredential(id);

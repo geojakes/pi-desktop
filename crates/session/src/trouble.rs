@@ -46,7 +46,9 @@ impl Trouble {
             TroubleKind::Expired
         } else if status(error) == Some(401) || is_about_the_key(error) {
             let why = readable(error);
-            let why = why.strip_prefix("401 ").unwrap_or(&why);
+            let said = why.strip_prefix("401 ");
+            let said = said.filter(|s| !s.starts_with("status code"));
+            let why = said.unwrap_or(&why);
             TroubleKind::Refused(why.to_owned())
         } else {
             return None;
@@ -144,6 +146,12 @@ fn is_about_the_key(error: &str) -> bool {
 /// after a word for it. Any other number can count anything.
 fn status(error: &str) -> Option<u16> {
     let error = error.to_ascii_lowercase();
+    // What follows is an error of its own.
+    let renewal = error.strip_prefix("oauth refresh failed for ");
+    let error = match renewal.and_then(|e| e.split_once(": ")) {
+        Some((_, why)) => why,
+        None => &error,
+    };
     let is_part = |c: char| c.is_ascii_alphanumeric();
     error.match_indices(['4', '5']).find_map(|(at, _)| {
         let (before, rest) = error.split_at(at);
@@ -243,6 +251,23 @@ mod tests {
                 None,
             ),
             (&format!("{long}HTTP request failed. status=503"), None),
+            // GitHub Copilot's.
+            (
+                "OAuth refresh failed for github-copilot: 401 Unauthorized: {}",
+                Some(Expired),
+            ),
+            (
+                "OAuth refresh failed for github-copilot: 403 Forbidden: no",
+                Some(Expired),
+            ),
+            (
+                "OAuth refresh failed for github-copilot: 502 Bad Gateway: 401",
+                None,
+            ),
+            (
+                "401 status code (no body)",
+                refused("401 status code (no body)"),
+            ),
             (
                 r#"403 {"error":{"message":"This organization has been disabled."}}"#,
                 None,
