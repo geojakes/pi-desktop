@@ -1357,7 +1357,10 @@ fn the_sidebar_hears_of_every_change() {
     let mut w = Window::open(&host, &app);
     w.until("loaded", |c| c.loaded);
     w.prompt("list the files here\nand sort them");
-    let list = list_until(&lists, "work", |l| l.sessions[0].status == Status::Working);
+    // The title comes a moment after the status.
+    let list = list_until(&lists, "work", |l| {
+        l.sessions[0].status == Status::Working && l.sessions[0].title.is_some()
+    });
     assert_eq!(
         list.sessions[0].title.as_deref(),
         Some("list the files here")
