@@ -98,8 +98,18 @@ impl Finder {
         self.found = None;
     }
 
-    /// `None` until there is something to show.
-    pub fn files(&self, typed: &str) -> Option<Vec<String>> {
+    /// What the list shows, which is empty while the host looks. `None` if
+    /// there is no list: nothing fits, or the user only moved the cursor to
+    /// a file name, and Enter sends the message.
+    pub fn list(&self, typed: &str) -> Option<Vec<String>> {
+        match self.files(typed) {
+            Some(files) => (!files.is_empty()).then_some(files),
+            None => self.asked.then(Vec::new),
+        }
+    }
+
+    /// `None` if that is not known yet.
+    fn files(&self, typed: &str) -> Option<Vec<String>> {
         let (text, found) = self.found.as_ref()?;
         if text == typed {
             return Some(found.files.clone());
@@ -167,6 +177,32 @@ mod tests {
     }
 
     #[test]
+    fn enter_waits_only_for_an_answer_that_will_come() {
+        let mut finder = Finder::default();
+        assert_eq!(finder.list("ma"), None);
+        assert!(finder.want("ma").is_some());
+        assert_eq!(finder.list("ma"), Some(vec![]));
+        let files = |files: &[&str]| {
+            Some(FoundFiles {
+                files: files.iter().map(|f| (*f).to_owned()).collect(),
+                partial: false,
+            })
+        };
+        finder.found("ma".into(), files(&["src/map.rs"]));
+        assert_eq!(finder.list("ma"), Some(vec!["src/map.rs".into()]));
+        // The user took it, and then went back into its name.
+        finder.forget();
+        assert_eq!(finder.list("src/map.r"), None);
+        // Nothing fits, or the host could not look.
+        for answer in [files(&[]), None] {
+            assert!(finder.want("zz").is_some());
+            finder.found("zz".into(), answer);
+            assert_eq!(finder.list("zz"), None);
+            finder.forget();
+        }
+    }
+
+    #[test]
     fn typing_fast_asks_once_at_a_time() {
         let found = |files: &[&str]| {
             Some(FoundFiles {
@@ -184,6 +220,7 @@ mod tests {
         assert_eq!(finder.files("mai"), Some(vec!["Main.rs".into()]));
         assert_eq!(finder.files("mx"), None, "there may be others");
         assert_eq!(finder.files("x"), None);
+        assert_eq!(finder.files("od"), None, "not more of the same name");
         assert_eq!(finder.want("mai"), Some("mai".into()));
         finder.found("mai".into(), found(&[]));
         assert_eq!(finder.files("mai"), Some(vec![]));

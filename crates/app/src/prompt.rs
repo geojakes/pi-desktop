@@ -258,9 +258,7 @@ impl OpenSession {
     /// something else.
     fn found_files(&self, cx: &App) -> Option<Vec<Row>> {
         let mention = self.prompt.typed_mention(cx)?;
-        let Some(files) = self.prompt.finder.files(&mention.typed) else {
-            return Some(Vec::new());
-        };
+        let files = self.prompt.finder.list(&mention.typed)?;
         let row = |path: String| {
             let end = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
             Row {
@@ -270,8 +268,7 @@ impl OpenSession {
                 pick: Pick::File(path),
             }
         };
-        let rows: Vec<_> = files.into_iter().map(row).collect();
-        (!rows.is_empty()).then_some(rows)
+        Some(files.into_iter().map(row).collect())
     }
 
     /// The list is Pi's to tell, and Pi has not yet.

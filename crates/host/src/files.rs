@@ -1,6 +1,7 @@
 //! Finds files in a session's folder by a part of their path, for the `@`
 //! list of the prompt box. What Git ignores is left out.
 
+use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
 use pi_session_protocol::FoundFiles;
+use unicode_normalization::UnicodeNormalization;
 
 /// More than somebody would scroll through instead of typing on.
 const MOST_SHOWN: usize = 50;
@@ -23,6 +25,10 @@ const LIMITS: Limits = Limits {
     files: 300_000,
     time: Duration::from_secs(5),
 };
+
+/// How deep to look first, so that a big folder in a folder that is too large
+/// does not hide what is beside it.
+const FIRST: [usize; 2] = [1, 3];
 
 /// A list is good for this long, or this many times what it took to make.
 const GOOD_FOR: Duration = Duration::from_secs(3);
@@ -94,12 +100,19 @@ fn read(folder: &Path, limits: Limits) -> Listing {
     let start = Instant::now();
     let mut entries = Vec::new();
     let mut partial = false;
-    // As terminal Pi does it: hidden files are files too, but not Git's own.
-    let walk = WalkBuilder::new(folder)
-        .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walk.flatten() {
+    // As terminal Pi does it: hidden files are files too, but not Git's own,
+    // and links are followed.
+    let mut walk = WalkBuilder::new(folder);
+    walk.hidden(false)
+        .follow_links(true)
+        .filter_entry(|e| e.file_name() != ".git");
+    let from = [0].into_iter().chain(FIRST);
+    let to = FIRST.into_iter().map(Some).chain([None]);
+    let walks = from.zip(to).flat_map(|(from, to)| {
+        let walk = walk.max_depth(to).build().flatten();
+        walk.filter(move |e| e.depth() > from)
+    });
+    for entry in walks {
         if entries.len() >= limits.files || start.elapsed() > limits.time {
             partial = true;
             break;
@@ -107,19 +120,15 @@ fn read(folder: &Path, limits: Limits) -> Listing {
         let Ok(path) = entry.path().strip_prefix(folder) else {
             continue;
         };
-        // Other names cannot be written in a message.
-        let Some(path) = path.to_str().filter(|p| !p.contains(char::is_control)) else {
+        let Some(path) = path.to_str().filter(|p| can_be_written(p)) else {
             continue;
         };
-        if path.is_empty() {
-            continue;
-        }
         let mut path = path.to_owned();
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             path.push('/');
         }
         entries.push(Entry {
-            lower: path.to_lowercase(),
+            lower: comparable(&path),
             path,
         });
     }
@@ -131,9 +140,25 @@ fn read(folder: &Path, limits: Limits) -> Listing {
     }
 }
 
+/// Whether it can be in a message, see `mention` in `pi-session`.
+fn can_be_written(path: &str) -> bool {
+    let needs_quotes = path.contains(char::is_whitespace);
+    !path.contains(char::is_control) && !(needs_quotes && path.contains('"'))
+}
+
+/// A Mac can have "ä" in a name as an "a" and two dots.
+fn comparable(text: &str) -> String {
+    let text = if text.is_ascii() {
+        Cow::from(text)
+    } else {
+        text.nfc().collect()
+    };
+    text.to_lowercase()
+}
+
 /// The best ones first.
 fn search(entries: &[Entry], text: &str) -> Vec<String> {
-    let text = text.to_lowercase();
+    let text = comparable(text);
     let mut best = BinaryHeap::new();
     for entry in entries {
         let Some(fit) = fit(&entry.lower, &text) else {
@@ -266,6 +291,17 @@ mod tests {
         assert_eq!(found, expected);
         assert_eq!(search(&entries, "src/ma")[0], "src/main.rs");
         assert!(search(&entries, "nothing").is_empty());
+
+        let many = (0..MOST_SHOWN * 2).rev().map(|i| format!("a/x{i:03}"));
+        let entries: Vec<_> = many
+            .map(|path| Entry {
+                lower: path.clone(),
+                path,
+            })
+            .collect();
+        let found = search(&entries, "x");
+        assert_eq!((found.len(), &*found[0]), (MOST_SHOWN, "a/x000"));
+        assert_eq!(found[MOST_SHOWN - 1], format!("a/x{:03}", MOST_SHOWN - 1));
     }
 
     #[test]
@@ -287,8 +323,76 @@ mod tests {
         let dir = folder("links");
         put(&dir, "a/b", "");
         std::os::unix::fs::symlink(&dir, dir.join("a/back")).unwrap();
-        assert_eq!(find(&dir, ""), ["a/", "a/b", "a/back"]);
+        assert_eq!(find(&dir, ""), ["a/", "a/b"]);
         assert!(find(&dir.join("gone"), "").is_empty());
+
+        let other = folder("linked");
+        put(&other, "deep/c", "");
+        std::os::unix::fs::symlink(&other, dir.join("link")).unwrap();
+        assert_eq!(find(&dir, "link/deep"), ["link/deep/", "link/deep/c"]);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn a_big_folder_does_not_hide_the_others() {
+        let dir = folder("big");
+        // So many that one of them comes first, whatever the order.
+        for i in 0..1200 {
+            put(&dir, &format!("big{}/a/b/c/{i}", i % 20), "");
+        }
+        let beside = ["a/1/2", "m", "zeta/1/2"];
+        for file in beside {
+            put(&dir, file, "");
+        }
+        let limits = Limits {
+            files: 80,
+            time: Duration::MAX,
+        };
+        let some = read(&dir, limits);
+        assert!(some.partial && some.entries.len() == 80);
+        let paths: Vec<_> = some.entries.iter().map(|e| &*e.path).collect();
+        assert!(beside.iter().all(|f| paths.contains(f)), "{paths:?}");
+        // Nothing is there twice.
+        let mut once = read(&dir, LIMITS).entries;
+        let all = 1200 + 20 * 4 + beside.len() + 4;
+        assert_eq!(once.len(), all);
+        once.sort_by(|a, b| a.path.cmp(&b.path));
+        once.dedup_by(|a, b| a.path == b.path);
+        assert_eq!(once.len(), all);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_is_found_soon() {
+        let dir = folder("new");
+        put(&dir, "one", "");
+        let files = Files::default();
+        assert_eq!(files.find(&dir, "").files, ["one"]);
+        put(&dir, "two", "");
+        assert_eq!(files.find(&dir, "").files, ["one"], "not read every time");
+        {
+            let folders = files.folders.lock().unwrap();
+            let mut slot = folders[0].1.lock().unwrap();
+            let listing = Arc::get_mut(slot.as_mut().unwrap()).unwrap();
+            listing.made = listing.made.checked_sub(GOOD_FOR).unwrap();
+            listing.took = Duration::ZERO;
+        }
+        assert_eq!(files.find(&dir, "").files, ["one", "two"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unusual_names() {
+        let dir = folder("names");
+        // Decomposed, as some programs on a Mac write it.
+        for name in ["A\u{308}pfel", "a\nb", "a \"b\"", "a\"b", "c d"] {
+            put(&dir, name, "");
+        }
+        assert_eq!(find(&dir, "\u{e4}pf"), ["A\u{308}pfel"]);
+        let mut all = find(&dir, "");
+        all.sort();
+        assert_eq!(all, ["A\u{308}pfel", "a\"b", "c d"]);
         fs::remove_dir_all(dir).unwrap();
     }
 }
