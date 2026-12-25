@@ -718,17 +718,10 @@ fn an_ack_says_when_pi_got_the_command(h: &Harness) {
 fn a_command_that_died_with_pi_can_be_told(h: &Harness) {
     let dir = scratch_dir();
     let dying = dir.join("dying");
-    let launch = Launch::recording("chat")
-        .fake("CRASH_AFTER", "0")
-        .fake("CRASH_WHILE", dying.to_str().unwrap());
+    let launch = Launch::recording("chat").fake("DIE_WITH_PROMPT", dying.to_str().unwrap());
     let host = h.start(&launch);
     let (mut watcher, seen) = Client::join(&host.socket, "watcher");
     ready(&mut watcher, &seen);
-    // Fake Pi looks for the file at its start too. A command that it
-    // answers shows that this is over.
-    watcher.command("k-1", json!({"type": "get_state"}), &mut Vec::new());
-    watcher.until(|m| record_type(m) == "response");
-
     // Pi dies with the prompt. The client that sent it is gone by then.
     std::fs::write(&dying, b"").unwrap();
     let prompt = json!({"type": "prompt", "message": "Say hello"});

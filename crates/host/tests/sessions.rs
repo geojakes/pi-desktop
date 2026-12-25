@@ -565,14 +565,48 @@ fn pi_has_the_users_umask() {
     assert_eq!(mode, 0o700);
 }
 
+#[test]
+fn pi_has_the_login_shells_umask() {
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let script = |name: &str, text: String| {
+        let path = desk.dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let shell = script("shell", "#!/bin/sh\numask 027\neval \"$4\"\n".into());
+    // Starts the host for a user with that shell.
+    let pi_host = script(
+        "start",
+        format!(
+            "#!/bin/sh\nSHELL='{}' exec '{}' \"$@\"\n",
+            shell.display(),
+            env!("CARGO_BIN_EXE_pi-host")
+        ),
+    );
+    desk.starter.pi_host = pi_host;
+    desk.starter.serve_args.push("--login-env".into());
+    let host = desk.host();
+    desk.create(&host, "app");
+    desk.wait_until_idle(&host);
+    let pi = std::fs::read_to_string(desk.dir.join("app.umask")).unwrap();
+    assert_eq!(pi.trim(), "0027");
+}
+
 /// A Pi that takes a minute to exit is still there when the next host starts.
 #[test]
 fn a_new_host_stops_the_pis_that_the_last_one_left() {
-    let desk = Desk::new(&[("app", "chat 0 60000"), ("gone", "chat 0 60000")]);
+    let desk = Desk::new(&[
+        ("app", "chat 0 60000"),
+        ("gone", "chat 0 60000"),
+        ("unloaded", "chat 0 60000"),
+    ]);
     let host = desk.host();
     let app = desk.create(&host, "app");
     let gone = desk.create(&host, "gone");
+    let unloaded = desk.create(&host, "unloaded");
     desk.wait_until_idle(&host);
+    let unloaded_pi = desk.pi_pid("unloaded", 0);
     let (pi, gone_pi) = (desk.pi_pid("app", 0), desk.pi_pid("gone", 0));
     let files = desk.starter.home.join("sessions").join(&*gone.id);
     desk.kill_host();
@@ -583,10 +617,19 @@ fn a_new_host_stops_the_pis_that_the_last_one_left() {
         [&*gone.id],
     )
     .unwrap();
+    // And this one the next host does not load by itself.
+    db.execute(
+        "UPDATE sessions SET status = 'stopped' WHERE id = ?1",
+        [&*unloaded.id],
+    )
+    .unwrap();
     drop(db);
+    assert!(alive(&unloaded_pi));
     assert!(alive(&pi) && alive(&gone_pi) && files.exists());
 
     let host = desk.host();
+    host.delete(&unloaded.id).unwrap();
+    assert!(!alive(&unloaded_pi));
     let left = host.sessions().unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, app.id);
@@ -672,8 +715,25 @@ fn an_update_replaces_an_idle_host_and_leaves_a_busy_one() {
     b.until("the question", |c| !c.questions.is_empty());
     let host = desk.host();
     assert_eq!(desk.host_pid(), second, "it is not interrupted");
-    // The older host still does everything.
+    // The older host still does everything, also for the idle sessions.
+    // Several of them: one that is asked after the busy one proves nothing.
     assert_eq!(host.sessions().unwrap().len(), 2);
+    w.ask("Say hello");
+    let idle: Vec<_> = (0..4)
+        .map(|n| {
+            let key = format!("idle {n}");
+            let session = host.create(&desk.request("app", &key, None)).unwrap();
+            let mut w = Window::open(&host, &session);
+            w.ask("Say hello");
+            w
+        })
+        .collect();
+    desk.host();
+    assert_eq!(desk.host_pid(), second);
+    for mut w in idle {
+        w.ask("Say hello");
+        assert_eq!(w.prompts(), 2);
+    }
     b.confirm(true);
     b.until("done", |c| c.status == Status::Idle);
     wait_until("the update goes in", || {
@@ -742,47 +802,71 @@ fn an_update_waits_for_a_question_and_for_a_command() {
     }
 }
 
-/// A command that comes while the host retires is for the next one.
-#[test]
-fn a_retiring_session_sends_commands_away() {
-    use pi_host::journal::Journal;
+/// One session with Fake Pi, without a host around it.
+fn bare_session(dir: &Path, env: &[(&str, &str)]) -> std::sync::Arc<pi_host::session::Session> {
     use pi_host::session::{Config, PiLaunch, Session};
-    let dir = scratch_dir();
+    let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
     let launch = PiLaunch {
         program: fake_pi::binary_path().unwrap(),
         args: Vec::new(),
         cwd: None,
-        env: None,
+        env: Some(env.collect()),
         umask: None,
         version: None,
     };
-    let session = Session::start(
-        Journal::open(&dir.join("journal.db")).unwrap(),
-        Config {
-            launch: Box::new(move || Ok(launch.clone())),
-            pi_version: None,
-            start_now: false,
-            observer: None,
-            idle_timeout: None,
-            max_restarts: 0,
-        },
-    )
-    .unwrap();
-    let command = || serde_json::from_value(json!({"type": "get_state"})).unwrap();
-    // What a client gets for the same command, after its welcome.
-    let answer = || {
-        let conn = session.join(1);
-        assert_eq!(session.next(conn).unwrap().len(), 1);
-        session.command(conn, "app", "k-1", command());
-        let answer = session.next(conn);
-        session.leave(conn);
-        answer
+    let config = Config {
+        launch: Box::new(move || Ok(launch.clone())),
+        pi_version: None,
+        start_now: false,
+        observer: None,
+        idle_timeout: None,
+        max_restarts: 0,
     };
+    let journal = pi_host::journal::Journal::open(&dir.join("journal.db")).unwrap();
+    Session::start(journal, config).unwrap()
+}
+
+/// What a client gets for a command, after its welcome.
+fn bare_command(session: &pi_host::session::Session, key: &str) -> Option<Vec<String>> {
+    let conn = session.join(1);
+    assert_eq!(session.next(conn).unwrap().len(), 1);
+    let command = serde_json::from_value(json!({"type": "get_state"})).unwrap();
+    session.command(conn, "app", key, command);
+    let answer = session.next(conn);
+    session.leave(conn);
+    answer
+}
+
+/// A command that comes while the host retires is for the next one.
+#[test]
+fn a_retiring_session_sends_commands_away() {
+    let dir = scratch_dir();
+    let session = bare_session(&dir, &[]);
     assert!(session.retire());
-    assert_eq!(answer(), None);
+    assert_eq!(bare_command(&session, "k-1"), None);
     session.carry_on();
-    assert!(answer().unwrap()[0].contains(r#""id":"h-1""#));
+    assert!(bare_command(&session, "k-1").unwrap()[0].contains(r#""id":"h-1""#));
     session.shut_down();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// So is one that waits for Pi when the host is told to go.
+#[test]
+fn a_waiting_command_is_work_and_goes_to_the_next_host() {
+    let dir = scratch_dir();
+    let session = bare_session(&dir, &[("FAKE_PI_EXIT_DELAY_MS", "2000")]);
+    bare_command(&session, "k-1").unwrap();
+    wait_until("Pi has answered", || session.retire());
+    session.carry_on();
+    // Pi says nothing while it exits, and the command waits for the next.
+    session.stop();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| bare_command(&session, "k-2"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!session.retire(), "a command waits");
+        session.shut_down();
+        assert_eq!(waiting.join().unwrap(), None);
+    });
     let _ = std::fs::remove_dir_all(dir);
 }
 
