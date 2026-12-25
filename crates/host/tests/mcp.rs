@@ -140,6 +140,18 @@ impl Desk {
         started.lines().filter(|l| l.contains(" mcp list")).count()
     }
 
+    /// Asks the server on the web.
+    fn web(&self, path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let head = "HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+        write!(stream, "GET {path} {head}").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        // In chunks: the length, and then the body.
+        body.lines().nth(1).unwrap_or_default().to_owned()
+    }
+
     fn in_terminal(&self, args: &[&str]) {
         let mut pi = Command::new(self.dir.join("pi"));
         let out = pi.arg("mcp").args(args).current_dir(self.dir.join("user"));
@@ -558,6 +570,24 @@ fn a_server_can_be_removed_whatever_its_sign_in_is() {
     assert_eq!(told, ("Removed my-web.".into(), false));
     assert!(!is_kept());
 
+    // Pi is saving something else. The sign-in is from an older Pi.
+    screen.wait("it is gone", |s| s.list == Some(vec![]));
+    let off = json!({"mcpServers": {"my-web": {"url": url, "enabled": false}}});
+    std::fs::write(desk.config(), off.to_string()).unwrap();
+    screen.state("my-web", State::Off);
+    let old = json!({&url: {"tokens": {"access_token": "secret-old"}}});
+    let sign_ins = desk.dir.join("agent/mcp-auth.json");
+    std::fs::write(&sign_ins, old.to_string()).unwrap();
+    let lock = desk.dir.join("agent/mcp-auth.json.lock");
+    std::fs::create_dir(&lock).unwrap();
+    screen.begin("my-web", McpIntent::Remove);
+    screen.wait("it is gone", |s| s.list == Some(vec![]));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(is_kept(), "the file is Pi's now");
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(screen.finish(), ("Removed my-web.".into(), false));
+    assert!(!is_kept());
+
     // It has got a key, or another address.
     let with_key = json!({"url": url, "headers": {"authorization": "Bearer x"}});
     let moved = json!({"url": format!("{url}?a=1")});
@@ -573,6 +603,53 @@ fn a_server_can_be_removed_whatever_its_sign_in_is() {
         assert!(!is_kept());
     }
     assert!(!desk.dir.join("agent/mcp-auth.json.lock").exists());
+}
+
+#[test]
+fn a_sign_in_that_is_being_renewed_is_not_lost() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut screen = Screen::open(&host, None);
+    let url = format!("http://127.0.0.1:{}/mcp", desk.port);
+    screen.add(new_server("my-web", &url).unwrap());
+    screen.state("my-web", State::NeedsSignIn);
+    screen.sign_in("my-web");
+    screen.add(new_server("other", "true").unwrap());
+    screen.state("other", State::Failed);
+
+    // The server has given a new one, and Pi does not have it yet.
+    let renewing = |count: &str| wait_until("Pi renews it", || desk.web("/renewals") == count);
+    desk.web("/expire");
+    screen.client.send(&McpServers::look(None));
+    renewing("1");
+    let begun = Instant::now();
+    let told = screen.want("other", McpIntent::Turn(false));
+    assert_eq!(told, ("Turned off other.".into(), false));
+    screen.state("other", State::Off);
+    assert!(begun.elapsed() < Duration::from_millis(900), "nobody waits");
+    assert!(screen.state("my-web", State::Connected).signed_in);
+    wait_until("no list is left", || desk.helpers("list") == 0);
+
+    // The user cancels a sign-in that begins with that.
+    desk.web("/expire");
+    screen.begin("my-web", McpIntent::SignIn);
+    renewing("2");
+    let message = screen.shown.cancel();
+    screen.send(message);
+    screen.wait("the end", |s| s.step.is_none());
+    screen.look(None);
+    screen.state("my-web", State::Connected);
+
+    // The host stops.
+    desk.web("/expire");
+    screen.client.send(&McpServers::look(None));
+    renewing("3");
+    drop(screen);
+    desk.stop();
+    wait_until("no list is left", || desk.helpers("list") == 0);
+    let mut both = desk.terminal();
+    both.retain(|(name, _)| name == "my-web");
+    assert_eq!(both, [("my-web".into(), "connected".into())]);
 }
 
 #[test]

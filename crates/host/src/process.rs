@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,10 @@ use crate::journal::{Journal, JournalError};
 const LEFTOVER_GRACE: Duration = Duration::from_secs(2);
 /// How long a killed process may take to go.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+/// How long processes may take to hold still.
+const STILL_WAIT: Duration = Duration::from_secs(1);
+/// How long a host that stops waits for a busy helper.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 fn ps(args: &[&str]) -> String {
     Command::new("ps")
@@ -78,6 +82,37 @@ pub fn kill_tree(leader: Pid) {
     }
 }
 
+/// Kills the group of `leader` and all that it has started, unless it is
+/// `busy` with something that must not be cut off. It is held still while that
+/// is looked at, so that it cannot begin. False if it lives on.
+pub fn kill_unless(leader: Pid, busy: &dyn Fn() -> bool) -> bool {
+    if busy() {
+        return false;
+    }
+    let _ = killpg(leader, Signal::SIGSTOP);
+    let deadline = Instant::now() + STILL_WAIT;
+    let is_still = loop {
+        let all = ps(&["-axo", "pgid=,stat="]);
+        let mut group = all.lines().filter_map(|l| {
+            let (group, stat) = l.trim().split_once(char::is_whitespace)?;
+            (group.parse() == Ok(leader.as_raw())).then(|| stat.trim())
+        });
+        if group.all(|stat| stat.starts_with(['T', 'Z'])) {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    if !is_still || busy() {
+        let _ = killpg(leader, Signal::SIGCONT);
+        return false;
+    }
+    kill_tree(leader);
+    true
+}
+
 /// Stops the Pi that a previous host left behind, if it is still running, so
 /// that a session never has two. Its stdin closed when that host died, but
 /// Pi can take a while to notice in the middle of a tool call.
@@ -131,9 +166,12 @@ pub fn with_umask(cmd: &mut Command, mode: Option<Mode>) {
     }
 }
 
-/// The helper that [`run`] is waiting for, to kill when the host has to stop
-/// before it is done.
-static HELPER: Mutex<Option<Pid>> = Mutex::new(None);
+/// Tells that a helper must not be killed now.
+pub type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The helpers that [`run`] is waiting for, to kill when the host has to stop
+/// before they are done.
+static HELPERS: Mutex<Vec<(Pid, Busy)>> = Mutex::new(Vec::new());
 
 pub struct Finished {
     pub success: bool,
@@ -144,15 +182,16 @@ pub struct Finished {
 /// output counts only up to its exit: a background process that it leaves
 /// may hold the pipe open.
 pub fn run(cmd: &mut Command, limit: Duration) -> Result<Finished, String> {
-    run_unless(cmd, limit, || false)
+    run_unless(cmd, limit, || false, Arc::new(|| false))
 }
 
-/// Like [`run`], but kills the program, with all that it has started, as soon
-/// as `needless` says so.
+/// Like [`run`], but kills the program, with all that it has started, also when
+/// `needless` says so. It is never killed while it is `busy`.
 pub fn run_unless(
     cmd: &mut Command,
     limit: Duration,
     needless: impl Fn() -> bool,
+    busy: Busy,
 ) -> Result<Finished, String> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     // SAFETY: setsid is async-signal-safe. Without a session of its own, an
@@ -164,15 +203,15 @@ pub fn run_unless(
         });
     }
     with_umask(cmd, None);
-    let mut helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{name}: {e}"))?;
     let pid = Pid::from_raw(child.id() as i32);
-    *helper = Some(pid);
-    drop(helper);
+    helpers.push((pid, busy.clone()));
+    drop(helpers);
 
     let mut out = child.stdout.take().expect("piped");
     let (send, output) = mpsc::channel();
@@ -188,17 +227,23 @@ pub fn run_unless(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline && !needless() => {
+            Ok(None) => {
+                if (Instant::now() >= deadline || needless()) && kill_unless(pid, &*busy) {
+                    let _ = child.wait();
+                    break None;
+                }
                 thread::sleep(Duration::from_millis(10));
             }
-            _ => {
+            Err(_) => {
                 kill_tree(pid);
                 let _ = child.wait();
                 break None;
             }
         }
     };
-    *HELPER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+    helpers.retain(|(other, _)| *other != pid);
+    drop(helpers);
     let Some(status) = status else {
         return Err(format!(
             "{name} did not finish within {} seconds",
@@ -215,10 +260,16 @@ pub fn run_unless(
     })
 }
 
-/// Kills the helper that is running, if there is one.
-pub fn stop_helper() {
-    if let Some(pid) = *HELPER.lock().unwrap_or_else(|e| e.into_inner()) {
-        kill_tree(pid);
+/// Kills the helpers that are running. One that stays busy is left to end by
+/// itself.
+pub fn stop_helpers() {
+    let deadline = Instant::now() + BUSY_WAIT;
+    // No new one starts from here on.
+    let helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (pid, busy) in &*helpers {
+        while !kill_unless(*pid, &**busy) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -243,6 +294,35 @@ mod tests {
         }
         child.wait().unwrap();
         assert_eq!(mark(pid), gone);
+    }
+
+    #[test]
+    fn a_busy_helper_is_left_alone() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let begun = Instant::now();
+        let busy: Busy = Arc::new(move || begun.elapsed() < Duration::from_secs(1));
+        let cmd = &mut Command::new("sleep");
+        let ended = run_unless(cmd.arg("60"), Duration::from_secs(20), || true, busy);
+        assert!(ended.is_err() && begun.elapsed() >= Duration::from_secs(1));
+
+        // It begins in the moment before it is held still.
+        let mut child = Command::new("sleep").arg("60").process_group(0).spawn();
+        let child = child.as_mut().unwrap();
+        let pid = Pid::from_raw(child.id() as i32);
+        let looks = AtomicUsize::new(0);
+        assert!(!kill_unless(pid, &|| looks.fetch_add(1, Ordering::SeqCst) == 1));
+        let stat = || ps(&["-o", "stat=", "-p", &pid.to_string()]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stat().trim().starts_with('S') {
+            assert!(Instant::now() < deadline, "it goes on: {}", stat());
+        }
+        let was_still = AtomicBool::new(false);
+        let look = || {
+            was_still.store(stat().trim().starts_with('T'), Ordering::SeqCst);
+            false
+        };
+        assert!(kill_unless(pid, &look) && was_still.load(Ordering::SeqCst));
+        child.wait().unwrap();
     }
 
     #[test]

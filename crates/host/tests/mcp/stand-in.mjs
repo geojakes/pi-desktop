@@ -41,6 +41,10 @@ if (mode === "stdio") {
     })
     .on("close", () => process.exit());
 } else {
+  // Each sign-in ends the one before it, as with many real servers.
+  let count = 0;
+  let renewals = 0;
+  let [access, refresh] = ["none", "none"];
   const server = http.createServer(async (req, res) => {
     const origin = `http://127.0.0.1:${server.address().port}`;
     const url = new URL(req.url, origin);
@@ -52,7 +56,7 @@ if (mode === "stdio") {
     };
     switch (url.pathname) {
       case "/mcp": {
-        if (req.headers.authorization !== "Bearer secret-access") {
+        if (req.headers.authorization !== `Bearer ${access}`) {
           const where = `${origin}/.well-known/oauth-protected-resource/mcp`;
           return say(401, {}, { "www-authenticate": `Bearer resource_metadata="${where}"` });
         }
@@ -76,9 +80,25 @@ if (mode === "stdio") {
       case "/register":
         return say(201, { ...JSON.parse(body), client_id: "client" });
       case "/token": {
-        if (!body.includes("code=good")) return say(400, { error: "invalid_grant" });
-        return say(200, { access_token: "secret-access", refresh_token: "secret-refresh", token_type: "Bearer", expires_in: 3600 });
+        const asked = new URLSearchParams(body);
+        const again = asked.get("grant_type") === "refresh_token";
+        if (again ? asked.get("refresh_token") !== refresh : asked.get("code") !== "good") {
+          return say(400, { error: "invalid_grant" });
+        }
+        count += 1;
+        [access, refresh] = [`secret-access-${count}`, `secret-refresh-${count}`];
+        const tokens = { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 3600 };
+        if (again) {
+          renewals += 1;
+          await new Promise((done) => setTimeout(done, 1000));
+        }
+        return say(200, tokens);
       }
+      case "/expire":
+        access = "none";
+        return say(200);
+      case "/renewals":
+        return say(200, renewals);
       case "/v1/chat/completions":
         return model(JSON.parse(body), res);
       default:

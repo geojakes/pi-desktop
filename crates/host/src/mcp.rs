@@ -12,6 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -32,6 +33,10 @@ const LIST_LIMIT: Duration = Duration::from_secs(200);
 const SIGN_IN_LIMIT_S: u64 = 900;
 /// How often to look whether Pi in the terminal has changed something.
 const WATCH: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(10);
+/// How many lists Pi makes at once for a window. All but the newest are
+/// outdated, and end as soon as they can.
+const LISTS: usize = 3;
 /// Pi holds the lock of its sign-ins for moments only.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// A lock this old was left behind by a Pi that died.
@@ -219,11 +224,14 @@ impl Shared {
             Asks::AddMcpServerMessage(m) => add(&pi.config(), &m.add),
             Asks::RemoveMcpServerMessage(m) => {
                 let name = &m.remove.name;
+                let mut url = None;
                 edit(&pi.config(), |servers| {
                     let gone = servers.shift_remove(&**name);
-                    gone.map(|_| ()).ok_or_else(|| no_such(name))
+                    let gone = gone.ok_or_else(|| no_such(name))?;
+                    url = address(&gone);
+                    Ok(())
                 })?;
-                pi.forget(name).map_err(|why| {
+                pi.forget(name, url).map_err(|why| {
                     format!("{name} is removed, but Pi still has its sign-in: {why}")
                 })
             }
@@ -258,8 +266,9 @@ impl Shared {
     /// Sends the list when it is asked for, and when `mcp.json` changes: first
     /// the servers as they are set up, and then how they are. A server can take
     /// minutes to answer. A change during that time starts this again.
-    fn keep_list(&self, trusted: &impl Fn(&Path) -> Option<bool>, changed: &impl Fn()) {
+    fn keep_list(self: &Arc<Self>, trusted: &impl Fn(&Path) -> Option<bool>, changed: &impl Fn()) {
         let config = self.pi.config();
+        let lists = Arc::new(());
         let mut asked = false;
         let mut seen = file_state(&config);
         loop {
@@ -295,14 +304,40 @@ impl Shared {
             if seen.is_none() || read_json(&config).is_ok() {
                 self.send(&list(&self.pi.servers(), &ours, &[]));
             }
-            let outdated = || self.wanted().list || file_state(&config) != seen;
-            let looked = self.pi.look(outdated);
-            if outdated() {
+            let is_over = || {
+                let wanted = self.wanted();
+                wanted.list || wanted.closed || file_state(&config) != seen
+            };
+            while Arc::strong_count(&lists) > LISTS && !is_over() {
+                thread::sleep(TICK);
+            }
+            if is_over() {
                 continue;
             }
-            match looked {
-                Ok((servers, problems)) => self.send(&list(&servers, &ours, &problems)),
-                Err(why) => self.send(&failed(None, &why)),
+            let outdated = Arc::new(AtomicBool::new(false));
+            let (tell, looked) = channel();
+            let (shared, one, needless) = (self.clone(), lists.clone(), outdated.clone());
+            thread::spawn(move || {
+                let _one = one;
+                let _ = tell.send(shared.pi.look(&needless));
+            });
+            loop {
+                match looked.recv_timeout(TICK) {
+                    _ if is_over() => {
+                        outdated.store(!self.wanted().closed, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(Ok((servers, problems))) => {
+                        self.send(&list(&servers, &ours, &problems));
+                        break;
+                    }
+                    Ok(Err(why)) => {
+                        self.send(&failed(None, &why));
+                        break;
+                    }
+                }
             }
         }
     }
@@ -334,11 +369,12 @@ impl Pi {
 
     /// Has Pi connect to all servers, until this is `outdated`. Returns also
     /// what is wrong with the file.
-    fn look(&self, outdated: impl Fn() -> bool) -> Result<(Vec<McpServer>, Vec<String>), String> {
+    fn look(&self, outdated: &AtomicBool) -> Result<(Vec<McpServer>, Vec<String>), String> {
         let mut cmd = self.command();
         cmd.args(["list", "--json"]).stderr(Stdio::null());
         // Not successful if any server is not.
-        let out = process::run_unless(&mut cmd, LIST_LIMIT, outdated)?.stdout;
+        let needless = || outdated.load(Ordering::SeqCst);
+        let out = process::run_unless(&mut cmd, LIST_LIMIT, needless, self.is_renewing())?.stdout;
         let report: Value = serde_json::from_str(&out)
             .map_err(|_| "Pi did not say how the MCP servers are.".to_owned())?;
         let strings = |list: &Value| -> Vec<String> {
@@ -371,6 +407,36 @@ impl Pi {
         self.agent.join("mcp-auth.json")
     }
 
+    /// Whether a Pi is renewing a sign-in or saving one. Many servers take the
+    /// old one back when they give a new one, so who kills Pi then signs the user
+    /// out. Pi holds a lock from reading the old one to saving the new one:
+    /// `withRefreshLock` for a server's own, that of `auth.json` for a model
+    /// provider's.
+    fn is_renewing(&self) -> process::Busy {
+        let agent = self.agent.clone();
+        let files = [self.sign_ins(), agent.join("auth.json")];
+        Arc::new(move || {
+            let is_held = |lock: &Path| {
+                let taken = lock.metadata().and_then(|m| m.modified()).ok();
+                // Pi can give it a time that is still to come.
+                taken.is_some_and(|t| t.elapsed().unwrap_or_default() < LOCK_LEFT)
+            };
+            let of_file = |file: &PathBuf| {
+                let file = file.canonicalize().unwrap_or_else(|_| file.clone());
+                is_held(&lock_of(&file))
+            };
+            let others = std::fs::read_dir(&agent).into_iter().flatten().flatten();
+            files.iter().any(of_file)
+                || others
+                    .filter(|f| {
+                        let name = f.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with("mcp-auth-refresh-") && name.ends_with(".lock")
+                    })
+                    .any(|f| is_held(&f.path()))
+        })
+    }
+
     /// The servers that use a sign-in and have one, by Pi's `usesOAuth` and
     /// `storeKeys`. Pi can sign out of these only.
     fn signed_in(&self) -> HashSet<String> {
@@ -380,14 +446,14 @@ impl Pi {
         let has_one = servers.filter(|(name, server)| {
             let mut headers = server["headers"].as_object().into_iter().flatten();
             let has_key = headers.any(|(h, _)| h.eq_ignore_ascii_case("authorization"));
-            let url = server["url"].as_str().and_then(|u| url::Url::parse(u).ok());
-            let Some(url) = url.filter(|_| !has_key && server["auth"].is_null()) else {
+            let url = address(server).filter(|_| !has_key && server["auth"].is_null());
+            let Some(url) = url else {
                 return false;
             };
             // Older Pis saved it by the address alone.
             let state = saved
                 .get(format!("{}{url}", saved_as(name)))
-                .or_else(|| saved.get(url.as_str()));
+                .or_else(|| saved.get(&url));
             state.is_some_and(|s| !s["tokens"].is_null())
         });
         has_one.map(|(name, _)| name.clone()).collect()
@@ -395,8 +461,8 @@ impl Pi {
 
     /// Deletes the sign-ins of a server that is gone, for every address that it
     /// has had. Pi would keep them. `pi mcp logout` works only for a server that
-    /// is still there, and only for its present address.
-    fn forget(&self, name: &str) -> Result<(), String> {
+    /// is still there, and only for its present address. `url` is that one.
+    fn forget(&self, name: &str, url: Option<String>) -> Result<(), String> {
         let path = self.sign_ins();
         let text = |e: std::io::Error| format!("{}: {e}", path.display());
         // Pi locks the file itself, not a link to it.
@@ -411,6 +477,11 @@ impl Pi {
         };
         let before = all.len();
         all.retain(|key, _| !key.starts_with(&saved_as(name)));
+        // As in Pi, one that an older Pi saved by the address alone is only the
+        // server's if it has no other.
+        if let Some(url) = url.filter(|_| all.len() == before) {
+            all.shift_remove(&url);
+        }
         if all.len() == before {
             return Ok(());
         }
@@ -442,10 +513,11 @@ impl Pi {
             });
             let ended = &ended;
             let pid = Pid::from_raw(child.id() as i32);
+            let busy = self.is_renewing();
             scope.spawn(move || {
                 while !ended.load(Ordering::SeqCst) {
-                    if stop.load(Ordering::SeqCst) {
-                        return process::kill_tree(pid);
+                    if stop.load(Ordering::SeqCst) && process::kill_unless(pid, &*busy) {
+                        return;
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -473,15 +545,25 @@ fn saved_as(name: &str) -> String {
     format!("mcp__{}|", name.replace('-', "_"))
 }
 
+/// A server's address as Pi has it in `mcp-auth.json`.
+fn address(server: &Value) -> Option<String> {
+    let url = url::Url::parse(server["url"].as_str()?).ok()?;
+    Some(url.into())
+}
+
+fn lock_of(file: &Path) -> PathBuf {
+    let mut lock = file.as_os_str().to_owned();
+    lock.push(".lock");
+    lock.into()
+}
+
 /// The lock that Pi takes before it changes one of its files: a folder beside
 /// it.
 struct PiLock(PathBuf);
 
 impl PiLock {
     fn take(file: &Path) -> std::io::Result<Self> {
-        let mut lock = file.as_os_str().to_owned();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
+        let lock = lock_of(file);
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
             match std::fs::create_dir(&lock) {

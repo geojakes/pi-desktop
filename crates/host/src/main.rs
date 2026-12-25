@@ -247,7 +247,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         let _ = stopped.recv();
         // Nobody can connect any more while the sessions stop.
         let _ = std::fs::remove_file(&socket);
-        process::stop_helper();
+        process::stop_helpers();
         manager.shut_down();
         // Successful, so launchd does not start it again.
         std::process::exit(0);
@@ -288,7 +288,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                         session.shut_down();
                         let _ = std::fs::remove_file(&socket);
                     }
-                    None => process::stop_helper(),
+                    None => process::stop_helpers(),
                 }
                 std::process::exit(0);
             });
