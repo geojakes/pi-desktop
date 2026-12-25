@@ -543,6 +543,8 @@ macro_rules! conformance_tests {
             an_unanswered_command_keeps_pi_running,
             pi_gets_one_message_at_a_time,
             an_abort_takes_back_the_messages_that_wait,
+            a_message_after_an_abort_waits_until_pi_has_stopped,
+            an_abort_that_waits_for_a_message_cancels_its_dialog,
             a_stop_does_not_start_pi,
             a_message_that_begins_after_the_abort_is_stopped,
             a_client_that_joins_mid_turn_gets_the_turn_so_far,

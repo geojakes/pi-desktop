@@ -26,6 +26,7 @@ mod unix {
     use pi_host::journal::Journal;
     use pi_host::launch::{self, PiFinder};
     use pi_host::manager::{self, Manager};
+    use pi_host::presence::{Presence, UNATTENDED};
     use pi_host::process::{self, stop_leftover_pi};
     use pi_host::session::{Config, PiLaunch, Session};
     use pi_host::{api, serve, start};
@@ -59,6 +60,9 @@ options of serve and session:
   --login-env           start Pi with the environment of your login shell
   --idle-timeout-ms N   stop Pi after N ms idle; the next command starts it
                         (default for serve: 15 minutes)
+  --unattended-timeout-ms N
+                        decline a question of an extension after N ms without
+                        any client connected (default: 30 minutes)
   --max-restarts N      give up after N crashes in a minute (default 5)
 
 check: prints, as JSON, which Pi would run and whether it is supported.";
@@ -80,6 +84,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         login_env: bool,
         idle_timeout: Option<Duration>,
         max_restarts: Option<u32>,
+        unattended_timeout: Option<Duration>,
         /// What follows `--`.
         rest: Vec<String>,
     }
@@ -157,6 +162,9 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 "--idle-timeout-ms" => {
                     o.idle_timeout = Some(Duration::from_millis(number(value())))
                 }
+                "--unattended-timeout-ms" => {
+                    o.unattended_timeout = Some(Duration::from_millis(number(value())))
+                }
                 "--max-restarts" => {
                     o.max_restarts = Some(number(value()).try_into().unwrap_or(u32::MAX))
                 }
@@ -202,6 +210,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
             login_env: o.login_env,
             idle_timeout: Some(o.idle_timeout.unwrap_or(IDLE_TIMEOUT)),
             max_restarts: o.max_restarts.unwrap_or(5),
+            unattended_timeout: o.unattended_timeout.unwrap_or(UNATTENDED),
             pi_args: o.rest,
         })?;
         manager.recover()?;
@@ -304,6 +313,8 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
                 refuse: None,
                 idle_timeout: o.idle_timeout,
                 max_restarts: o.max_restarts.unwrap_or(5),
+                presence: Presence::new(),
+                unattended_timeout: o.unattended_timeout.unwrap_or(UNATTENDED),
             },
         )?;
         *slot = Some(session.clone());

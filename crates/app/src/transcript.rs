@@ -1,12 +1,14 @@
 //! How the items of a transcript look.
 
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use pi_session::{AssistantBlock, ToolStatus, TranscriptItem};
+use pi_session::{AssistantBlock, Message, ToolStatus, TranscriptItem};
 
 use crate::open::OpenSession;
+use crate::rows::Rows;
+use crate::view::AppView;
 
 /// Leaves out what the window shows elsewhere: a tool call has an item of its
 /// own, and an open question is on the card.
@@ -21,40 +23,45 @@ pub fn is_shown(item: &TranscriptItem) -> bool {
     }
 }
 
+pub fn render_message(message: &Message, session: &OpenSession, theme: &Theme) -> AnyElement {
+    h_flex()
+        .justify_end()
+        .child(
+            v_flex()
+                .gap_2()
+                .max_w(relative(0.8))
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.secondary)
+                .when(!message.text.is_empty(), |bubble| {
+                    bubble.child(message.text.clone())
+                })
+                .children(message.pictures.iter().map(|p| match session.draw(p) {
+                    Some(image) => image.render().into_any_element(),
+                    None => div().text_sm().child("(a picture)").into_any_element(),
+                })),
+        )
+        .into_any_element()
+}
+
 /// `i` is the place of the item in the transcript.
 pub fn render_item(
     i: usize,
     item: &TranscriptItem,
     session: &OpenSession,
-    theme: &Theme,
+    rows: &mut Rows,
+    cx: &mut Context<AppView>,
 ) -> AnyElement {
+    let theme = &cx.theme().clone();
     match item {
-        TranscriptItem::User(message) => h_flex()
-            .justify_end()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .max_w(relative(0.8))
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .when(!message.text.is_empty(), |bubble| {
-                        bubble.child(message.text.clone())
-                    })
-                    .children(message.pictures.iter().map(|p| match session.draw(p) {
-                        Some(image) => image.render().into_any_element(),
-                        None => div().text_sm().child("(a picture)").into_any_element(),
-                    })),
-            )
-            .into_any_element(),
+        TranscriptItem::User(message) => render_message(message, session, theme),
         TranscriptItem::Assistant { blocks, streaming } => {
             let mut col = v_flex().gap_2();
             for (j, block) in blocks.iter().enumerate() {
                 col = col.child(match block {
                     AssistantBlock::Text(text) => {
-                        TextView::markdown(SharedString::from(format!("a-{i}-{j}")), text.clone())
-                            .into_any_element()
+                        TextView::new(&rows.text(i, j, text, cx)).into_any_element()
                     }
                     AssistantBlock::Thinking(text) => div()
                         .text_sm()

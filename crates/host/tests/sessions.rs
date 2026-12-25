@@ -190,24 +190,37 @@ impl Window {
     fn until(&mut self, what: &str, done: impl Fn(&Chat) -> bool) {
         let deadline = Instant::now() + PATIENCE;
         while !done(&self.room.chat) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let update = self
-                .updates
-                .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("timed out waiting: {what}\n{:#?}", self.room.chat));
-            match &update {
-                Update::Reset => self.seen.clear(),
-                Update::Message(m) => self.seen.push(serde_json::to_value(m).unwrap()),
-                _ => {}
-            }
-            let outcome = self.room.apply([update]);
-            self.back.add(outcome.back);
-            let draft = self.room.draft(self.back.clone());
-            if outcome.draft_changed {
-                self.saved = draft;
-            } else {
-                assert_eq!(self.saved, draft, "the app has to hear of this");
-            }
+            self.read_one(what, deadline);
+        }
+    }
+
+    /// Reads on up to the last message that `other` has seen.
+    fn catch_up_with(&mut self, other: &Window) {
+        let last = |w: &Window| w.seen.last().and_then(|m| m["seq"].as_u64());
+        let deadline = Instant::now() + PATIENCE;
+        while last(self) < last(other) {
+            self.read_one("the other window has seen more", deadline);
+        }
+    }
+
+    fn read_one(&mut self, what: &str, deadline: Instant) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let update = self
+            .updates
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("timed out waiting: {what}\n{:#?}", self.room.chat));
+        match &update {
+            Update::Reset => self.seen.clear(),
+            Update::Message(m) => self.seen.push(serde_json::to_value(m).unwrap()),
+            _ => {}
+        }
+        let outcome = self.room.apply([update]);
+        self.back.add(outcome.back);
+        let draft = self.room.draft(self.back.clone());
+        if outcome.draft_changed {
+            self.saved = draft;
+        } else {
+            assert_eq!(self.saved, draft, "the app has to hear of this");
         }
     }
 
@@ -567,6 +580,7 @@ fn a_window_survives_the_death_of_the_host() {
     // A window that opens now sees the same.
     let mut late = Window::open(&host, &session);
     late.until("loaded", |c| c.loaded);
+    w.catch_up_with(&late);
     assert_eq!(lasting(&late.seen), lasting(&w.seen));
 }
 
@@ -1082,6 +1096,8 @@ fn bare_session(dir: &Path, env: &[(&str, &str)]) -> std::sync::Arc<pi_host::ses
         refuse: None,
         idle_timeout: None,
         max_restarts: 0,
+        presence: pi_host::presence::Presence::new(),
+        unattended_timeout: PATIENCE,
     };
     let journal = pi_host::journal::Journal::open(&dir.join("journal.db")).unwrap();
     Session::start(journal, config).unwrap()
@@ -1218,6 +1234,7 @@ fn what_a_window_shows_of_real_sessions() {
         ("error", "error 1"),
         ("deny", "dialog-deny 1"),
         ("select", "dialog-select 1"),
+        ("timeout", "dialog-timeout 1"),
         ("abort", "abort 1"),
         ("lines", "u2028.jsonl 1"),
     ]);
@@ -1249,6 +1266,12 @@ fn what_a_window_shows_of_real_sessions() {
         assert_ne!(c.status, Status::Restarting, "Fake Pi refused the answer");
         !c.is_working()
     });
+
+    // The extension waits only for a moment. No dead question stays.
+    let mut w = open("timeout");
+    w.ask("Clean the build");
+    assert!(w.room.chat.questions.is_empty());
+    assert!(w.has(|i| matches!(i, TranscriptItem::Question { outcome: Some(o), .. } if o == "No answer in time")));
 
     let mut w = open("abort");
     w.prompt("Write a long essay");
@@ -1334,7 +1357,10 @@ fn the_sidebar_hears_of_every_change() {
     let mut w = Window::open(&host, &app);
     w.until("loaded", |c| c.loaded);
     w.prompt("list the files here\nand sort them");
-    let list = list_until(&lists, "work", |l| l.sessions[0].status == Status::Working);
+    // The title comes a moment after the status.
+    let list = list_until(&lists, "work", |l| {
+        l.sessions[0].status == Status::Working && l.sessions[0].title.is_some()
+    });
     assert_eq!(
         list.sessions[0].title.as_deref(),
         Some("list the files here")
@@ -1427,6 +1453,88 @@ fn an_archived_session_rests() {
     assert!(!host.change(&app.id, &archive(false)).unwrap().archived);
     late.ask("Say hello");
     assert_eq!(late.prompts(), 2);
+}
+
+/// Nobody is there for a question, for as long as these tests say.
+#[test]
+fn a_question_is_declined_when_nobody_comes() {
+    let mut desk = Desk::new(&[("app", "dialog-cancel 0")]);
+    let options = [
+        "--unattended-timeout-ms",
+        "3000",
+        "--idle-timeout-ms",
+        "300",
+    ];
+    desk.starter.serve_args.extend(options.map(String::from));
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let info = || host.sessions().unwrap()[0].clone();
+    let (tx, lists) = channel();
+    let list = ListClient::connect(host.clone(), move |u| drop(tx.send(u)));
+    list_until(&lists, "the list", |_| true);
+
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    let dialog = w.room.chat.questions[0].dialog.id.clone();
+    // The window goes, but the sidebar still shows the question.
+    drop(w);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    assert_eq!(w.room.chat.questions[0].dialog.id, dialog);
+
+    // Now the sidebar goes too. The host looks every five seconds.
+    drop(list);
+    std::thread::sleep(Duration::from_secs(6));
+    drop(w);
+    // A client starts the time again.
+    std::thread::sleep(Duration::from_millis(1800));
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    drop(w);
+    std::thread::sleep(Duration::from_millis(1800));
+    assert_eq!(info().status, Status::Working, "it still waits");
+    // The turn ends, and the question does not keep Pi running.
+    wait_until("Pi has stopped", || info().status == Status::Stopped);
+    assert!(info().needs_input, "the user has not seen it");
+    desk.kill_host();
+    let host = desk.host();
+    let info = || host.sessions().unwrap()[0].clone();
+    assert!(info().needs_input, "not after a restart either");
+
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    assert!(w.room.chat.questions.is_empty());
+    let why = "No answer for 30 minutes, so this was declined";
+    assert!(w.has(|i| matches!(i, TranscriptItem::Question { outcome: Some(o), .. } if o == why)));
+    wait_until("it was seen", || !info().needs_input);
+}
+
+#[test]
+fn a_question_waits_its_full_time_however_long_nobody_was_there() {
+    // Pi asks about four seconds after the prompt.
+    let mut desk = Desk::new(&[("app", "dialog-cancel 10")]);
+    let options = ["--unattended-timeout-ms", "2500"];
+    desk.starter.serve_args.extend(options.map(String::from));
+    let host = desk.host();
+    let app = desk.create(&host, "app");
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    w.prompt("Clean the build");
+    w.until("the host has it", |c| c.unconfirmed().next().is_none());
+    drop(w);
+    let left = Instant::now();
+    wait_until("Pi asks", || host.sessions().unwrap()[0].needs_input);
+    assert!(
+        left.elapsed() > Duration::from_millis(2500),
+        "asked too soon"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let mut w = Window::open(&host, &app);
+    w.until("loaded", |c| c.loaded);
+    assert_eq!(w.room.chat.questions.len(), 1, "it is still open");
 }
 
 /// A prompt waits for Pi to exit, to go to the next one. A stop also ends that.

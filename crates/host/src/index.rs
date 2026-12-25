@@ -167,7 +167,7 @@ impl Index {
                (id, key, folder, created_ms, updated_ms, status, needs_input, deleting)
              VALUES (lower(hex(randomblob(8))), ?1, ?2, ?3, ?3, 'stopped', 0, 0)
              RETURNING id",
-            params![key, folder, now_ms()],
+            params![key, folder, next_ms(&tx)?],
             |r| r.get(0),
         )?;
         let made = tx.query_row(&format!("{SELECT} WHERE id = ?1"), [id], info)?;
@@ -180,6 +180,7 @@ impl Index {
     /// Saves a session's state. It counts as an update when Pi starts or
     /// ends work, or asks something; not when an idle Pi is stopped.
     pub fn set_state(&self, id: &str, status: Status, needs_input: bool) -> Result<()> {
+        let now = next_ms(&self.db())?;
         self.execute(
             "UPDATE sessions SET
                updated_ms = CASE
@@ -187,7 +188,7 @@ impl Index {
                  THEN max(updated_ms, ?4) ELSE updated_ms END,
                status = ?2, needs_input = ?3
              WHERE id = ?1 AND (status != ?2 OR needs_input != ?3)",
-            params![id, json!(status).as_str(), needs_input, now_ms()],
+            params![id, json!(status).as_str(), needs_input, now],
         )?;
         Ok(())
     }
@@ -389,6 +390,16 @@ fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
     })
 }
 
+/// The time for a session that changes now. Later than that of one that changed
+/// in the same millisecond, since the list is in this order.
+fn next_ms(db: &Connection) -> rusqlite::Result<u64> {
+    let now = now_ms();
+    // Only those: a time from when the clock was wrong stays out of it.
+    let last = "SELECT max(updated_ms) FROM sessions WHERE updated_ms BETWEEN ?1 AND ?1 + 1000";
+    let last: Option<u64> = db.query_row(last, [now], |r| r.get(0))?;
+    Ok(last.map_or(now, |last| last + 1))
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -516,5 +527,21 @@ mod tests {
         assert_eq!(order(), [a.to_string(), b.to_string()]);
         let now = i.session(&a).unwrap().unwrap();
         assert!(now.needs_input && now.status == Status::Working);
+    }
+
+    #[test]
+    fn the_last_one_changed_is_first_also_within_a_millisecond() {
+        let i = Index::open(Path::new(":memory:")).unwrap();
+        let add = |n| i.add(&format!("k-{n}"), "/a").unwrap().id.to_string();
+        let mut made: Vec<String> = (0..200).map(add).collect();
+        made.reverse();
+        let all = i.sessions().unwrap();
+        assert!(all.iter().map(|s| s.id.to_string()).eq(made.clone()));
+        for id in &made {
+            i.set_state(id, Status::Working, false).unwrap();
+        }
+        made.reverse();
+        let all = i.sessions().unwrap();
+        assert!(all.iter().map(|s| s.id.to_string()).eq(made));
     }
 }

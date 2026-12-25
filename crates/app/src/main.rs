@@ -11,9 +11,11 @@
 //! and starts a separate host for them, without a launch agent.
 
 mod card;
+mod dock;
 mod open;
 mod pictures;
 mod prompt;
+mod rows;
 mod sidebar;
 mod transcript;
 mod view;

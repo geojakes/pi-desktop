@@ -24,6 +24,7 @@ use serde_json::json;
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
 use crate::launch::{self, PiFinder};
+use crate::presence::{Presence, Present};
 use crate::process::stop_leftover_pi;
 use crate::session::{Config, News, PiLaunch, Session};
 use crate::trust;
@@ -35,6 +36,8 @@ pub struct Options {
     pub login_env: bool,
     pub idle_timeout: Option<Duration>,
     pub max_restarts: u32,
+    /// How long a question waits when no client is connected.
+    pub unattended_timeout: Duration,
     /// Extra arguments for every Pi.
     pub pi_args: Vec<String>,
 }
@@ -95,6 +98,9 @@ pub struct Manager {
     /// Held while this host finds out whether it can retire.
     retiring: Mutex<()>,
     closing: AtomicBool,
+    /// Everybody who is connected, also to only the list: it shows which
+    /// sessions have a question.
+    presence: Arc<Presence>,
 }
 
 impl Manager {
@@ -112,6 +118,7 @@ impl Manager {
             making: Mutex::new(()),
             retiring: Mutex::new(()),
             closing: AtomicBool::new(false),
+            presence: Presence::new(),
         }))
     }
 
@@ -170,6 +177,11 @@ impl Manager {
             folder.missing = !Path::new(folder.path.as_str()).is_dir();
         }
         Ok(folders)
+    }
+
+    /// A client that watches the list, for as long as the result lives.
+    pub fn watcher(&self) -> Present {
+        self.presence.enter()
     }
 
     /// See [`Index::wait_for_change`].
@@ -373,6 +385,8 @@ impl Manager {
                 }),
                 idle_timeout: self.options.idle_timeout,
                 max_restarts: self.options.max_restarts,
+                presence: self.presence.clone(),
+                unattended_timeout: self.options.unattended_timeout,
             },
         )?;
         *slot = Some(session.clone());

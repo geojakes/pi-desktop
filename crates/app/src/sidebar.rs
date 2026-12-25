@@ -56,6 +56,12 @@ impl Sidebar {
         self.list.sessions.iter().find(|s| *s.id == *id)
     }
 
+    /// How many sessions need the user.
+    pub fn waiting(&self) -> usize {
+        let sessions = self.list.sessions.iter();
+        sessions.filter(|s| s.needs_input && !s.archived).count()
+    }
+
     /// Whether the folder was listed the last time, and is gone.
     pub fn is_missing(&self, folder: &str) -> bool {
         let mut folders = self.list.folders.iter();
@@ -253,7 +259,7 @@ impl AppView {
         let now = now.map_or(0, |d| d.as_millis() as u64);
         let (state, color) = match session.status {
             _ if session.archived => (ago(session.updated_at, now), theme.muted_foreground),
-            _ if session.needs_input => ("Needs your answer".into(), theme.warning),
+            _ if session.needs_input => ("Needs you".into(), theme.warning),
             Status::Working => ("Working…".into(), theme.info),
             Status::Failed => ("Pi does not run".into(), theme.danger),
             _ => (ago(session.updated_at, now), theme.muted_foreground),

@@ -91,6 +91,7 @@ impl Api {
             while let Ok(Some(_)) = receiver.receive() {}
             reader.store(true, Ordering::SeqCst);
         });
+        let _present = self.manager.watcher();
         let mut sent = String::new();
         let mut seen = 0;
         while !gone.load(Ordering::SeqCst) {

@@ -17,10 +17,12 @@ use pi_session::{
 use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, Status, Workspace};
 
 use crate::card::{self, QuestionCard};
+use crate::dock;
 use crate::open::OpenSession;
 use crate::prompt::{self, PromptBox, StopPi};
+use crate::rows::Rows;
 use crate::sidebar::{self, Asking, Sidebar};
-use crate::transcript::{is_shown, render_item};
+use crate::transcript::{is_shown, render_item, render_message};
 
 const NO_MODEL: &str = "Pi has no model that it can use yet. Run `pi` in a terminal, type /login \
                         and sign in. Then send your message again.";
@@ -48,7 +50,7 @@ pub struct AppView {
     /// Keeps the sidebar up to date.
     _list: Option<(ListClient, Task<()>)>,
     card: Option<QuestionCard>,
-    pub scroll: ScrollHandle,
+    pub rows: Rows,
 }
 
 enum HostState {
@@ -97,7 +99,7 @@ impl AppView {
             sidebar: Sidebar::new(),
             _list: None,
             card: None,
-            scroll: ScrollHandle::new(),
+            rows: Rows::new(),
         };
         view.start_host(window, cx);
         // The times in the sidebar go on.
@@ -183,6 +185,7 @@ impl AppView {
                 };
                 let applied = this.update(cx, |view, cx| {
                     view.sidebar.list = list;
+                    dock::show_waiting(view.sidebar.waiting());
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -428,7 +431,7 @@ impl AppView {
         self.problem = None;
         self.trust = None;
         self.sidebar.asking = None;
-        self.scroll = ScrollHandle::new();
+        self.rows = Rows::new();
         if let Some(session) = self.left.take(&id) {
             session.prompt.focus(window, cx);
             self.session = Some(session);
@@ -489,7 +492,6 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stay_at_the_end();
         let Some(session) = self.session_mut(id) else {
             return;
         };
@@ -505,12 +507,24 @@ impl AppView {
         cx.notify();
     }
 
-    /// Call before the transcript or the box changes its height. Someone who
-    /// scrolled up to read stays there.
-    pub fn stay_at_the_end(&self) {
-        if self.scroll.offset().y <= px(40.) - self.scroll.max_offset().y {
-            self.scroll.scroll_to_bottom();
+    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(session) = &self.session else {
+            return div().into_any_element();
+        };
+        let chat = &session.room.chat;
+        let row = div().w_full().pb_3();
+        match chat.transcript.items.get(i) {
+            Some(item) if is_shown(item) => {
+                row.child(render_item(i, item, session, &mut self.rows, cx))
+            }
+            Some(_) => div(),
+            None => {
+                let message = chat.sending().nth(i - chat.transcript.items.len());
+                row.opacity(0.6)
+                    .children(message.map(|m| render_message(m, session, cx.theme())))
+            }
         }
+        .into_any_element()
     }
 
     /// Stops Pi, and then sends what is in the box to a new one.
@@ -738,11 +752,7 @@ impl AppView {
         let area = v_flex()
             .id(SharedString::from(format!("transcript-{id}")))
             .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p_4()
-            .gap_3();
+            .min_h_0();
         let hint = |text: &'static str| div().text_color(theme.muted_foreground).child(text);
         let Some(session) = &self.session else {
             let ready = self.host().is_some() && !self.making && self.trust.is_none();
@@ -761,20 +771,12 @@ impl AppView {
             });
         };
         let chat = &session.room.chat;
-        let items = chat.transcript.items.iter().enumerate();
-        let items = items.filter(|(_, item)| is_shown(item));
-        area.when(chat.loaded && chat.transcript.items.is_empty(), |area| {
-            area.child(hint(
-                "Pi runs in the folder above. Ask it something to start.",
-            ))
-        })
-        .children(items.map(|(i, item)| render_item(i, item, session, &theme)))
-        .children(chat.sending().map(|message| {
-            let item = pi_session::TranscriptItem::User(message.clone());
-            div()
-                .opacity(0.6)
-                .child(render_item(usize::MAX, &item, session, &theme))
-        }))
+        if self.rows.list.item_count() == 0 {
+            let text = "Pi runs in the folder above. Ask it something to start.";
+            return area.when(chat.loaded, |area| area.p_4().child(hint(text)));
+        }
+        let row = cx.processor(|this, i, _, cx| this.row(i, cx));
+        area.child(self.rows.draw(row))
     }
 
     /// Why the session can only be read now, and what may help.
@@ -817,6 +819,11 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(session) = &mut self.session {
+            let chat = &mut session.room.chat;
+            let sending = chat.sending().count();
+            self.rows.update(&mut chat.transcript, sending, cx);
+        }
         let session = self.session.as_ref();
         let question = session.and_then(|s| {
             let first = s.room.chat.questions.first()?;
