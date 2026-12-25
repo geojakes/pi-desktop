@@ -798,6 +798,10 @@ export interface Provider {
    * Where the provider hands out API keys.
    */
   keyPage?: string;
+  /**
+   * When the saved sign-in was last changed or removed, as Unix time in milliseconds. If that was not by this host, it can be a little later than the change. Absent if nothing was ever saved.
+   */
+  changedAt?: number;
 }
 /**
  * A question to the user. It is always about a secret, so what is typed must not be shown.

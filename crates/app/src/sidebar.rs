@@ -9,7 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use pi_session::{Group, ago, groups};
+use pi_session::{Group, Purpose, ago, groups};
 use pi_session_protocol::{SessionInfo, SessionList, Status};
 
 use crate::card;
@@ -50,6 +50,10 @@ impl Sidebar {
             renaming: None,
             asking: None,
         }
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
@@ -174,9 +178,9 @@ impl AppView {
                         .ghost()
                         .small()
                         .disabled(self.host().is_none())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.show_providers(window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_providers(Purpose::Browse, window, cx);
+                        })),
                 ),
             )
     }

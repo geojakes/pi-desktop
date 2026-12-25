@@ -10,8 +10,8 @@
 // `GET /providers/live` in `protocol/schema`. They can contain an API key, so
 // nothing here may be logged.
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, getAgentDir, ModelRuntime, readStoredCredential } from "@earendil-works/pi-coding-agent";
 
@@ -42,6 +42,8 @@ const WATCH_MS = 1_000;
 const KEYCHAIN_SERVICE = "Pi Desktop";
 /** A file here names a Keychain item that may have to be deleted. */
 const DOUBTFUL_ITEMS = join(process.cwd(), "keychain-items");
+/** When each saved sign-in was last seen to change. */
+const CHANGES = join(process.cwd(), "changes.json");
 /** Set by pi-host where there is a Keychain: the `security` tool of macOS. */
 const securityTool = process.env.PI_HOST_SECURITY_TOOL || undefined;
 
@@ -72,6 +74,8 @@ class Helper {
   private questions = 0;
   private sent = "";
   private seen = "";
+  /** Saved by this helper, perhaps with the same key as before. */
+  private readonly saved = new Set<string>();
   private listing: Promise<void> = Promise.resolve();
   private readonly timer: ReturnType<typeof setInterval>;
 
@@ -111,7 +115,8 @@ class Helper {
           await this.runtime?.settleCredentialWrites();
           this.runtime = await ModelRuntime.create();
         }
-        const list = JSON.stringify(describe(this.runtime));
+        const list = JSON.stringify(describe(this.runtime, this.saved));
+        this.saved.clear();
         this.seen = seen;
         if (list === this.sent) return;
         this.sent = list;
@@ -216,6 +221,7 @@ class Helper {
         throw error;
       }
     }
+    this.saved.add(id);
     const keyLeft = await sweepKeychain(id);
 
     // For providers that tell which models a key may use.
@@ -247,7 +253,47 @@ function files() {
     .join("|");
 }
 
-function describe(runtime: Runtime) {
+/**
+ * Notes which sign-ins are others than the last time, and returns when that
+ * happened. Pi keeps no such time. An app that has just started needs it to
+ * know whether an error in a chat is about the sign-in of now.
+ */
+function changes(ids: readonly string[], saved: ReadonlySet<string>) {
+  let old: Record<string, { is: string; at: number }> = {};
+  try {
+    old = JSON.parse(readFileSync(CHANGES, "utf8"));
+  } catch {
+    // Never written, or not to be read any more.
+  }
+  // Nothing in the file changed after this. Its other time can be set.
+  const latest = statSync(join(getAgentDir(), "auth.json"), { throwIfNoEntry: false })?.ctimeMs ?? Date.now();
+  const now: typeof old = {};
+  for (const id of ids) {
+    const stored = readStoredCredential(id);
+    // Not the key itself.
+    const is = stored ? createHash("sha256").update(JSON.stringify(stored)).digest("hex").slice(0, 16) : "";
+    const before = old[id];
+    if (saved.has(id)) now[id] = { is, at: Date.now() };
+    else if (before?.is === is) now[id] = before;
+    else if (before || is) now[id] = { is, at: Math.floor(latest) };
+  }
+  if (JSON.stringify(now) !== JSON.stringify(old)) {
+    const next = `${CHANGES}.${process.pid}`;
+    try {
+      writeFileSync(next, JSON.stringify(now), { mode: 0o600 });
+      renameSync(next, CHANGES);
+    } catch {
+      // The next one sees the same changes again.
+    }
+  }
+  return now;
+}
+
+function describe(runtime: Runtime, saved: ReadonlySet<string>) {
+  const changed = changes(
+    runtime.getProviders().map((p) => p.id),
+    saved,
+  );
   return runtime.getProviders().map((provider) => {
     const { id, name } = provider;
     const status = runtime.getProviderAuthStatus(id);
@@ -268,6 +314,7 @@ function describe(runtime: Runtime) {
       ...((status.configured || stored) && { from }),
       ...(from === "environment" && status.label && { variable: status.label }),
       ...(KEY_PAGES[id] && { keyPage: KEY_PAGES[id] }),
+      ...(changed[id] && { changedAt: changed[id].at }),
     };
   });
 }

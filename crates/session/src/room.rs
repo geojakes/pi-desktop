@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::chat::{Chat, Connection, Todo};
 use crate::client::{SessionClient, Update};
 use crate::message::{Message, When};
+use crate::providers::Effect;
 use crate::sent::Queued;
 
 /// What came of some updates, for the prompt box.
@@ -27,6 +28,8 @@ pub struct Room {
     pub renewing: bool,
     /// What this Pi was asked. Its answers are for as long as it runs.
     asked: HashSet<&'static str>,
+    /// The next Pi is to be asked which model it has.
+    finding_model: bool,
 }
 
 impl Room {
@@ -37,6 +40,7 @@ impl Room {
             client,
             renewing: false,
             asked: HashSet::new(),
+            finding_model: false,
         }
     }
 
@@ -49,6 +53,31 @@ impl Room {
     pub fn send(&mut self, message: Message, when: When) {
         let key = self.client.send(message.to_command(when));
         self.chat.prompt_sent(key, message);
+    }
+
+    /// Whether Pi has to stop, and [`Room::find_model`] after that: it has a
+    /// model now, but not since it started. After a sign-in in the app, the
+    /// host has stopped it already.
+    pub fn is_behind(&self, told: &Effect) -> bool {
+        let is_news = told.found_model || told.has_model && self.chat.needs_model;
+        is_news && told.connected.is_none() && self.chat.loaded && !self.chat.is_working()
+    }
+
+    /// Shows which model there is now that a provider was connected. For that,
+    /// Pi has to start: the host has stopped it, or is about to.
+    pub fn find_model(&mut self) {
+        self.chat.needs_model = false;
+        self.finding_model = !self.chat.is_working();
+        self.apply([]);
+    }
+
+    /// Has Pi go on after it stopped halfway. It still knows what it did.
+    pub fn carry_on(&mut self) {
+        let message = Message {
+            text: "Continue".into(),
+            pictures: Vec::new(),
+        };
+        self.send(message, When::Soon);
     }
 
     /// Stops Pi, and gets back what it has not read. Aborting alone would
@@ -106,7 +135,8 @@ impl Room {
         // Only a Pi that runs is asked: looking at a session does not start
         // one.
         let live = self.chat.connection == Connection::Live;
-        if live && runs(self.chat.status) && self.chat.controls.model.is_none() {
+        // Another Pi can have another model, after a provider was signed out.
+        if live && (runs(self.chat.status) || std::mem::take(&mut self.finding_model)) {
             self.ask("get_state");
         }
         Outcome {
