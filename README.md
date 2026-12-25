@@ -75,6 +75,7 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 | `POST /sessions` `{key, workspace: {folder}, trust?}` | Makes a session. The same key gives the same session. Status 409 with the code `trustNeeded` and the files in question if the user must decide first. |
 | `GET /sessions/{id}/live` | A WebSocket that speaks the session protocol below, one message per frame. |
 | `POST /sessions/{id}/files` `{text}` | Finds files in the session's folder by a part of their path, without what Git ignores. |
+| `GET /sessions/{id}/changes` | What is different in the session's folder since it started, or since the last commit. |
 | `POST /sessions/{id}/stop` | Stops the session's Pi. |
 | `PATCH /sessions/{id}` `{title?, archived?, trust?}` | Renames, archives or restores a session. An archived one can be read, but takes no commands. |
 | `GET`, `POST`, `PATCH`, `DELETE /folders` `{path, trust?}` | The folders in the sidebar: list them, add one, change the trust answer, take one off the list, which archives its sessions. |

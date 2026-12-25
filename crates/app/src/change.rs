@@ -70,7 +70,47 @@ impl Drawn {
                 diff.change_indicator(DiffChangeIndicator::None)
                     .change_background(false)
             });
-        Some(div().w_full().h(height).child(diff.size_full()))
+        Some(
+            div()
+                .w_full()
+                .h(height)
+                .child(Fitted::new(diff, &self.state)),
+        )
+    }
+}
+
+/// Fills the space that it gets. A `Diff` learns how wide that is only when it
+/// is painted, and what it asks for then to be drawn again is not heard.
+#[derive(IntoElement)]
+pub struct Fitted {
+    diff: Diff,
+    key: EntityId,
+}
+
+impl Fitted {
+    pub fn new(diff: Diff, state: &Entity<DiffState>) -> Self {
+        let key = state.entity_id();
+        Self { diff, key }
+    }
+}
+
+impl RenderOnce for Fitted {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let known = window.use_keyed_state(("width", self.key), cx, |_, _| Pixels::ZERO);
+        let measure = canvas(
+            move |space, window, cx| {
+                let width = space.size.width;
+                if known.update(cx, |known, _| std::mem::replace(known, width)) != width {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        );
+        div()
+            .relative()
+            .size_full()
+            .child(self.diff.size_full())
+            .child(measure.absolute().size_full())
     }
 }
 

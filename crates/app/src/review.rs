@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{Review, ReviewedFile, review};
 
+use crate::change::Fitted;
 use crate::view::AppView;
 
 /// What is to be shown, or why it cannot be read.
@@ -68,9 +69,9 @@ impl ReviewScreen {
         });
     }
 
-    fn diff(&self) -> Diff {
+    fn diff(&self) -> Fitted {
         let (files, noted) = (self.files.clone(), self.files.clone());
-        Diff::new(&self.state)
+        let diff = Diff::new(&self.state)
             .hunk_separator(DiffHunkSeparator::Simple)
             .render_header(move |file, _, cx| {
                 let known = files.get(file.path().as_str());
@@ -81,7 +82,8 @@ impl ReviewScreen {
                 let muted = cx.theme().muted_foreground;
                 let note = div().px_3().py_2().text_sm().text_color(muted);
                 Some(note.child(known.note))
-            })
+            });
+        Fitted::new(diff, &self.state)
     }
 }
 
@@ -349,7 +351,7 @@ impl AppView {
                     false if changes.problem.is_some() => main,
                     false => main.child(hint("Looking for changes…")),
                     true if review.files.is_empty() => main.child(hint("Nothing has changed.")),
-                    true => main.child(div().flex_1().min_h_0().child(screen.diff().size_full())),
+                    true => main.child(div().flex_1().min_h_0().child(screen.diff())),
                 }),
         )
     }
@@ -380,7 +382,7 @@ mod tests {
 
     impl Render for TestWindow {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(self.0.diff().size_full())
+            div().size_full().child(self.0.diff())
         }
     }
 
