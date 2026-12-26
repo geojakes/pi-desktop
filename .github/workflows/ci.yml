@@ -75,17 +75,19 @@ jobs:
           node-version: 24
       - name: Real Pi, for the tests of the model providers
         run: cd protocol/recorder && npm ci
-      # GitHub's Intel Macs may have no graphics that the app can draw with.
-      # Then the app must say so and quit. The job above always starts it.
-      - name: Start the app, or see it say that it cannot draw here
+      # On GitHub's Intel image of macOS 26, the system's icon service crashes
+      # again and again, and every app that asks for an icon waits for it:
+      # https://github.com/actions/runner-images/issues/14751
+      # Without it, apps get an answer at once.
+      - name: Turn off the icon service, which hangs apps here
+        run: |
+          service="gui/$UID/com.apple.iconservices.iconservicesagent"
+          launchctl disable "$service"
+          launchctl bootout "$service" || true
+      - name: Start the app
         run: |
           cargo build -p pi-desktop -p pi-host -p fake-pi
-          if ! ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi" "$PWD/app-on-intel.png" > smoke.log 2>&1; then
-            cat smoke.log
-            grep -q "the app has quit" smoke.log
-            grep "cannot open a window: .*compatible Metal device" smoke.log
-            echo "::notice::This Mac has no Metal device, so the app was not tried on it."
-          fi
+          ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi" "$PWD/app-on-intel.png"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
