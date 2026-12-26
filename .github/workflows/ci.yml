@@ -75,19 +75,26 @@ jobs:
           node-version: 24
       - name: Real Pi, for the tests of the model providers
         run: cd protocol/recorder && npm ci
-      - run: cargo test --workspace
-      - name: A key in the real Keychain
-        run: cargo test -p pi-host --test providers -- --ignored
-      - name: Start the app
+      # GitHub's Intel Macs may have no graphics that the app can draw with.
+      # Then the app must say so and quit. The job above always starts it.
+      - name: Start the app, or see it say that it cannot draw here
         run: |
           cargo build -p pi-desktop -p pi-host -p fake-pi
-          ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi" "$PWD/app-on-intel.png"
+          if ! ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi" "$PWD/app-on-intel.png" > smoke.log 2>&1; then
+            cat smoke.log
+            grep -q "the app has quit" smoke.log
+            grep "cannot open a window: .*compatible Metal device" smoke.log
+            echo "::notice::This Mac has no Metal device, so the app was not tried on it."
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: app-on-macos-intel
           path: app-on-intel.png
           if-no-files-found: ignore
+      - run: cargo test --workspace
+      - name: A key in the real Keychain
+        run: cargo test -p pi-host --test providers -- --ignored
       - name: Build Pi Desktop.app for Apple silicon, as build.yml does
         run: |
           rustup target add aarch64-apple-darwin

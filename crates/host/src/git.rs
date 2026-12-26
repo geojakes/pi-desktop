@@ -110,6 +110,8 @@ impl Git {
             // Files that a partial clone lacks are not fetched.
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_ALLOW_PROTOCOL", "none"),
+            // A name can start with a `:`.
+            ("GIT_LITERAL_PATHSPECS", "1"),
             ("LC_ALL", "C"),
         ] {
             env.insert(name.into(), value.into());
@@ -1283,7 +1285,7 @@ mod tests {
     #[test]
     fn a_file_that_git_was_told_to_forget_is_there_once() {
         let repo = Repo::new("forgotten");
-        for name in ["kept", "edited", "gone"] {
+        for name in ["kept", ":edited", "gone"] {
             repo.put(name, "1\n");
         }
         symlink("kept", repo.0.join("link")).unwrap();
@@ -1291,10 +1293,10 @@ mod tests {
         let git = repo.ask();
         let start = git.head().unwrap();
         repo.git(&["rm", "-q", "--cached", "-r", "."]);
-        repo.put("edited", "1\n2\n");
+        repo.put(":edited", "1\n2\n");
         fs::remove_file(repo.0.join("gone")).unwrap();
         repo.put("new", "n\n");
-        let expected = ["modified edited +2", "deleted gone -1", "added new +n"];
+        let expected = ["modified :edited +2", "deleted gone -1", "added new +n"];
         assert_eq!(told(&git.compare(&start).unwrap()), expected);
     }
 
