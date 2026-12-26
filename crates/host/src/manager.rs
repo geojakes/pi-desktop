@@ -259,18 +259,14 @@ impl Manager {
         if let Some(problem) = folder_problem(&folder) {
             return Err(Problem::new(409, "unavailable", problem));
         }
-        let made = self.index.add(&request.key, &folder)?;
-        let done = self.fill_fork(&from, &made.id, request.before.as_ref());
-        let done = done.and_then(|()| {
-            self.note_start(&made.id, &folder);
-            self.load(&made.id, true)
-        });
-        if let Err(p) = done {
-            self.index.start_deleting(&made.id)?;
-            self.remove_files(&made.id)?;
+        let made = self.index.add_fork(&request.key, &folder)?;
+        let done = self.fill_fork(&from, &made, request.before.as_ref());
+        if let Err(p) = done.and_then(|()| self.load(&made, true)) {
+            self.index.start_deleting(&made)?;
+            self.remove_files(&made)?;
             return Err(p);
         }
-        self.info(&made.id)
+        self.info(&made)
     }
 
     fn fill_fork(
@@ -279,9 +275,6 @@ impl Manager {
         to: &str,
         before: Option<&Position>,
     ) -> Result<(), Problem> {
-        let slot = self.slot(to);
-        // Nobody can open it before it is complete.
-        let _filling = slot.lock().unwrap_or_else(|e| e.into_inner());
         let rests = || -> Result<(), Problem> {
             let now = self.info(&from.id)?;
             let busy = now.needs_input
@@ -296,6 +289,7 @@ impl Manager {
         let at = fork::fill(&self.dir(&from.id), &self.dir(to), before)?;
         // Else a part of what Pi began meanwhile can be in one of the files.
         rests()?;
+        self.note_start(to, &from.workspace.folder);
         Ok(self.index.set_fork(to, from, &at)?)
     }
 

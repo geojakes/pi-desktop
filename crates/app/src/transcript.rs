@@ -62,6 +62,7 @@ pub fn render_item(
     i: usize,
     item: &TranscriptItem,
     session: &OpenSession,
+    can_fork: bool,
     rows: &mut Rows,
     window: &Window,
     cx: &mut Context<AppView>,
@@ -69,7 +70,8 @@ pub fn render_item(
     let theme = &cx.theme().clone();
     match item {
         TranscriptItem::User(message) => {
-            let Some((epoch, seq)) = session.room.chat.fork_point(i) else {
+            let point = session.room.chat.fork_point(i).filter(|_| can_fork);
+            let Some((epoch, seq)) = point else {
                 return render_message(message, None, session, theme);
             };
             let before = (Position { epoch, seq }, message.clone());

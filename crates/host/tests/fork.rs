@@ -6,6 +6,7 @@
 mod desk;
 
 use std::path::PathBuf;
+use std::process::Command;
 
 use desk::{Desk, Talk, wait_until};
 use pi_session::{ApiFailure, Host, TranscriptItem, When};
@@ -46,7 +47,7 @@ fn fork(
 /// Pi's own files of a session, with what is in them.
 fn pi_files(desk: &Desk, session: &str) -> Vec<(PathBuf, Vec<u8>)> {
     let dir = desk.starter.home.join("sessions").join(session).join("pi");
-    let files = std::fs::read_dir(dir).unwrap();
+    let files = std::fs::read_dir(dir).into_iter().flatten();
     let mut files: Vec<_> = files
         .map(|f| f.unwrap().path())
         .map(|f| (f.clone(), std::fs::read(f).unwrap()))
@@ -183,4 +184,109 @@ fn a_session_at_work_can_be_forked_from_a_message() {
     let refused = fork(&host, &id, "nowhere", Some(nothing));
     assert!(matches!(refused, Err(ApiFailure::Refused(p)) if p.code == "invalid"));
     assert_eq!(count(&host), 3);
+}
+
+fn dir(desk: &Desk, session: &str) -> PathBuf {
+    desk.starter.home.join("sessions").join(session)
+}
+
+#[test]
+fn a_fork_can_be_forked_before_pi_has_its_conversation() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    let id = talk.room.id.clone();
+    for text in ["one", "two", "three"] {
+        talk.says(text, "Nothing to do");
+    }
+    // Pi does not start.
+    let pi = desk.dir.join("pi");
+    let script = std::fs::read(&pi).unwrap();
+    host_conformance::write_program(&pi, "#!/bin/sh\nexit 1\n");
+    let first = fork(&host, &id, "first", None).unwrap();
+    wait_until("the first fork has failed", || {
+        let sessions = host.sessions().unwrap();
+        let first = sessions.iter().find(|s| s.id == first.id);
+        first.is_some_and(|s| s.status == Status::Failed)
+    });
+    assert_eq!(pi_files(&desk, &first.id), []);
+    let end = fork(&host, &first.id, "end", None).unwrap();
+    let three = Some(point(&talk, "three"));
+    let middle = fork(&host, &first.id, "middle", three).unwrap();
+    host_conformance::write_program(&pi, &script);
+    for (made, said) in [(end, "one, two, three"), (middle, "one, two")] {
+        host.stop(&made.id).unwrap();
+        let mut new = Talk::open(&host, &made.id);
+        new.says("recite", &format!("You said: {said}, recite."));
+    }
+
+    // Pi was killed while it wrote its own file.
+    let made = fork(&host, &id, "short", None).unwrap();
+    wait_until("Pi has its file", || !pi_files(&desk, &made.id).is_empty());
+    host.stop(&made.id).unwrap();
+    let [(file, text)] = &pi_files(&desk, &made.id)[..] else {
+        panic!("one file");
+    };
+    let half = text.len() / 2;
+    std::fs::write(file, &text[..half]).unwrap();
+    assert!(dir(&desk, &made.id).join("fork.jsonl").exists());
+    let mut new = Talk::open(&host, &made.id);
+    new.says("recite", "You said: one, two, three, recite.");
+}
+
+#[test]
+fn a_fork_that_was_not_completed_is_made_again() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    let id = talk.room.id.clone();
+    talk.says("one", "Nothing to do");
+    host.stop(&id).unwrap();
+    drop(talk);
+
+    // The host waits in the middle of it, for somebody to write this file.
+    let (file, text) = pi_files(&desk, &id).remove(0);
+    std::fs::remove_file(&file).unwrap();
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    let count = || {
+        let all = std::fs::read_dir(desk.starter.home.join("sessions"));
+        all.unwrap().count()
+    };
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| fork(&host, &id, "again", None));
+        wait_until("the host has begun", || count() == 2);
+        assert_eq!(host.sessions().unwrap().len(), 1);
+        let pid = std::fs::read_to_string(desk.starter.home.join("host.lock")).unwrap();
+        let killed = Command::new("kill").args(["-KILL", pid.trim()]).status();
+        assert!(killed.unwrap().success());
+        assert!(asked.join().unwrap().is_err());
+    });
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, text).unwrap();
+
+    let host = desk.host();
+    assert_eq!(host.sessions().unwrap().len(), 1);
+    let made = fork(&host, &id, "again", None).unwrap();
+    assert_eq!(made.title.as_deref(), Some("Fork of one"));
+    let mut new = Talk::open(&host, &made.id);
+    new.says("recite", "You said: one, recite.");
+    wait_until("the first try is gone", || count() == 2);
+    assert_eq!(host.sessions().unwrap().len(), 2);
+}
+
+#[test]
+fn a_conversation_that_pi_did_not_save_is_not_forked() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    let id = talk.room.id.clone();
+    talk.says("one", "Nothing to do");
+    host.stop(&id).unwrap();
+    std::fs::remove_file(&pi_files(&desk, &id)[0].0).unwrap();
+    let refused = fork(&host, &id, "end", None);
+    assert!(matches!(refused, Err(ApiFailure::Refused(p)) if p.code == "unavailable"));
+    // There is nothing before the first message.
+    assert!(fork(&host, &id, "first", Some(point(&talk, "one"))).is_ok());
+    assert_eq!(host.sessions().unwrap().len(), 2);
 }

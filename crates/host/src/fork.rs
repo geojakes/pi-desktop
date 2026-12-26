@@ -5,7 +5,7 @@
 //! Pi makes the new session from it, with `--fork`, when it first starts.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -33,25 +33,73 @@ pub fn fill(from: &Path, to: &Path, before: Option<&Position>) -> Result<Positio
         copied => copied?,
     };
     let pi_session = copied.pi_session.as_deref();
-    let file = pi_session.and_then(|id| launch::pi_session_file(&from.join("pi"), id));
-    // Else Pi has saved nothing, so there is nothing before the message.
-    if let Some(file) = file {
+    let file = pi_session.map(|id| conversation(from, id)).transpose()?;
+    if let Some(file) = file.flatten() {
         let seed = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(to.join(SEED))?;
-        let found = copy(BufReader::new(File::open(file)?), &seed, copied.sent)?;
+        let found = copy(BufReader::new(file), &seed, copied.sent)?;
         seed.sync_all()?;
         if before.is_some() && !found {
             let why = "Pi has not saved this message, so the session can't be forked here.";
             return Err(Problem::new(409, "unavailable", why));
         }
+    } else if journal.first_prompt()?.is_some() {
+        // Pi saves nothing before its first answer.
+        let why = "Pi has not saved this conversation, so the session can't be forked.";
+        return Err(Problem::new(409, "unavailable", why));
     }
+    // The new names have to last too.
+    File::open(to)?.sync_all()?;
     Ok(Position {
         epoch: journal.last_epoch(),
         seq: journal.last_seq(),
     })
+}
+
+/// What there is of a session's conversation for Pi. The session can be a fork
+/// itself, and Pi may not have made its own file from the seed, or not all of
+/// it.
+fn conversation(session: &Path, pi_session: &str) -> std::io::Result<Option<File>> {
+    // First: it goes once Pi has its own.
+    let seed = File::open(session.join(SEED)).ok();
+    let own = launch::pi_session_file(&session.join("pi"), pi_session);
+    let own = own.map(File::open).transpose()?;
+    let (Some(mut own), Some(mut seed)) = (own.as_ref(), seed.as_ref()) else {
+        return Ok(own.or(seed));
+    };
+    let short = is_cut_short(own, seed)?;
+    own.rewind()?;
+    seed.rewind()?;
+    Ok(Some(if short { seed } else { own }.try_clone()?))
+}
+
+/// Whether a session file has only the beginning of what is in the seed, and
+/// nothing else.
+fn is_cut_short(own: impl Read, seed: impl Read) -> std::io::Result<bool> {
+    let ids = |file| {
+        BufReader::new(file).lines().filter_map(|line| {
+            let entry = line.map(|line| serde_json::from_str::<Value>(&line));
+            match entry {
+                Ok(Ok(entry)) if entry["type"] == "session" => None,
+                Ok(Ok(entry)) => Some(Ok(entry["id"].clone())),
+                // Half a line, where the writing stopped.
+                Ok(Err(_)) => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+    };
+    let mut own = ids(Box::new(own) as Box<dyn Read>);
+    for id in ids(Box::new(seed)) {
+        match own.next().transpose()? {
+            None => return Ok(true),
+            Some(next) if next != id? => return Ok(false),
+            Some(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// What Pi needs besides its other arguments when it starts for a fork.
@@ -60,7 +108,16 @@ pub fn pi_args(session_dir: &Path, pi_session: &str) -> Result<Vec<String>, Stri
     if !seed.exists() {
         return Ok(Vec::new());
     }
-    let own = launch::pi_session_file(session_dir, pi_session);
+    let mut own = launch::pi_session_file(session_dir, pi_session);
+    if let Some(file) = &own {
+        // Pi was killed while it wrote it.
+        let open = |path: &Path| File::open(path).map_err(|e| e.to_string());
+        let short = is_cut_short(open(file)?, open(&seed)?);
+        if short.map_err(|e| e.to_string())? {
+            std::fs::remove_file(file).map_err(|e| e.to_string())?;
+            own = None;
+        }
+    }
     let mut args = Vec::new();
     if own.is_none() {
         let seed = seed.to_str().ok_or("the session's folder is not UTF-8")?;
@@ -219,6 +276,25 @@ mod tests {
         let short: Vec<_> = last.iter().map(|e| [&e["id"], &e["parentId"]]).collect();
         assert_eq!(json!(short), json!([["e", "b"], ["f", "e"]]));
         assert_eq!(last[0]["modelId"], "m2");
+    }
+
+    #[test]
+    fn a_file_that_pi_did_not_finish_is_told_apart() {
+        let (first, one, two) = (model("a", None, "m1"), user("b", "a", 1), user("c", "b", 2));
+        let short = |own: &[&str], seed: &[&str]| {
+            is_cut_short(
+                std::io::Cursor::new(own.join("\n")),
+                std::io::Cursor::new(seed.join("\n")),
+            )
+            .unwrap()
+        };
+        let seed = [HEADER, &first, &one];
+        assert!(short(&[], &seed) && short(&[HEADER], &seed));
+        assert!(short(&[HEADER, &first, r#"{"type":"mess"#], &seed));
+        assert!(!short(&seed, &seed));
+        assert!(!short(&[HEADER, &first, &one, &two], &seed));
+        // It has something of its own, which must not be lost.
+        assert!(!short(&[HEADER, &first, &two], &seed));
     }
 
     #[test]

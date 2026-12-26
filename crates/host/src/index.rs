@@ -173,15 +173,31 @@ impl Index {
 
     /// Adds a session, and its folder if it is not listed.
     pub fn add(&self, key: &str, folder: &str) -> Result<SessionInfo> {
+        self.insert(key, folder, false)
+    }
+
+    /// Adds one that is not there for anybody before [`Self::set_fork`]. If
+    /// that does not happen, it is one of the half deleted.
+    pub fn add_fork(&self, key: &str, folder: &str) -> Result<String> {
+        let made = self.insert(key, folder, true)?;
+        Ok(made.id.to_string())
+    }
+
+    fn insert(&self, key: &str, folder: &str, hidden: bool) -> Result<SessionInfo> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(ADD_FOLDER, [folder])?;
+        // It can still belong to one that is not completely gone.
+        tx.execute(
+            "UPDATE sessions SET key = 'gone ' || id WHERE key = ?1 AND deleting = 1",
+            [key],
+        )?;
         let id: String = tx.query_row(
             "INSERT INTO sessions
                (id, key, folder, created_ms, updated_ms, status, needs_input, deleting)
-             VALUES (lower(hex(randomblob(8))), ?1, ?2, ?3, ?3, 'stopped', 0, 0)
+             VALUES (lower(hex(randomblob(8))), ?1, ?2, ?3, ?3, 'stopped', 0, ?4)
              RETURNING id",
-            params![key, folder, next_ms(&tx)?],
+            params![key, folder, next_ms(&tx)?, hidden],
             |r| r.get(0),
         )?;
         let made = tx.query_row(&format!("{SELECT} WHERE id = ?1"), [id], info)?;
@@ -191,12 +207,13 @@ impl Index {
         Ok(made)
     }
 
-    /// Notes that a session that was just added is a fork of another.
+    /// Notes what the new session is a fork of. It is complete then, and is
+    /// there for everybody.
     pub fn set_fork(&self, id: &str, from: &SessionInfo, at: &Position) -> Result<()> {
         let name = from.title.as_deref().unwrap_or("a session");
         self.execute(
             "UPDATE sessions SET forked_from = ?2, forked_epoch = ?3, forked_seq = ?4,
-               provider = ?5, user_name = ?6, untold_name = ?6
+               provider = ?5, user_name = ?6, untold_name = ?6, deleting = 0
              WHERE id = ?1",
             params![
                 id,

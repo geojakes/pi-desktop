@@ -677,11 +677,19 @@ impl AppView {
             return div().into_any_element();
         };
         let chat = &session.room.chat;
+        let info = self.sidebar.session(&session.room.id);
+        let can_fork = info.is_some_and(|info| !info.archived);
         let row = div().w_full().pb_3();
         match chat.transcript.items.get(i) {
-            Some(item) if is_shown(item) => {
-                row.child(render_item(i, item, session, &mut self.rows, window, cx))
-            }
+            Some(item) if is_shown(item) => row.child(render_item(
+                i,
+                item,
+                session,
+                can_fork,
+                &mut self.rows,
+                window,
+                cx,
+            )),
             Some(_) => div(),
             None => {
                 let message = chat.sending().nth(i - chat.transcript.items.len());
