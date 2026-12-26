@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
 
 /// Each brings the file from the version before to the next one.
-const STEPS: [&str; 3] = [
+const STEPS: [&str; 4] = [
     "
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
@@ -46,6 +46,13 @@ DROP TABLE old_folders;
 INSERT OR IGNORE INTO folders SELECT folder, NULL FROM sessions;
 ",
     "ALTER TABLE sessions ADD COLUMN provider TEXT;",
+    "
+-- What was checked out when the session started; NULL if that is not known.
+ALTER TABLE sessions ADD COLUMN start_commit TEXT;
+-- Whether there were changes then that were not committed; NULL if that is
+-- not known.
+ALTER TABLE sessions ADD COLUMN start_changes INTEGER;
+",
 ];
 
 /// Titles are for a sidebar.
@@ -242,6 +249,25 @@ impl Index {
             [id, provider],
         )?;
         Ok(())
+    }
+
+    /// Notes what was checked out in the folder when the session started, and
+    /// whether there were changes that were not committed.
+    pub fn set_start(&self, id: &str, commit: &str, had_changes: Option<bool>) -> Result<()> {
+        self.db().execute(
+            "UPDATE sessions SET start_commit = ?2, start_changes = ?3 WHERE id = ?1",
+            params![id, commit, had_changes],
+        )?;
+        Ok(())
+    }
+
+    /// What was noted by the one above.
+    pub fn start_of(&self, id: &str) -> Result<(Option<String>, Option<bool>)> {
+        let start = "SELECT start_commit, start_changes FROM sessions WHERE id = ?1";
+        let start = self
+            .db()
+            .query_row(start, [id], |r| Ok((r.get(0)?, r.get(1)?)));
+        Ok(start.optional()?.unwrap_or_default())
     }
 
     /// The name that Pi must be told, once: the caller tells it.

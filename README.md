@@ -2,7 +2,7 @@
 
 A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-Phase **L1**, the local chat app, and phase **L2**, signing in to model providers, are done. Phase **L3**, the Mac release, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures, slash commands and file names after `@`. Where Pi changes a file, you see what changed. A question that an extension asks while nobody is there is declined after 30 minutes. Under "Model providers", you connect a provider with an API key or an account. Under "MCP servers", you give Pi more tools.
+Phase **L1**, the local chat app, and phase **L2**, signing in to model providers, are done. Phase **L3**, the Mac release, is in progress. The app chats with your installed Pi. The sessions belong to `pi-host`, a process in the background, so you can quit the app during a task and find it still running when you come back. To try it, see [TESTING.md](TESTING.md). The sidebar lists all sessions by folder. The prompt box takes messages while Pi works, pictures, slash commands and file names after `@`. Where Pi changes a file, you see what changed. "Changes" shows all that is different in the folder since the session started. A question that an extension asks while nobody is there is declined after 30 minutes. Under "Model providers", you connect a provider with an API key or an account. Under "MCP servers", you give Pi more tools.
 
 ## Layout
 
@@ -75,6 +75,7 @@ pi-host check [--login-env]     # which Pi would run, and whether this release s
 | `POST /sessions` `{key, workspace: {folder}, trust?}` | Makes a session. The same key gives the same session. Status 409 with the code `trustNeeded` and the files in question if the user must decide first. |
 | `GET /sessions/{id}/live` | A WebSocket that speaks the session protocol below, one message per frame. |
 | `POST /sessions/{id}/files` `{text}` | Finds files in the session's folder by a part of their path, without what Git ignores. |
+| `GET /sessions/{id}/changes` | What is different in the session's folder since it started, or since the last commit. |
 | `POST /sessions/{id}/stop` | Stops the session's Pi. |
 | `PATCH /sessions/{id}` `{title?, archived?, trust?}` | Renames, archives or restores a session. An archived one can be read, but takes no commands. |
 | `GET`, `POST`, `PATCH`, `DELETE /folders` `{path, trust?}` | The folders in the sidebar: list them, add one, change the trust answer, take one off the list, which archives its sessions. |

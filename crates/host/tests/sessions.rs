@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
@@ -15,7 +16,9 @@ use pi_session::{
     Message, Picture, Reply, Room, SessionClient, Starter, ToolStatus, TranscriptItem, Update,
     When,
 };
-use pi_session_protocol::{ChangeSession, CreateSession, SessionInfo, SessionList, Status};
+use pi_session_protocol::{
+    ChangeSession, ChangesSince, CreateSession, SessionInfo, SessionList, Status,
+};
 use serde_json::json;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -80,7 +83,11 @@ impl Desk {
     fn kill_host(&self) -> String {
         let pid = self.host_pid();
         kill("-KILL", &pid);
-        wait_until("the host is gone", || !alive(&pid));
+        // Its main thread can be gone before the others, which keep the socket.
+        let socket = self.starter.home.join("host.sock");
+        wait_until("the host is gone", || {
+            !alive(&pid) && UnixStream::connect(&socket).is_err()
+        });
         pid
     }
 
@@ -1602,6 +1609,8 @@ fn sessions_from_before_titles_get_theirs() {
         "untold_name",
         "told_name",
         "provider",
+        "start_commit",
+        "start_changes",
     ] {
         let sql = format!("ALTER TABLE sessions DROP COLUMN {column}");
         db.execute_batch(&sql).unwrap();
@@ -1844,4 +1853,53 @@ fn files_are_found_in_the_sessions_own_folder() {
     // No text gets out of the folder.
     assert!(find(&app.id, "../other/nothing").is_empty());
     assert!(host.find_files("no-such-session", "").is_err());
+}
+
+#[test]
+fn a_session_tells_what_changed_since_it_started() {
+    let desk = Desk::new(&[("app", "chat 0"), ("plain", "chat 0")]);
+    let app = desk.dir.join("app");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        let mut cmd = Command::new("git");
+        let done = cmd.args(who).args(args).current_dir(&app).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    let host = desk.host();
+    let clean = desk.create(&host, "app");
+    let seen = |id: &str| {
+        let changes = host.changes(id).unwrap();
+        let paths: Vec<String> = changes.files.iter().map(|f| f.path.clone()).collect();
+        (changes.since, changes.had_changes, paths)
+    };
+    let start = ChangesSince::Start;
+    let (yes, no) = (Some(true), Some(false));
+    assert_eq!(seen(&clean.id), (start, no, vec![]));
+
+    std::fs::write(app.join("mine"), "").unwrap();
+    let dirty = host.create(&desk.request("app", "second", None)).unwrap();
+    assert_eq!(seen(&dirty.id), (start, yes, vec!["mine".into()]));
+    assert_eq!(seen(&clean.id), (start, no, vec!["mine".into()]));
+
+    // Also what was committed, and after the host was started again.
+    git(&["add", "."]);
+    git(&["commit", "-qm", "second"]);
+    desk.wait_until_idle(&host);
+    desk.kill_host();
+    assert_eq!(seen(&clean.id), (start, no, vec!["mine".into()]));
+
+    // The branch goes back to before the session.
+    let late = host.create(&desk.request("app", "third", None)).unwrap();
+    git(&["reset", "-q", "--hard", "HEAD~"]);
+    std::fs::write(app.join("later"), "").unwrap();
+    let gone = (ChangesSince::StartGone, None, vec!["later".into()]);
+    assert_eq!(seen(&late.id), gone);
+
+    let plain = desk.create(&host, "plain");
+    assert_eq!(seen(&plain.id), (ChangesSince::NoGit, None, vec![]));
+    assert!(!desk.dir.join("plain/.git").exists());
+    assert!(host.changes("no-such-session").is_err());
 }

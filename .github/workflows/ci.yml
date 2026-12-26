@@ -63,7 +63,7 @@ jobs:
           path: target/macos/pi-desktop-macos.zip
 
   # macOS itself is the same on both kinds of Mac, and GitHub often has only
-  # these free. What is left for the job above is the start of the app.
+  # these free. The job above starts the app as it is on Apple silicon.
   rust-macos-intel:
     name: Rust (macOS on Intel)
     runs-on: macos-26-intel
@@ -75,6 +75,25 @@ jobs:
           node-version: 24
       - name: Real Pi, for the tests of the model providers
         run: cd protocol/recorder && npm ci
+      # On GitHub's Intel image of macOS 26, the system's icon service crashes
+      # again and again, and every app that asks for an icon waits for it:
+      # https://github.com/actions/runner-images/issues/14751
+      # Without it, apps get an answer at once.
+      - name: Turn off the icon service, which hangs apps here
+        run: |
+          service="gui/$UID/com.apple.iconservices.iconservicesagent"
+          launchctl disable "$service"
+          launchctl bootout "$service" || true
+      - name: Start the app
+        run: |
+          cargo build -p pi-desktop -p pi-host -p fake-pi
+          ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi" "$PWD/app-on-intel.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-on-macos-intel
+          path: app-on-intel.png
+          if-no-files-found: ignore
       - run: cargo test --workspace
       - name: A key in the real Keychain
         run: cargo test -p pi-host --test providers -- --ignored

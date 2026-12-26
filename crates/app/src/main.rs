@@ -18,6 +18,7 @@ mod open;
 mod pictures;
 mod prompt;
 mod providers;
+mod review;
 mod rows;
 mod sidebar;
 mod transcript;
@@ -61,10 +62,17 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| view::AppView::new(starter, drafts, folder, window, cx))
+            });
+            cx.spawn(async move |_| {
+                // Else the app would go on with nothing to see.
+                if let Err(e) = opened.await {
+                    eprintln!("pi-desktop: cannot open a window: {e:#}");
+                    std::process::exit(1);
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
             cx.activate(true);
         });
 }

@@ -25,7 +25,7 @@ pub struct FileChange {
     pub path: String,
     pub kind: ChangeKind,
     /// The parts of a unified patch, without the names of the file above them.
-    hunks: String,
+    pub(crate) hunks: String,
 }
 
 impl FileChange {
@@ -110,10 +110,7 @@ impl FileChange {
     /// A unified patch with the first `lines` lines, or with all.
     pub fn patch(&self, lines: Option<usize>) -> String {
         let name = self.path.rsplit(['/', '\\']).next().unwrap_or_default();
-        let name: String = name
-            .chars()
-            .map(|c| if c.is_control() || c == '"' { '_' } else { c })
-            .collect();
+        let name = writable(name);
         let mut patch = match self.kind {
             ChangeKind::Created => format!("--- /dev/null\n+++ b/{name}\n"),
             _ => format!("--- a/{name}\n+++ b/{name}\n"),
@@ -135,6 +132,12 @@ impl FileChange {
         }
         patch
     }
+}
+
+/// A name that can be in a patch as it is.
+pub(crate) fn writable(name: &str) -> String {
+    let special = |c: char| c.is_control() || matches!(c, '"' | '\\');
+    name.replace(special, "_")
 }
 
 /// The patch of `old` to `new`, all lines changed, at `line`.

@@ -16,12 +16,13 @@ use std::thread;
 use std::time::Duration;
 
 use pi_session_protocol::{
-    ApiProblem, ChangeFolder, ChangeSession, CreateSession, FindFiles, Folder, FoundFiles,
-    SessionInfo, SessionList, Status,
+    ApiProblem, ChangeFolder, ChangeSession, ChangesSince, CreateSession, FindFiles, Folder,
+    FoundFiles, SessionChanges, SessionInfo, SessionList, Status,
 };
 use serde_json::json;
 
 use crate::files::Files;
+use crate::git::{Compared, Git, NoGit};
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
 use crate::keychain::Keychain;
@@ -32,6 +33,10 @@ use crate::process::stop_leftover_pi;
 use crate::providers::Providers;
 use crate::session::{Config, News, PiLaunch, Session};
 use crate::trust;
+
+/// How long a new session may wait for what its folder is like. Git needs
+/// longer only in a very large one.
+const NOTE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Options {
     pub home: PathBuf,
@@ -226,6 +231,7 @@ impl Manager {
         let folder = canonical(request.workspace.folder.as_str())?;
         self.settle_trust(&folder, request.trust)?;
         let session = self.index.add(&request.key, &folder)?;
+        self.note_start(&session.id, &folder);
         // The user is about to type, so Pi starts now.
         if let Err(p) = self.load(&session.id, true) {
             self.index.start_deleting(&session.id)?;
@@ -233,6 +239,26 @@ impl Manager {
             return Err(p);
         }
         self.info(&session.id)
+    }
+
+    /// Notes what the folder is like, before Pi or anybody who knows of the
+    /// session changes it. What takes too long to find out stays unknown.
+    fn note_start(&self, id: &str, folder: &str) {
+        let folder = Path::new(folder);
+        let Ok(git) = Git::of(folder, &self.pi.get(false).env) else {
+            return;
+        };
+        let git = git.within(NOTE_WAIT);
+        let noted = git.head().and_then(|head| {
+            let changes = git.compare(&head);
+            let had_changes = changes.map(|c| c.partial || !c.files.is_empty());
+            let had_changes = had_changes.inspect_err(|e| eprintln!("pi-host: session {id}: {e}"));
+            let saved = self.index.set_start(id, &head, had_changes.ok());
+            saved.map_err(|e| e.to_string())
+        });
+        if let Err(e) = noted {
+            eprintln!("pi-host: session {id}: {e}");
+        }
     }
 
     /// Notes the user's answer about a folder's own settings. Without one, it
@@ -479,6 +505,39 @@ impl Manager {
     pub fn find_files(&self, id: &str, wanted: &FindFiles) -> Result<FoundFiles, Problem> {
         let folder = self.info(id)?.workspace.folder.to_string();
         Ok(self.files.find(Path::new(&folder), &wanted.text))
+    }
+
+    /// What is different in the session's folder since it started.
+    pub fn changes(&self, id: &str) -> Result<SessionChanges, Problem> {
+        let folder = self.info(id)?.workspace.folder.to_string();
+        if let Some(problem) = folder_problem(&folder) {
+            return Err(Problem::new(409, "unavailable", problem));
+        }
+        let nothing = |since| SessionChanges {
+            since,
+            had_changes: None,
+            partial: false,
+            files: Vec::new(),
+        };
+        let git = match Git::of(Path::new(&folder), &self.pi.get(false).env) {
+            Ok(git) => git,
+            Err(NoGit::Unused) => return Ok(nothing(ChangesSince::NoGit)),
+            Err(NoGit::Missing) => return Ok(nothing(ChangesSince::GitMissing)),
+        };
+        let failed = |e| Problem::new(409, "gitFailed", e);
+        let (start, had_changes) = self.index.start_of(id)?;
+        let (since, commit) = match start {
+            Some(start) if git.is_behind_head(&start) => (ChangesSince::Start, start),
+            Some(_) => (ChangesSince::StartGone, git.head().map_err(failed)?),
+            None => (ChangesSince::StartUnknown, git.head().map_err(failed)?),
+        };
+        let Compared { files, partial } = git.compare(&commit).map_err(failed)?;
+        Ok(SessionChanges {
+            had_changes: had_changes.filter(|_| since == ChangesSince::Start),
+            since,
+            partial,
+            files,
+        })
     }
 
     /// Stops the session's Pi. The next command starts it again.

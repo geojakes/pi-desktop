@@ -106,6 +106,25 @@ export type McpClientMessage =
  */
 export type McpHostMessage =
   McpServersMessage | McpProgressMessage | McpDoneMessage | McpCancelledMessage | McpFailedMessage;
+/**
+ * What the files are compared with. `start`: the commit that was checked out when the session started. The others compare with the last commit: `startUnknown` if the host did not note that commit, `startGone` if it is not a part of the current branch any more. With `noGit` and `gitMissing` nothing is compared: the folder does not use Git, or Git is not installed.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ChangesSince".
+ */
+export type ChangesSince = "start" | "startUnknown" | "startGone" | "noGit" | "gitMissing";
+/**
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ChangedFileStatus".
+ */
+export type ChangedFileStatus = "added" | "deleted" | "modified" | "renamed";
+/**
+ * Why the lines of a changed file are not told. `binary`: it is not text. `large`: it, or its diff, is very large. `kind`: it became another kind of file, such as a link. `limit`: the files before it have used up what one answer can hold. `filter`: Git commits it through a filter, such as Git LFS, and the host runs none. `unknown`: Git calls it changed and does not tell how.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "NotShown".
+ */
+export type NotShown = "binary" | "large" | "kind" | "limit" | "filter" | "unknown";
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -1245,4 +1264,47 @@ export interface FoundFiles {
    * The folder has more in it than the host looks at.
    */
   partial?: boolean;
+}
+/**
+ * The answer to `GET /sessions/{id}/changes`: how the files in the session's folder differ from an earlier state that Git knows. Whoever changed them. Asking changes nothing in the folder, and runs no program that the repository's own settings name.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "SessionChanges".
+ */
+export interface SessionChanges {
+  since: ChangesSince;
+  /**
+   * When the session started, there were changes already that were not committed. They are among the files too. Not there if that is not known, and unless `since` is `start`.
+   */
+  hadChanges?: boolean;
+  /**
+   * There are more files than are listed.
+   */
+  partial?: boolean;
+  /**
+   * By path. Files that Git ignores are not among them.
+   */
+  files: ChangedFile[];
+}
+/**
+ * A file that is not as it was.
+ *
+ * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
+ * via the `definition` "ChangedFile".
+ */
+export interface ChangedFile {
+  /**
+   * From the session's folder, with `/` between the names. Another Git repository in the folder that is new ends with `/`.
+   */
+  path: string;
+  /**
+   * The name that a renamed file had.
+   */
+  oldPath?: string;
+  status: ChangedFileStatus;
+  /**
+   * The parts of a unified diff, without the names of the file above them. Not there if no line changed, and if they are not shown.
+   */
+  hunks?: string;
+  notShown?: NotShown;
 }
