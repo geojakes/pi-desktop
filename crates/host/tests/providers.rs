@@ -335,7 +335,10 @@ impl Drop for Desk {
         if self.starter.home.join("host.sock").exists() {
             self.stop();
         }
-        if !std::thread::panicking() {
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.starter.log());
+            eprintln!("--- pi-host.log\n{}", log.unwrap_or_default());
+        } else {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -1003,7 +1006,14 @@ impl Talk {
         while !done(&self.room) {
             let left = deadline.saturating_duration_since(Instant::now());
             let update = self.updates.recv_timeout(left);
-            let update = update.unwrap_or_else(|_| panic!("waiting: {what}"));
+            let update = update.unwrap_or_else(|_| {
+                let chat = &self.room.chat;
+                let items = &chat.transcript.items;
+                panic!(
+                    "waiting: {what}. It is {:?}, {:?}, with {:?} and {items:#?}",
+                    chat.status, chat.connection, chat.trouble
+                )
+            });
             self.room.apply([update]);
         }
     }

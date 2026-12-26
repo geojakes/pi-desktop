@@ -42,7 +42,7 @@ If Pi is missing, too old, or has no model, the app says so. It looks for Pi at 
 
 **The background process.** On macOS, `pi-host` is the launch agent `dev.pi-desktop.host`, and stays when you quit the app. If you delete the app, it ends within two minutes, once no session works, and does not come back.
 
-**The logs** are `app.log` and `host.log` in `~/Library/Application Support/Pi Desktop`. They hold no prompts, replies or keys: Pi's own words are left out, and so are the messages of crashes that could quote something. Nothing is sent anywhere. After a crash, the next start offers to show the log. "Copy Diagnostics" in the Help menu puts versions and recent errors on the clipboard.
+**The logs** are `app.log` and `pi-host.log` in `~/Library/Application Support/Pi Desktop`. They hold no prompts, replies or keys: Pi's own words are left out, and so are the messages of crashes that could quote something. Nothing is sent anywhere. After a crash, the next start offers to show the log. "Copy Diagnostics" in the Help menu puts versions and recent errors on the clipboard.
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
