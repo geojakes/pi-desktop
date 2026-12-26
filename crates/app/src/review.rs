@@ -204,7 +204,11 @@ impl AppView {
             return;
         }
         let id = session.room.id.clone();
-        let steps = session.room.chat.transcript.changes();
+        let chat = &session.room.chat;
+        // The original's steps are from before the fork.
+        let own = session.forked_at.as_ref();
+        let own = own.map_or(0, |at| chat.items_until((at.epoch, at.seq)));
+        let steps = chat.transcript.changes(own);
         let folder = session.folder.clone();
         let of = id.clone();
         let read = move || -> Read {

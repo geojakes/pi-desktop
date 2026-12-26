@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -29,6 +29,8 @@ pub enum JournalError {
     Broken(String),
     #[error("Pi from an earlier run (process {0}) does not stop")]
     LeftoverPi(i32),
+    #[error("there is no message of the user")]
+    NoMessage,
     #[error("journal: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -78,6 +80,14 @@ pub struct Journal {
     /// Held for as long as the journal is open, so it has one writer. The
     /// last field, so that it is released last.
     _lock: Lock,
+}
+
+/// What was copied from another journal.
+pub struct Copied {
+    /// When Pi got the message that was the end of it.
+    pub sent: Option<i64>,
+    /// See [`crate::launch::pi_session_id`].
+    pub pi_session: Option<String>,
 }
 
 struct Lock(File);
@@ -168,6 +178,102 @@ impl Journal {
             oldest_outdated,
             _lock: lock,
         })
+    }
+
+    /// Fills this new journal with what is in the one at `from`, up to the
+    /// message of the user that starts at `before`, or with all of it. Its
+    /// writer can go on meanwhile.
+    ///
+    /// Not copied: which commands had an answer, what Pi said about itself, and
+    /// which Pi ran.
+    pub fn copy_from(&mut self, from: &Path, before: Option<(u64, u64)>) -> Result<Copied> {
+        self.db
+            .execute("ATTACH ?1 AS source", [from.to_string_lossy()])?;
+        let copied = self.copy_attached(before);
+        self.db.execute("DETACH source", [])?;
+        let copied = copied?;
+        if self.last_seq > 0 {
+            let epoch = self.last_epoch;
+            // The message can have come while Pi was at work. That goes on
+            // only in the other session.
+            for record in [
+                json!({"type": "queue_update", "steering": [], "followUp": []}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ] {
+                let seq = self.last_seq + 1;
+                let line = json!({"epoch": epoch, "seq": seq, "record": record});
+                self.append(epoch, &pi_session_protocol::encode(&line), Change::None)?;
+            }
+        }
+        Ok(copied)
+    }
+
+    fn copy_attached(&mut self, before: Option<(u64, u64)>) -> Result<Copied> {
+        let tx = self.db.transaction()?;
+        let (sent, end) = match before {
+            None => {
+                let last = "SELECT coalesce(max(seq), 0) FROM source.records";
+                (None, tx.query_row(last, [], |r| r.get(0))?)
+            }
+            Some((epoch, seq)) => {
+                let sent: Option<Option<i64>> = tx
+                    .query_row(
+                        "SELECT line ->> '$.record.message.timestamp' FROM source.records
+                         WHERE seq = ?1 AND line ->> '$.epoch' = ?2
+                           AND line ->> '$.record.type' = 'message_start'
+                           AND line ->> '$.record.message.role' = 'user'",
+                        [seq, epoch],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(sent) = sent else {
+                    return Err(JournalError::NoMessage);
+                };
+                // If the run began with this message, it is not copied.
+                let start: Option<u64> = tx.query_row(
+                    "SELECT max(seq) FROM source.records
+                     WHERE seq < ?1 AND line ->> '$.record.type' = 'agent_start'",
+                    [seq],
+                    |r| r.get(0),
+                )?;
+                let start = start.unwrap_or(seq);
+                let said: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM source.records WHERE seq > ?1 AND seq < ?2
+                       AND line ->> '$.record.type' IN ('message_start', 'agent_settled'))",
+                    [start, seq],
+                    |r| r.get(0),
+                )?;
+                let end = if said { seq } else { start } - 1;
+                (sent, end)
+            }
+        };
+        for copy in [
+            "INSERT INTO epochs SELECT * FROM source.epochs WHERE first_seq <= ?1",
+            "INSERT INTO records SELECT * FROM source.records WHERE seq <= ?1
+               AND seq NOT IN (SELECT seq FROM source.answers
+                 UNION ALL SELECT seq FROM source.outdated)",
+            "INSERT INTO settled SELECT * FROM source.settled WHERE to_seq <= ?1",
+        ] {
+            tx.execute(copy, [end])?;
+        }
+        tx.execute_batch(
+            "INSERT INTO open_dialogs
+               SELECT line ->> '$.dialog.id' FROM records WHERE line ->> '$.dialog.id' NOT NULL
+               EXCEPT SELECT line ->> '$.dialogClosed.id' FROM records;
+             INSERT INTO meta SELECT * FROM source.meta
+               WHERE key IN ('last_command', 'last_dialog');",
+        )?;
+        let pi_session = "SELECT value FROM source.meta WHERE key = 'pi_session'";
+        let pi_session = tx.query_row(pi_session, [], |r| r.get(0)).optional()?;
+        let number = |sql: &str| tx.query_row(sql, [], |r| r.get::<_, Option<u64>>(0));
+        let last_seq = number("SELECT max(seq) FROM records")?;
+        let last_epoch = number("SELECT max(epoch) FROM epochs")?;
+        let oldest_settled = number("SELECT min(to_seq) FROM settled")?;
+        tx.commit()?;
+        self.last_seq = last_seq.unwrap_or(0);
+        self.last_epoch = last_epoch.unwrap_or(0);
+        self.oldest_settled = oldest_settled;
+        Ok(Copied { sent, pi_session })
     }
 
     pub fn id(&self) -> &str {

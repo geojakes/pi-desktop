@@ -129,6 +129,9 @@ pub struct Chat {
     at: Position,
     /// How long the transcript was after each message that made it longer.
     lengths: Vec<(Position, usize)>,
+    /// The items that are messages which Pi got from the user, and where they
+    /// begin in the session.
+    prompts: Vec<(usize, Position)>,
 }
 
 impl Default for Chat {
@@ -157,7 +160,21 @@ impl Chat {
             unimportant: HashSet::new(),
             at: (0, 0),
             lengths: Vec::new(),
+            prompts: Vec::new(),
         }
+    }
+
+    /// Where the session can be forked before this item: a message of the user
+    /// that is a part of the conversation.
+    pub fn fork_point(&self, item: usize) -> Option<Position> {
+        let i = self.prompts.binary_search_by_key(&item, |(i, _)| *i).ok()?;
+        Some(self.prompts[i].1)
+    }
+
+    /// How many items there were after this message.
+    pub fn items_until(&self, at: Position) -> usize {
+        let before = self.lengths.partition_point(|(then, _)| *then <= at);
+        before.checked_sub(1).map_or(0, |i| self.lengths[i].1)
     }
 
     /// Pi is busy, or about to be.
@@ -485,11 +502,14 @@ impl Chat {
     /// user sent it: before the questions and notices that it led to.
     fn show_handled(&mut self, text: &str, after: Position) {
         let before = self.lengths.partition_point(|(at, _)| *at <= after);
-        let place = before.checked_sub(1).map_or(0, |i| self.lengths[i].1);
+        let place = self.items_until(after);
         self.transcript
             .insert(place, TranscriptItem::User(text.into()));
         for (_, length) in &mut self.lengths[before..] {
             *length += 1;
+        }
+        for (item, _) in &mut self.prompts {
+            *item += usize::from(*item >= place);
         }
     }
 
@@ -563,8 +583,11 @@ impl Chat {
             _ => {}
         }
         let kind = &record["type"];
-        let turn = kind == "agent_settled"
-            || kind == "message_start" && record["message"]["role"] == "user";
+        let is_prompt = kind == "message_start" && record["message"]["role"] == "user";
+        if is_prompt {
+            self.prompts.push((self.transcript.items.len(), self.at));
+        }
+        let turn = is_prompt || kind == "agent_settled";
         self.transcript.apply(&Event::from(record));
         if turn {
             return self.settle(&Fate::Turn);

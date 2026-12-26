@@ -51,6 +51,8 @@ rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
 
 **What "Changes" compares.** In a Git folder, your files as they are now with the commit that was checked out when the session started. Pi Desktop asks your Git, and has it run no other program: no hook, no external diff, and no filter, also not those of your own settings. So the lines of a changed file under a filter are not shown. Files of Git LFS are listed only if they changed, because Pi Desktop compares them with what LFS committed; a file under another filter that was only written again can be listed as changed. Ignored files are not listed.
 
+**What a fork takes along.** The conversation and its model. The files in the folder stay as they are now, also when you fork from an earlier message. "Fork" shows next to a message of yours when the mouse is over it, also while Pi works. To fork the whole conversation, use the menu of the session in the sidebar when Pi has finished.
+
 **Signing in to Anthropic.** Anthropic takes an API key only: it does not allow other apps to offer the sign-in with a Claude plan.
 
 These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran.
@@ -64,6 +66,8 @@ These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted 
 | ![diff](docs/l3/diff.png) | ![approve](docs/l3/approve.png) |
 
 ![All changes in the folder since the session started](docs/l3/changes.png)
+
+![Forking from an earlier message](docs/l3/fork.png)
 
 ![The sidebar with a session at work and one that needs an answer](docs/l1/sidebar.png)
 
@@ -97,6 +101,7 @@ This runs, in under a minute after the first build:
 - `SessionClient` against a scripted host (`crates/session/src/client_tests.rs`): what is sent again after a lost connection, and what is not;
 - the whole path from the app's chat model to Fake Pi (`crates/host/tests/sessions.rs`): two sessions at once, a prompt sent while the host is away, a host killed mid-reply, a question answered from a second window, trust, Pi's queue (a message taken out of it, Stop, a Pi that dies), the model, thinking level, commands and pictures, a session whose Pi is missing, stop and delete, the live list, names, archiving, folders, a Pi that outlives its host, the umask, an app update that waits for a question or a command, and on macOS the launch agent;
 - connecting model providers with real Pi (`crates/host/tests/providers.rs`), against a stand-in for Anthropic and for the `security` tool of macOS: a key that is right, wrong, out of credit or cannot be checked, cancelling, a locked Keychain, sign-ins from the terminal and the environment, no key in any other file, a chat with the new key, a run that loses its key halfway and goes on with the next, a window that opens later or a sign-in in the terminal after a key was refused, and the sign-ins with a browser (as for ChatGPT) and with a code (as for GitHub Copilot) against stand-ins for their servers: finished, refused, cancelled, closed halfway, with the port in use, and in place of a key.
+- forks with real Pi (`crates/host/tests/fork.rs`): from the end, from the first and a later message, of a fork, while the original works, after a restart, and what the model then reads;
 - MCP servers with real Pi (`crates/host/tests/mcp.rs`), against a stand-in server with a command and one on the web that needs a sign-in: adding, switching off and on and removing, the sign-in finished, refused, cancelled and closed halfway, a tool used in a chat by a session that ran before, a project's own servers, changes made in the terminal, a server that never answers, a change, a cancel and a host that stops while Pi renews a sign-in, a host that stops during a sign-in, a server removed after its address or kind has changed, a broken `mcp.json`, and keys for headers and variables in a stand-in for the Keychain, also while it is locked.
 
 One more test uses the real Keychain of a Mac. It makes a Keychain of its own the default one while it runs, so it only runs when asked for:

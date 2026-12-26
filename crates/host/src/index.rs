@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pi_session_protocol::{Folder, SessionInfo, Status, Workspace};
+use pi_session_protocol::{Folder, ForkedFrom, Position, SessionInfo, Status, Workspace};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
 
 /// Each brings the file from the version before to the next one.
-const STEPS: [&str; 4] = [
+const STEPS: [&str; 5] = [
     "
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
@@ -52,6 +52,12 @@ ALTER TABLE sessions ADD COLUMN start_commit TEXT;
 -- Whether there were changes then that were not committed; NULL if that is
 -- not known.
 ALTER TABLE sessions ADD COLUMN start_changes INTEGER;
+",
+    "
+-- The session that this one is a fork of, and the last message it copied.
+ALTER TABLE sessions ADD COLUMN forked_from TEXT;
+ALTER TABLE sessions ADD COLUMN forked_epoch INTEGER;
+ALTER TABLE sessions ADD COLUMN forked_seq INTEGER;
 ",
 ];
 
@@ -167,15 +173,31 @@ impl Index {
 
     /// Adds a session, and its folder if it is not listed.
     pub fn add(&self, key: &str, folder: &str) -> Result<SessionInfo> {
+        self.insert(key, folder, false)
+    }
+
+    /// Adds one that is not there for anybody before [`Self::set_fork`]. If
+    /// that does not happen, it is one of the half deleted.
+    pub fn add_fork(&self, key: &str, folder: &str) -> Result<String> {
+        let made = self.insert(key, folder, true)?;
+        Ok(made.id.to_string())
+    }
+
+    fn insert(&self, key: &str, folder: &str, hidden: bool) -> Result<SessionInfo> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(ADD_FOLDER, [folder])?;
+        // It can still belong to one that is not completely gone.
+        tx.execute(
+            "UPDATE sessions SET key = 'gone ' || id WHERE key = ?1 AND deleting = 1",
+            [key],
+        )?;
         let id: String = tx.query_row(
             "INSERT INTO sessions
                (id, key, folder, created_ms, updated_ms, status, needs_input, deleting)
-             VALUES (lower(hex(randomblob(8))), ?1, ?2, ?3, ?3, 'stopped', 0, 0)
+             VALUES (lower(hex(randomblob(8))), ?1, ?2, ?3, ?3, 'stopped', 0, ?4)
              RETURNING id",
-            params![key, folder, next_ms(&tx)?],
+            params![key, folder, next_ms(&tx)?, hidden],
             |r| r.get(0),
         )?;
         let made = tx.query_row(&format!("{SELECT} WHERE id = ?1"), [id], info)?;
@@ -183,6 +205,26 @@ impl Index {
         drop(db);
         self.touch();
         Ok(made)
+    }
+
+    /// Notes what the new session is a fork of. It is complete then, and is
+    /// there for everybody.
+    pub fn set_fork(&self, id: &str, from: &SessionInfo, at: &Position) -> Result<()> {
+        let name = from.title.as_deref().unwrap_or("a session");
+        self.execute(
+            "UPDATE sessions SET forked_from = ?2, forked_epoch = ?3, forked_seq = ?4,
+               provider = ?5, user_name = ?6, untold_name = ?6, deleting = 0
+             WHERE id = ?1",
+            params![
+                id,
+                from.id.as_str(),
+                at.epoch,
+                at.seq,
+                from.provider,
+                title(&format!("Fork of {name}"))
+            ],
+        )?;
+        Ok(())
     }
 
     /// Saves a session's state. It counts as an update when Pi starts or
@@ -415,7 +457,8 @@ fn bad(column: usize, e: impl std::error::Error + Send + Sync + 'static) -> rusq
 }
 
 const SELECT: &str = "SELECT id, folder, created_ms, updated_ms, status, needs_input, archived,
-    coalesce(user_name, pi_name, first_prompt), provider FROM sessions";
+    coalesce(user_name, pi_name, first_prompt), provider,
+    forked_from, forked_epoch, forked_seq FROM sessions";
 
 fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
     Ok(SessionInfo {
@@ -430,6 +473,16 @@ fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
         archived: r.get(6)?,
         title: r.get(7)?,
         provider: r.get(8)?,
+        forked_from: match r.get(9)? {
+            Some(session) => Some(ForkedFrom {
+                session,
+                at: Position {
+                    epoch: r.get(10)?,
+                    seq: r.get(11)?,
+                },
+            }),
+            None => None,
+        },
     })
 }
 

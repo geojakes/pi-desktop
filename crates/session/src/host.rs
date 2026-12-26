@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pi_session_protocol::{
     ApiError, ApiProblem, ChangeFolder, ChangeSession, CreateSession, FindFiles, Folder,
-    FoundFiles, PiCheck, SessionChanges, SessionInfo, SessionList,
+    ForkSession, FoundFiles, PiCheck, SessionChanges, SessionInfo, SessionList,
 };
 use pi_session_wire as wire;
 use serde::Deserialize;
@@ -156,6 +156,12 @@ impl Host {
     pub fn create(&self, request: &CreateSession) -> Result<SessionInfo, ApiFailure> {
         let body = serde_json::to_string(request).expect("serializes");
         self.call("POST", "/sessions", &body)
+    }
+
+    /// Makes a session that goes on from this one.
+    pub fn fork(&self, session: &str, request: &ForkSession) -> Result<SessionInfo, ApiFailure> {
+        let body = serde_json::to_string(request).expect("serializes");
+        self.call("POST", &format!("/sessions/{session}/fork"), &body)
     }
 
     /// Looks for files in the session's folder by a part of their path.

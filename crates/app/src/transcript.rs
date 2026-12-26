@@ -6,6 +6,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{AssistantBlock, Message, ToolStatus, TranscriptItem};
+use pi_session_protocol::Position;
 
 use crate::change;
 use crate::open::OpenSession;
@@ -25,9 +26,18 @@ pub fn is_shown(item: &TranscriptItem) -> bool {
     }
 }
 
-pub fn render_message(message: &Message, session: &OpenSession, theme: &Theme) -> AnyElement {
+/// `beside` is what stands in front of the message.
+pub fn render_message(
+    message: &Message,
+    beside: Option<AnyElement>,
+    session: &OpenSession,
+    theme: &Theme,
+) -> AnyElement {
     h_flex()
+        .group("message")
+        .gap_1()
         .justify_end()
+        .children(beside)
         .child(
             v_flex()
                 .gap_2()
@@ -52,13 +62,33 @@ pub fn render_item(
     i: usize,
     item: &TranscriptItem,
     session: &OpenSession,
+    can_fork: bool,
     rows: &mut Rows,
     window: &Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     let theme = &cx.theme().clone();
     match item {
-        TranscriptItem::User(message) => render_message(message, session, theme),
+        TranscriptItem::User(message) => {
+            let point = session.room.chat.fork_point(i).filter(|_| can_fork);
+            let Some((epoch, seq)) = point else {
+                return render_message(message, None, session, theme);
+            };
+            let before = (Position { epoch, seq }, message.clone());
+            let fork = Button::new(("fork", i))
+                .label("Fork")
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ask_to_fork(before.clone());
+                    cx.notify();
+                }));
+            let fork = div()
+                .invisible()
+                .group_hover("message", |button| button.visible())
+                .child(fork);
+            render_message(message, Some(fork.into_any_element()), session, theme)
+        }
         TranscriptItem::Assistant { blocks, streaming } => {
             let mut col = v_flex().gap_2();
             for (j, block) in blocks.iter().enumerate() {

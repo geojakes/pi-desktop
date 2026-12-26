@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod files;
+pub mod fork;
 pub mod git;
 pub mod index;
 pub mod journal;

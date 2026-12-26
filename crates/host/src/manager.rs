@@ -17,11 +17,12 @@ use std::time::Duration;
 
 use pi_session_protocol::{
     ApiProblem, ChangeFolder, ChangeSession, ChangesSince, CreateSession, FindFiles, Folder,
-    FoundFiles, SessionChanges, SessionInfo, SessionList, Status,
+    ForkSession, FoundFiles, Position, SessionChanges, SessionInfo, SessionList, Status,
 };
 use serde_json::json;
 
 use crate::files::Files;
+use crate::fork;
 use crate::git::{Compared, Git, NoGit};
 use crate::index::{Index, IndexError};
 use crate::journal::{Journal, JournalError};
@@ -239,6 +240,57 @@ impl Manager {
             return Err(p);
         }
         self.info(&session.id)
+    }
+
+    /// Makes a session that goes on from the conversation of another.
+    pub fn fork(&self, id: &str, request: &ForkSession) -> Result<SessionInfo, Problem> {
+        let _one_at_a_time = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = self.index.session_by_key(&request.key)? {
+            return Ok(made);
+        }
+        // This closes what was open when the last host stopped.
+        self.open(id)?;
+        let from = self.info(id)?;
+        if from.archived {
+            let why = "This session is archived. Restore it to fork it.";
+            return Err(Problem::new(409, "unavailable", why));
+        }
+        let folder = from.workspace.folder.to_string();
+        if let Some(problem) = folder_problem(&folder) {
+            return Err(Problem::new(409, "unavailable", problem));
+        }
+        let made = self.index.add_fork(&request.key, &folder)?;
+        let done = self.fill_fork(&from, &made, request.before.as_ref());
+        if let Err(p) = done.and_then(|()| self.load(&made, true)) {
+            self.index.start_deleting(&made)?;
+            self.remove_files(&made)?;
+            return Err(p);
+        }
+        self.info(&made)
+    }
+
+    fn fill_fork(
+        &self,
+        from: &SessionInfo,
+        to: &str,
+        before: Option<&Position>,
+    ) -> Result<(), Problem> {
+        let rests = || -> Result<(), Problem> {
+            let now = self.info(&from.id)?;
+            let busy = now.needs_input
+                || !matches!(now.status, Status::Idle | Status::Stopped | Status::Failed);
+            if busy && before.is_none() {
+                let why = "Pi is working in this session. Fork it once Pi is done.";
+                return Err(Problem::new(409, "busy", why));
+            }
+            Ok(())
+        };
+        rests()?;
+        let at = fork::fill(&self.dir(&from.id), &self.dir(to), before)?;
+        // Else a part of what Pi began meanwhile can be in one of the files.
+        rests()?;
+        self.note_start(to, &from.workspace.folder);
+        Ok(self.index.set_fork(to, from, &at)?)
     }
 
     /// Notes what the folder is like, before Pi or anybody who knows of the
@@ -460,6 +512,7 @@ impl Manager {
             }
             let found = pi.get(false);
             let mut args = launch::pi_args(&guard, Some((&session_dir, &pi_session)))?;
+            args.extend(fork::pi_args(&session_dir, &pi_session)?);
             // Only an answer that the user gave in the app: these options
             // overrule what they decided in terminal Pi.
             match index.trust(&folder).map_err(|e| e.to_string())? {
