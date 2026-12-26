@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 pi-session = { path = "../session" }
 pi-session-protocol = { path = "../../protocol/rust" }
-gpui-kit = "1.0.0"
+gpui-kit = { version = "1.0.0", features = ["syntect"] }
 futures = "0.3"
 serde_json.workspace = true
 base64 = "0.22"

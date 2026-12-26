@@ -1,13 +1,15 @@
 #!/bin/sh
-# Builds "Pi Desktop.app" in target/macos/.
+# Builds "Pi Desktop.app" in target/macos/, for Apple silicon.
 # The app is signed ad hoc, not notarized: see TESTING.md for how to open it.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release -p pi-desktop -p pi-host
+# Named, because GitHub's Intel Macs build it too.
+TARGET=aarch64-apple-darwin
+cargo build --release --target "$TARGET" -p pi-desktop -p pi-host
 APP="target/macos/Pi Desktop.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp target/release/pi-desktop target/release/pi-host "$APP/Contents/MacOS/"
+cp "target/$TARGET/release/pi-desktop" "target/$TARGET/release/pi-host" "$APP/Contents/MacOS/"
 VERSION=$(cargo pkgid -p pi-desktop | sed 's/.*[#@]//')
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

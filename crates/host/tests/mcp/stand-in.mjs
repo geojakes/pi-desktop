@@ -115,18 +115,28 @@ if (mode === "stdio") {
   server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 }
 
-/** Calls the tool, and then says what that gave. */
+/** Calls the tool, or the one that the text names with its arguments, and then says what that gave. */
 function model({ messages }, res) {
   const text = ({ content }) => (typeof content === "string" ? content : (content ?? []).map((c) => c.text ?? "").join(""));
   const last = messages.at(-1);
   const name = /greet with (\w+)/.exec(text(last))?.[1];
   const code = `return await tools.mcp__${name}__greet({})`;
+  const [, tool, args] = /^use (\w+) (.*)$/s.exec(text(last)) ?? [];
+  const all = /^use all (.*)$/s.exec(text(last))?.[1];
+  const call = ([name, args], index) => ({ index, id: `m${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
+  const done = messages.filter((m) => m.role === "tool").length;
+  const list = messages.map((m) => /^one by one (.*)$/s.exec(text(m))?.[1]).find(Boolean);
+  const next = list && JSON.parse(list)[done];
   const delta =
+    next ? { tool_calls: [call(next, done)] } :
+    all ? { tool_calls: JSON.parse(all).map(call) } :
     last.role === "tool"
       ? { content: `It said: ${text(last)}` }
-      : name
-        ? { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }
-        : { content: "Nothing to do." };
+      : tool
+        ? { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: tool, arguments: args } }] }
+        : name
+          ? { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }
+          : { content: "Nothing to do." };
   res.writeHead(200, { "content-type": "text/event-stream" });
   const send = (choice) =>
     res.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{ index: 0, ...choice }] })}\n\n`);
