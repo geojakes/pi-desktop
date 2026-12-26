@@ -32,7 +32,7 @@ pub fn watch(home: &Path) -> bool {
         let _ = MARK.set(mark);
     }
     if let Err(e) = keep_log(&log_path(home), crashed) {
-        eprintln!("pi-desktop: no log: {e}");
+        pi_session_wire::log!("pi-desktop: no log: {e}");
     }
     pi_session_wire::panics::log("pi-desktop", |_| {
         // A panic elsewhere does not end the app.
@@ -89,7 +89,9 @@ fn leave_mark() {
 extern "C" fn on_crash(signal: i32) {
     leave_mark();
     if let Ok(signal) = Signal::try_from(signal) {
-        let said = [b"pi-desktop: crashed: ", signal.as_str().as_bytes(), b"\n"];
+        let time = pi_session_wire::log::now();
+        let signal_name = signal.as_str().as_bytes();
+        let said = [&time[..], b"pi-desktop: crashed: ", signal_name, b"\n"];
         for part in said {
             let _ = nix::unistd::write(std::io::stderr().as_fd(), part);
         }

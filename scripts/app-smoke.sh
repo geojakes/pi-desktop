@@ -29,7 +29,7 @@ finish() {
   [ ! -f "$PI_DESKTOP_HOME/host.lock" ] || kill "$(cat "$PI_DESKTOP_HOME/host.lock")" || true
   if [ $status -ne 0 ]; then
     echo "--- app"; cat "$DIR/app.log" || true
-    echo "--- host"; cat "$PI_DESKTOP_HOME/host.log" || true
+    echo "--- host"; cat "$PI_DESKTOP_HOME/pi-host.log" || true
   fi
   rm -rf "$DIR"
 }
@@ -52,7 +52,7 @@ wait_for() {
 }
 
 one_session() { [ "$(sessions | grep -o '"createdAt"' | wc -l)" -eq 1 ]; }
-connected() { [ "$(grep -c "client \"app-.* connected" "$PI_DESKTOP_HOME/host.log")" -ge "$1" ]; }
+connected() { [ "$(grep -c "client \"app-.* connected" "$PI_DESKTOP_HOME/pi-host.log")" -ge "$1" ]; }
 
 start() { "$APP" "$@" >>"$DIR/app.log" 2>&1 & PID=$!; }
 stop() { kill "$PID"; wait "$PID" 2>/dev/null || true; }
@@ -80,7 +80,7 @@ stop
 wait_for "the app to open the session" connected 3
 kill -SEGV "$PID"
 wait "$PID" 2>/dev/null || true
-grep -q "pi-desktop: crashed: SIGSEGV" "$PI_DESKTOP_HOME/app.log" || { echo "the crash is not in the log"; exit 1; }
+grep -q "^20[-0-9]*T[:0-9]*Z pi-desktop: crashed: SIGSEGV$" "$PI_DESKTOP_HOME/app.log" || { echo "the crash is not in the log"; exit 1; }
 [ -e "$PI_DESKTOP_HOME/app.crashed" ] || { echo "the crash left no mark"; exit 1; }
 start
 wait_for "the app to open the session" connected 4

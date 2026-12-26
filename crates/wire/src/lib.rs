@@ -7,6 +7,7 @@
 
 #![cfg(unix)]
 
+pub mod log;
 pub mod panics;
 
 use std::io::{self, BufRead, BufReader, Read, Write};

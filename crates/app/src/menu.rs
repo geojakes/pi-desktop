@@ -88,8 +88,9 @@ pub fn init(window: AnyWindowHandle, view: &Entity<AppView>, cx: &mut App) {
     cx.on_action(move |_: &CopyDiagnostics, cx| copy(cx));
     cx.on_action(move |_: &ShowLogs, cx| show(cx));
     cx.on_action(move |_: &About, cx| {
-        let pi = about_view.read_with(cx, |view, _| view.pi_version());
-        about::show(pi.ok().flatten(), cx);
+        let known = about_view.read_with(cx, |view, _| (view.pi_version(), view.host()));
+        let (pi, host) = known.unwrap_or_default();
+        about::show(pi, host, cx);
     });
     cx.set_menus(menus());
 }

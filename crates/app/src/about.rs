@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::*;
+use pi_session::Host;
 
 use crate::menu::REPOSITORY;
 
@@ -16,6 +17,9 @@ pub fn version() -> String {
 
 struct AboutWindow {
     pi: Option<String>,
+    /// The pi-host that runs, and its version. It is another one while a
+    /// session that began before an update is still at work.
+    host: String,
     licences: Option<PathBuf>,
 }
 
@@ -24,7 +28,7 @@ struct Open(AnyWindowHandle);
 
 impl Global for Open {}
 
-pub fn show(pi: Option<String>, cx: &mut App) {
+pub fn show(pi: Option<String>, host: Option<Host>, cx: &mut App) {
     let open = cx.try_global::<Open>().map(|open| open.0);
     let there = open.map(|w| w.update(cx, |_, window, _| window.activate_window()));
     if matches!(there, Some(Ok(()))) {
@@ -43,7 +47,24 @@ pub fn show(pi: Option<String>, cx: &mut App) {
     };
     let window = gpui_kit::open_window(options, cx, move |_, cx| {
         let licences = licences();
-        cx.new(|_| AboutWindow { pi, licences })
+        cx.new(|cx| {
+            let ask = cx
+                .background_executor()
+                .spawn(async move { host?.info().ok().map(|host| host.host) });
+            cx.spawn(async move |this: WeakEntity<AboutWindow>, cx| {
+                let host = ask.await;
+                let _ = this.update(cx, |about, cx| {
+                    about.host = host.unwrap_or_else(|| "pi-host does not answer".into());
+                    cx.notify();
+                });
+            })
+            .detach();
+            AboutWindow {
+                pi,
+                host: "pi-host …".into(),
+                licences,
+            }
+        })
     });
     cx.spawn(async move |cx| {
         if let Ok((window, _)) = window.await {
@@ -81,6 +102,7 @@ impl Render for AboutWindow {
                     .child("Pi Desktop"),
             )
             .child(line(format!("Version {}", version())))
+            .child(line(self.host.clone()))
             .child(line(format!("Pi: {pi}")))
             .child(
                 div()

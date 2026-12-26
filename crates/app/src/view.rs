@@ -269,7 +269,7 @@ impl AppView {
     pub fn show_logs(&self, cx: &mut Context<Self>) {
         // The host's log is beside it.
         let log = crash::log_path(&self.starter.home);
-        let log = [log, self.starter.home.join("host.log")];
+        let log = [log, self.starter.log()];
         if let Some(log) = log.iter().find(|log| log.exists()) {
             cx.reveal_path(log);
         }
@@ -277,7 +277,7 @@ impl AppView {
 
     /// Puts what helps with a bug report on the clipboard.
     pub fn copy_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (host, home) = (self.host(), self.starter.home.clone());
+        let (host, starter) = (self.host(), self.starter.clone());
         let gather = move || {
             let host = host.as_ref();
             let diagnostics = Diagnostics {
@@ -289,7 +289,7 @@ impl AppView {
                     .and_then(|host| host.sessions().ok())
                     .unwrap_or_default(),
             };
-            let logs = [crash::log_path(&home), home.join("host.log")];
+            let logs = [crash::log_path(&starter.home), starter.log()];
             let user = std::env::home_dir().unwrap_or_default();
             diagnostics.text(&[&logs[0], &logs[1]], &user)
         };

@@ -12,7 +12,7 @@ pub fn log(program: &'static str, also: impl Fn(&PanicHookInfo) + Send + Sync + 
         let at = at.unwrap_or_default();
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("a thread");
-        eprintln!(
+        crate::log!(
             "{program}: {thread} panicked at {at}: {}",
             safe_message(info.payload())
         );

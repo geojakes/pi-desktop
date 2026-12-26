@@ -140,8 +140,8 @@ impl Drop for Desk {
             }
         }
         if std::thread::panicking() {
-            let log = std::fs::read_to_string(self.starter.home.join("host.log"));
-            eprintln!("--- host.log\n{}", log.unwrap_or_default());
+            let log = std::fs::read_to_string(self.starter.log());
+            eprintln!("--- pi-host.log\n{}", log.unwrap_or_default());
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -1126,7 +1126,7 @@ fn the_log_does_not_quote_pi() {
     // The user does get to see it.
     let shown = format!("{:?}", w.seen);
     assert!(shown.contains("sk-two"), "{shown}");
-    let log = desk.starter.home.join("host.log");
+    let log = desk.starter.log();
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("Pi stopped unexpectedly"), "{text}");
     assert!(text.contains("(6 bytes)"), "{text}");
@@ -1134,6 +1134,34 @@ fn the_log_does_not_quote_pi() {
     use std::os::unix::fs::PermissionsExt;
     let mode = log.metadata().unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// Earlier builds quoted Pi in a log of another name.
+#[test]
+fn the_log_of_an_earlier_build_goes_once_its_host_has_ended() {
+    let desk = Desk::new(&[("app", "dialog 0")]);
+    let host = desk.host();
+    let first = desk.host_pid();
+    let mut w = Window::open(&host, &desk.create(&host, "app"));
+    w.prompt("Clean the build");
+    w.until("the question", |c| !c.questions.is_empty());
+    // As if the host that runs were of such a build.
+    let old = desk.starter.home.join("host.log");
+    std::fs::write(&old, "pi-host: ignoring a line: my prompt\n").unwrap();
+    let mut updated = desk.starter.clone();
+    updated.pi_host = other_build(&desk.dir);
+    Host::start(updated.clone()).unwrap();
+    assert_eq!(desk.host_pid(), first, "a question is open");
+    assert!(old.exists(), "it is in use");
+    w.confirm(true);
+    w.until("done", |c| c.status == Status::Idle);
+    wait_until("the update goes in", || {
+        Host::start(updated.clone()).unwrap();
+        desk.host_pid() != first
+    });
+    assert!(!old.exists());
+    w.until("lost", |c| matches!(c.connection, Connection::Lost(_)));
+    w.until("back", |c| c.connection == Connection::Live);
 }
 
 /// Pi can be idle and still have something to do.

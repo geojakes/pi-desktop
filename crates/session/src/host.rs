@@ -42,6 +42,13 @@ pub struct Starter {
     pub serve_args: Vec<String>,
 }
 
+impl Starter {
+    /// Where the host writes its log.
+    pub fn log(&self) -> PathBuf {
+        self.home.join("pi-host.log")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Host {
     socket: PathBuf,

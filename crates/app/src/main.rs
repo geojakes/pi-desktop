@@ -68,7 +68,7 @@ fn main() {
                     Ok(opened) => opened,
                     Err(e) => {
                         // Else the app would go on with nothing to see.
-                        eprintln!("pi-desktop: cannot open a window: {e:#}");
+                        pi_session_wire::log!("pi-desktop: cannot open a window: {e:#}");
                         if cfg!(target_os = "macos") {
                             show_alert(&format!("{e:#}"));
                         }

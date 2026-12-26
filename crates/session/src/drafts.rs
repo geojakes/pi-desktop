@@ -102,7 +102,10 @@ impl Shared {
                 continue;
             };
             if let Err(e) = self.write_one(&file, &message) {
-                eprintln!("could not keep a draft in {}: {e}", file.display());
+                pi_session_wire::log!(
+                    "pi-desktop: could not keep a draft in {}: {e}",
+                    file.display()
+                );
             }
             let mut waiting = self.waiting();
             if waiting.get(&session) == Some(&message) {

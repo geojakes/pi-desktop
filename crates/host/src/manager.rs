@@ -74,7 +74,7 @@ impl Problem {
     }
 
     fn internal(e: impl std::fmt::Display) -> Self {
-        eprintln!("pi-host: {e}");
+        pi_session_wire::log!("pi-host: {e}");
         Self::new(500, "internal", e.to_string())
     }
 }
@@ -163,7 +163,7 @@ impl Manager {
             thread::spawn(move || {
                 let done = manager.end_leftover_pi(&id);
                 if let Err(p) = done.and_then(|()| manager.remove_files(&id)) {
-                    eprintln!("pi-host: session {id}: {}", p.body.message);
+                    pi_session_wire::log!("pi-host: session {id}: {}", p.body.message);
                 }
             });
         }
@@ -187,7 +187,7 @@ impl Manager {
             match found {
                 Ok(Some(text)) => self.index.prompted(&s.id, &text)?,
                 Ok(None) => {}
-                Err(e) => eprintln!("pi-host: session {}: {e}", *s.id),
+                Err(e) => pi_session_wire::log!("pi-host: session {}: {e}", *s.id),
             }
         }
         Ok(())
@@ -304,12 +304,13 @@ impl Manager {
         let noted = git.head().and_then(|head| {
             let changes = git.compare(&head);
             let had_changes = changes.map(|c| c.partial || !c.files.is_empty());
-            let had_changes = had_changes.inspect_err(|e| eprintln!("pi-host: session {id}: {e}"));
+            let had_changes =
+                had_changes.inspect_err(|e| pi_session_wire::log!("pi-host: session {id}: {e}"));
             let saved = self.index.set_start(id, &head, had_changes.ok());
             saved.map_err(|e| e.to_string())
         });
         if let Err(e) = noted {
-            eprintln!("pi-host: session {id}: {e}");
+            pi_session_wire::log!("pi-host: session {id}: {e}");
         }
     }
 
@@ -365,7 +366,7 @@ impl Manager {
                 session.tell_pi(|| match self.index.take_untold_name(id) {
                     Ok(name) => Some(json!({"type": "set_session_name", "name": name?})),
                     Err(e) => {
-                        eprintln!("pi-host: {e}");
+                        pi_session_wire::log!("pi-host: {e}");
                         None
                     }
                 });
@@ -470,7 +471,7 @@ impl Manager {
                             News::Provider(provider) => index.set_provider(&id, provider),
                         };
                         if let Err(e) = saved {
-                            eprintln!("pi-host: {e}");
+                            pi_session_wire::log!("pi-host: {e}");
                         }
                     })
                 }),
@@ -627,7 +628,7 @@ impl Manager {
             Err(e @ JournalError::LeftoverPi(_)) => Err(e.into()),
             // Whatever is wrong with the journal, the user wants it gone.
             Err(e) => {
-                eprintln!("pi-host: session {id}: {e}");
+                pi_session_wire::log!("pi-host: session {id}: {e}");
                 Ok(())
             }
             Ok(()) => Ok(()),

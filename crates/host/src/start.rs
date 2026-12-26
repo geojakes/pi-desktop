@@ -27,6 +27,11 @@ const RETIRE_WAIT: Duration = Duration::from_secs(20);
 const START_WAIT: Duration = Duration::from_secs(30);
 /// The log starts again above this size, when the host is started.
 const MAX_LOG: u64 = 5 * 1024 * 1024;
+/// The host's log.
+const LOG: &str = "pi-host.log";
+/// The log of earlier builds, which could quote Pi. It has another name, so
+/// that such a host, if it is still busy, does not write into the new one.
+const OLD_LOG: &str = "host.log";
 
 pub struct Options {
     pub home: PathBuf,
@@ -99,7 +104,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
     }
 
     let installed = install(&home, &program).map_err(|e| format!("install pi-host: {e}"))?;
-    let log = home.join("host.log");
+    let log = home.join(LOG);
     if log.metadata().is_ok_and(|m| m.len() > MAX_LOG) {
         let _ = fs::remove_file(&log);
     }
@@ -131,6 +136,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
         }
         thread::sleep(Duration::from_millis(30));
     }
+    let _ = fs::remove_file(home.join(OLD_LOG));
     Ok(json!({"socket": socket, "outdated": false}))
 }
 

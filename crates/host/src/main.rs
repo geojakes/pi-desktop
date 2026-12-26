@@ -103,12 +103,12 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         match args.next().as_deref() {
             Some("session") => {
                 if let Err(e) = session(parse(args)) {
-                    fail(&e.to_string());
+                    broke(&e.to_string());
                 }
             }
             Some("serve") => {
                 if let Err(e) = serve(parse(args)) {
-                    fail(&e.to_string());
+                    broke(&e.to_string());
                 }
             }
             Some("start") => {
@@ -314,7 +314,7 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
 
         let found = PiFinder::new(o.pi_bin, o.login_env).get(false);
         if let Some(problem) = found.problem() {
-            eprintln!("pi-host: {problem}");
+            pi_session_wire::log!("pi-host: {problem}");
         }
         let program = found.pi.clone()?;
         let pi_session = launch::pi_session_id(&mut journal)?;
@@ -354,6 +354,12 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
         // Runs until a signal ends the process, or the journal fails.
         session.wait_until_broken();
         session.shut_down();
+        std::process::exit(1);
+    }
+
+    /// For the log. What `fail` says is shown to the user.
+    fn broke(problem: &str) -> ! {
+        pi_session_wire::log!("pi-host: {problem}");
         std::process::exit(1);
     }
 

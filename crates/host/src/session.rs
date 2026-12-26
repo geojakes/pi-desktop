@@ -536,7 +536,7 @@ impl Session {
                 continue;
             }
             // Pi's own words stay out of the log: they can quote anything.
-            eprintln!("pi-host: {}", why.lines().next().unwrap_or_default());
+            pi_session_wire::log!("pi-host: {}", why.lines().next().unwrap_or_default());
             let now = Instant::now();
             st.crashes.retain(|t| now - *t < CRASH_WINDOW);
             st.crashes.push(now);
@@ -702,7 +702,7 @@ impl Session {
                     self.changed.notify_all();
                 }
                 // What it says stays out of the log: it can be a part of a reply.
-                _ => eprintln!(
+                _ => pi_session_wire::log!(
                     "pi-host: ignoring a line from Pi that is not a record ({} bytes)",
                     line.len()
                 ),
@@ -1099,7 +1099,7 @@ impl State {
             return;
         }
         let why = e.to_string();
-        eprintln!("pi-host: {why}");
+        pi_session_wire::log!("pi-host: {why}");
         let line = error(&format!("this session had to stop: {why}"));
         for c in self.clients.values_mut() {
             c.outbox.push_back(proto::encode(&line));
@@ -1516,7 +1516,7 @@ impl State {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        eprintln!("pi-host: Pi stopped reading its input; killing it");
+                        pi_session_wire::log!("pi-host: Pi stopped reading its input; killing it");
                         process::kill_tree(pi.group);
                         break;
                     }
