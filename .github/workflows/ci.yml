@@ -77,27 +77,6 @@ jobs:
           node-version: 24
       - name: Real Pi, for the tests of the model providers
         run: cd protocol/recorder && npm ci
-      - name: Temporary, looks for the cause of a test that hung here once
-        run: |
-          cargo test -p pi-host --test providers --no-run --message-format=json > "$RUNNER_TEMP/built.json"
-          program=$(node -e 'for (const l of require("fs").readFileSync(process.argv[1], "utf8").split("\n")) { const m = l && JSON.parse(l); if (m?.executable && m.target.name === "providers") console.log(m.executable) }' "$RUNNER_TEMP/built.json")
-          cd crates/host
-          failed=0
-          for round in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            for copy in 1 2 3; do
-              "$program" a_window_that_opens > "$RUNNER_TEMP/$round-$copy.txt" 2>&1 || touch "$RUNNER_TEMP/failed-$round-$copy" &
-            done
-            wait
-          done
-          for round in 1 2 3; do
-            "$program" > "$RUNNER_TEMP/all-$round.txt" 2>&1 || touch "$RUNNER_TEMP/failed-all-$round"
-          done
-          grep -h "test result" "$RUNNER_TEMP"/*.txt
-          for f in "$RUNNER_TEMP"/failed-*; do
-            [ -e "$f" ] || continue
-            failed=1; echo "=== $f"; cat "$RUNNER_TEMP/${f##*/failed-}.txt"
-          done
-          exit $failed
       # On GitHub's Intel image of macOS 26, the system's icon service crashes
       # again and again, and every app that asks for an icon waits for it:
       # https://github.com/actions/runner-images/issues/14751
