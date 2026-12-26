@@ -1,6 +1,7 @@
 //! The list of this device's sessions and folders, in one SQLite file. What a
 //! session said is in its own journal.
 
+use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
@@ -79,6 +80,9 @@ type Result<T> = std::result::Result<T, IndexError>;
 
 pub struct Index {
     db: Mutex<Connection>,
+    /// The sessions whose last turn failed. Not worth keeping for longer than
+    /// the host runs.
+    failed: Mutex<HashSet<String>>,
     /// Counts the changes that a sidebar must know of.
     changes: Mutex<u64>,
     changed: Condvar,
@@ -124,6 +128,7 @@ impl Index {
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
+            failed: Mutex::default(),
             changes: Mutex::new(0),
             changed: Condvar::new(),
             had_no_titles: version == 1,
@@ -172,6 +177,7 @@ impl Index {
             "{SELECT} WHERE deleting = 0 ORDER BY updated_ms DESC, id"
         ))?;
         let rows = q.query_map([], info)?;
+        let rows = rows.map(|row| row.map(|info| self.with_last_turn(info)));
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -192,7 +198,8 @@ impl Index {
                 [value],
                 info,
             )
-            .optional()?)
+            .optional()?
+            .map(|info| self.with_last_turn(info)))
     }
 
     /// Adds a session, and its folder if it is not listed.
@@ -249,6 +256,25 @@ impl Index {
             ],
         )?;
         Ok(())
+    }
+
+    /// Notes how a session's last turn ended. Nobody is told before its status
+    /// changes, which follows.
+    pub fn turn_ended(&self, id: &str, failed: bool) {
+        let mut all = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if failed {
+            all.insert(id.to_owned());
+        } else {
+            all.remove(id);
+        }
+    }
+
+    fn with_last_turn(&self, info: SessionInfo) -> SessionInfo {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        SessionInfo {
+            last_turn_failed: failed.contains(&*info.id),
+            ..info
+        }
     }
 
     /// Saves a session's state. It counts as an update when Pi starts or
@@ -507,6 +533,7 @@ fn info(r: &Row) -> rusqlite::Result<SessionInfo> {
             }),
             None => None,
         },
+        last_turn_failed: false,
     })
 }
 

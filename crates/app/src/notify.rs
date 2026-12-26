@@ -30,9 +30,9 @@ impl AppView {
 
     /// The user looks at a session, so its notification can go.
     pub fn saw(&mut self, session: &str, cx: &mut Context<Self>) {
-        if self.notices.borrow_mut().seen(session) {
-            cx.dismiss_system_notification(session).detach();
-        }
+        self.notices.borrow_mut().seen(session);
+        // It can be from before the app was started.
+        cx.dismiss_system_notification(session).detach();
     }
 
     /// A click on a notification opens its session.
@@ -48,7 +48,11 @@ impl AppView {
                     let session = sessions.iter().find(|s| *s.id == *clicked.tag).cloned();
                     match session {
                         Some(session) => view.open(session, window, cx),
-                        None => view.clicked = Some(clicked.tag.to_string()),
+                        // They are not listed yet.
+                        None if sessions.is_empty() => {
+                            view.clicked = Some(clicked.tag.to_string());
+                        }
+                        None => {}
                     }
                 })
             });

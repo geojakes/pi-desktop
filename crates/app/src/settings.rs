@@ -13,7 +13,7 @@ use crate::one_window;
 use crate::view::AppView;
 
 const WHEN: &str = "Only while another app is in front. macOS asks once whether Pi Desktop may \
-     show notifications.";
+     show notifications. If none come, look in System Settings under Notifications.";
 
 const WHAT_IS_SENT: &str = "When it starts, and then once a day, or after an hour if that failed, Pi Desktop downloads a small file from its releases on \
      GitHub, which names the newest version. The request says nothing about you, your Mac or \

@@ -45,8 +45,6 @@ pub struct Notices {
     asking: HashSet<String>,
     /// Those with a notice that says that they need the user.
     told: HashSet<String>,
-    /// Those with any notice that the user may not have seen.
-    unseen: HashSet<String>,
 }
 
 impl Notices {
@@ -60,7 +58,6 @@ impl Notices {
             working: HashSet::new(),
             asking: HashSet::new(),
             told: HashSet::new(),
-            unseen: HashSet::new(),
         }
     }
 
@@ -93,7 +90,7 @@ impl Notices {
             let was_working = self.working.contains(&id);
             let works = match session.status {
                 Status::Working => true,
-                // Pi is on its way to going on, or to having failed.
+                // Pi is on its way to being there again, or to having failed.
                 Status::Starting | Status::Restarting => was_working,
                 Status::Idle | Status::Stopped | Status::Failed => false,
             };
@@ -105,8 +102,8 @@ impl Notices {
                 asking.insert(id.clone());
             } else if was_working && !works && !in_front && self.wanted.done {
                 self.told.remove(&id);
-                notices.push(show(if session.status == Status::Failed {
-                    "Pi stopped because of an error."
+                notices.push(show(if session.last_turn_failed {
+                    "Pi stopped before it was done."
                 } else {
                     "Pi is done."
                 }));
@@ -118,21 +115,13 @@ impl Notices {
         // Answered in another window, declined, or gone.
         let settled = self.told.extract_if(|id| !asking.contains(id));
         notices.extend(settled.map(Notice::Remove));
-        for notice in &notices {
-            match notice {
-                Notice::Show { session, .. } => self.unseen.insert(session.clone()),
-                Notice::Remove(session) => self.unseen.remove(session),
-            };
-        }
         (self.working, self.asking) = (working, asking);
         notices
     }
 
-    /// The user looks at a session. Returns whether it has a notice, which is
-    /// then to be removed.
-    pub fn seen(&mut self, session: &str) -> bool {
+    /// The user looks at a session, so its notice is to be removed.
+    pub fn seen(&mut self, session: &str) {
         self.told.remove(session);
-        self.unseen.remove(session)
     }
 }
 
@@ -185,7 +174,6 @@ mod tests {
         assert_eq!(said(n.look(&goes_on, false)), ["not a"]);
         let done = list(&[("a", "idle", false), ("b", "working", true)]);
         assert_eq!(said(n.look(&done, false)), ["Title a: Pi is done."]);
-        assert!(n.seen("a") && !n.seen("a") && !n.seen("b"));
         // Pi rests after a while.
         let rests = list(&[("a", "stopped", false), ("b", "working", true)]);
         assert_eq!(said(n.look(&rests, false)), NOTHING);
@@ -206,17 +194,20 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_of_pi_is_not_the_end_of_its_work() {
+    fn work_that_was_cut_short_is_not_done() {
         let (home, mut n) = notices("crash");
         n.look(&list(&[("a", "working", false)]), false);
-        for status in ["restarting", "starting", "working"] {
-            assert_eq!(said(n.look(&list(&[("a", status, false)]), false)), NOTHING);
+        // What the host says while it starts Pi again.
+        let mut list = list(&[("a", "restarting", false)]);
+        list.sessions[0].last_turn_failed = true;
+        for status in [Status::Restarting, Status::Starting] {
+            list.sessions[0].status = status;
+            assert_eq!(said(n.look(&list, false)), NOTHING);
         }
-        let failed = list(&[("a", "failed", false)]);
-        assert_eq!(
-            said(n.look(&failed, false)),
-            ["Title a: Pi stopped because of an error."]
-        );
+        list.sessions[0].status = Status::Idle;
+        let told = said(n.look(&list, false));
+        assert_eq!(told, ["Title a: Pi stopped before it was done."]);
+        assert_eq!(said(n.look(&list, false)), NOTHING);
         std::fs::remove_dir_all(home).unwrap();
     }
 

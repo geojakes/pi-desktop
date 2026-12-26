@@ -560,6 +560,10 @@ export interface SessionInfo {
    */
   provider?: string;
   forkedFrom?: ForkedFrom;
+  /**
+   * Pi's last turn ended before its work was done, because of an error, such as a key that the provider refuses, or because Pi stopped. Only of turns since the host started.
+   */
+  lastTurnFailed?: boolean;
 }
 /**
  * Where a session works. On a device: a folder. (A gateway will use an environment and its repositories instead.)
