@@ -53,7 +53,9 @@ jobs:
       - name: Build Pi Desktop.app
         run: ./scripts/macos-app.sh
       - name: Start the app
-        run: ./scripts/app-smoke.sh "target/macos/Pi Desktop.app/Contents/MacOS/pi-desktop" "$PWD/target/debug/fake-pi" "$PWD/app-on-macos.png"
+        run: |
+          cargo build -p fake-pi
+          ./scripts/app-smoke.sh "target/macos/Pi Desktop.app/Contents/MacOS/pi-desktop" "$PWD/target/debug/fake-pi" "$PWD/app-on-macos.png"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -71,6 +73,7 @@ jobs:
         with:
           name: fake-pi-macos
           path: target/debug/fake-pi
+          if-no-files-found: error
 
   install-macos:
     name: Install on the oldest macOS

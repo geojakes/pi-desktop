@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 DMG=$1
-FAKE_PI=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+FAKE_PI=$(realpath "$2")
 APP="/Applications/Pi Desktop.app"
 [ ! -e "$APP" ] || { echo "$APP is there already"; exit 1; }
 chmod +x "$FAKE_PI"
