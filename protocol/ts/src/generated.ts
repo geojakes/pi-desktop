@@ -119,12 +119,12 @@ export type ChangesSince = "start" | "startUnknown" | "startGone" | "noGit" | "g
  */
 export type ChangedFileStatus = "added" | "deleted" | "modified" | "renamed";
 /**
- * Why the lines of a changed file are not told. `binary`: it is not text. `large`: it, or its diff, is very large. `kind`: it became another kind of file, such as a link. `limit`: the files before it have used up what one answer can hold.
+ * Why the lines of a changed file are not told. `binary`: it is not text. `large`: it, or its diff, is very large. `kind`: it became another kind of file, such as a link. `limit`: the files before it have used up what one answer can hold. `filter`: Git commits it through a filter, such as Git LFS, and the host runs none. `unknown`: Git calls it changed and does not tell how.
  *
  * This interface was referenced by `PiSessionProtocol`'s JSON-Schema
  * via the `definition` "NotShown".
  */
-export type NotShown = "binary" | "large" | "kind" | "limit";
+export type NotShown = "binary" | "large" | "kind" | "limit" | "filter" | "unknown";
 
 /**
  * Messages between a client (the desktop app, pi-cloud) and a session host (pi-host, the reference host, a gateway). One JSON object per message. Pi's own RPC records travel unchanged inside `record`. This file is the source of truth; Rust and TypeScript types are generated from it.
@@ -1274,7 +1274,7 @@ export interface FoundFiles {
 export interface SessionChanges {
   since: ChangesSince;
   /**
-   * When the session started, there were changes already that were not committed. They are among the files too.
+   * When the session started, there were changes already that were not committed. They are among the files too. Not there if that is not known, and unless `since` is `start`.
    */
   hadChanges?: boolean;
   /**

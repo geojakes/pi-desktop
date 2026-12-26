@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
@@ -82,7 +83,11 @@ impl Desk {
     fn kill_host(&self) -> String {
         let pid = self.host_pid();
         kill("-KILL", &pid);
-        wait_until("the host is gone", || !alive(&pid));
+        // Its main thread can be gone before the others, which keep the socket.
+        let socket = self.starter.home.join("host.sock");
+        wait_until("the host is gone", || {
+            !alive(&pid) && UnixStream::connect(&socket).is_err()
+        });
         pid
     }
 
@@ -1871,31 +1876,30 @@ fn a_session_tells_what_changed_since_it_started() {
         (changes.since, changes.had_changes, paths)
     };
     let start = ChangesSince::Start;
-    assert_eq!(seen(&clean.id), (start, false, vec![]));
+    let (yes, no) = (Some(true), Some(false));
+    assert_eq!(seen(&clean.id), (start, no, vec![]));
 
     std::fs::write(app.join("mine"), "").unwrap();
     let dirty = host.create(&desk.request("app", "second", None)).unwrap();
-    wait_until("the changes from before are noted", || {
-        seen(&dirty.id) == (start, true, vec!["mine".into()])
-    });
-    assert_eq!(seen(&clean.id), (start, false, vec!["mine".into()]));
+    assert_eq!(seen(&dirty.id), (start, yes, vec!["mine".into()]));
+    assert_eq!(seen(&clean.id), (start, no, vec!["mine".into()]));
 
     // Also what was committed, and after the host was started again.
     git(&["add", "."]);
     git(&["commit", "-qm", "second"]);
     desk.wait_until_idle(&host);
     desk.kill_host();
-    assert_eq!(seen(&clean.id), (start, false, vec!["mine".into()]));
+    assert_eq!(seen(&clean.id), (start, no, vec!["mine".into()]));
 
     // The branch goes back to before the session.
     let late = host.create(&desk.request("app", "third", None)).unwrap();
     git(&["reset", "-q", "--hard", "HEAD~"]);
     std::fs::write(app.join("later"), "").unwrap();
-    let gone = (ChangesSince::StartGone, false, vec!["later".into()]);
+    let gone = (ChangesSince::StartGone, None, vec!["later".into()]);
     assert_eq!(seen(&late.id), gone);
 
     let plain = desk.create(&host, "plain");
-    assert_eq!(seen(&plain.id), (ChangesSince::NoGit, false, vec![]));
+    assert_eq!(seen(&plain.id), (ChangesSince::NoGit, None, vec![]));
     assert!(!desk.dir.join("plain/.git").exists());
     assert!(host.changes("no-such-session").is_err());
 }

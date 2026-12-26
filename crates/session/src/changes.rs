@@ -145,8 +145,14 @@ pub fn review(
     if has_git {
         notes.push("Your own changes and those of other sessions are here too.");
     }
-    if told.had_changes {
-        notes.push("Some changes that were not committed are from before the session.");
+    match told.had_changes {
+        Some(true) => {
+            notes.push("Some changes that were not committed are from before the session.")
+        }
+        None if told.since == Since::Start => notes.push(
+            "Some changes can be from before the session: looking for them took too long when it started.",
+        ),
+        _ => {}
     }
     if told.partial {
         notes.push("There are more changed files than are listed here.");
@@ -196,6 +202,10 @@ fn compared(
         Some(NotShown::Kind) if file.path.ends_with('/') => "This is another Git repository.",
         Some(NotShown::Kind) => "This is now another kind of file, or cannot be read.",
         Some(NotShown::Limit) => "There are too many changes to show this one too.",
+        Some(NotShown::Filter) => {
+            "Git changes this file with a filter, such as Git LFS, so its lines can't be compared."
+        }
+        Some(NotShown::Unknown) => "Git does not say what changed in this file.",
         None if file.status == Status::Renamed => "Only the name changed.",
         None if file.status == Status::Modified => "Only the permissions changed.",
         None => "The file is empty.",
@@ -216,7 +226,11 @@ fn compared(
         what,
         by_session,
         is_there,
-        is_text: is_there && matches!(file.not_shown, None | Some(NotShown::Limit)),
+        is_text: is_there
+            && matches!(
+                file.not_shown,
+                None | Some(NotShown::Limit | NotShown::Unknown)
+            ),
         note,
     }
 }
@@ -389,6 +403,17 @@ mod tests {
             .collect();
         let (yes, no) = ((true, true), (true, false));
         assert_eq!(can, [yes, yes, (false, false), yes, no, yes, yes]);
+    }
+
+    #[test]
+    fn it_says_whether_changes_are_from_before_the_session() {
+        let notes = |value| look(&told(value), &[]).notes.len();
+        let start = |had: bool| json!({"since": "start", "hadChanges": had, "files": []});
+        assert_eq!((notes(start(false)), notes(start(true))), (1, 2));
+        let unknown = look(&told(json!({"since": "start", "files": []})), &[]);
+        assert!(unknown.notes[1].starts_with("Some changes can be from before"));
+        // This one has a note of its own, about the start itself.
+        assert_eq!(notes(json!({"since": "startGone", "files": []})), 2);
     }
 
     #[test]

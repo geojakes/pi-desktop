@@ -245,7 +245,8 @@ pub fn read_from(
     run_until(cmd, "", limit, most, || false, Arc::new(|| false))
 }
 
-fn run_until(
+/// All of the above.
+pub fn run_until(
     cmd: &mut Command,
     input: &str,
     limit: Duration,

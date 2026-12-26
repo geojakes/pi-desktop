@@ -34,6 +34,10 @@ use crate::providers::Providers;
 use crate::session::{Config, News, PiLaunch, Session};
 use crate::trust;
 
+/// How long a new session may wait for what its folder is like. Git needs
+/// longer only in a very large one.
+const NOTE_WAIT: Duration = Duration::from_secs(5);
+
 pub struct Options {
     pub home: PathBuf,
     pub pi_bin: Option<PathBuf>,
@@ -237,34 +241,24 @@ impl Manager {
         self.info(&session.id)
     }
 
-    /// Notes what the folder is like before Pi changes it.
+    /// Notes what the folder is like, before Pi or anybody who knows of the
+    /// session changes it. What takes too long to find out stays unknown.
     fn note_start(&self, id: &str, folder: &str) {
         let folder = Path::new(folder);
         let Ok(git) = Git::of(folder, &self.pi.get(false).env) else {
             return;
         };
+        let git = git.within(NOTE_WAIT);
         let noted = git.head().and_then(|head| {
-            let saved = self.index.set_start(id, &head);
+            let changes = git.compare(&head);
+            let had_changes = changes.map(|c| c.partial || !c.files.is_empty());
+            let had_changes = had_changes.inspect_err(|e| eprintln!("pi-host: session {id}: {e}"));
+            let saved = self.index.set_start(id, &head, had_changes.ok());
             saved.map_err(|e| e.to_string())
         });
         if let Err(e) = noted {
-            return eprintln!("pi-host: session {id}: {e}");
+            eprintln!("pi-host: session {id}: {e}");
         }
-        // This can take longer than somebody wants to wait for a session.
-        let (index, id) = (self.index.clone(), id.to_owned());
-        thread::spawn(move || {
-            let changes = git.head().and_then(|head| git.compare(&head));
-            let saved = match changes {
-                Ok(changes) if !changes.files.is_empty() => {
-                    index.had_changes(&id).map_err(|e| e.to_string())
-                }
-                Ok(_) => Ok(()),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = saved {
-                eprintln!("pi-host: session {id}: {e}");
-            }
-        });
     }
 
     /// Notes the user's answer about a folder's own settings. Without one, it
@@ -521,7 +515,7 @@ impl Manager {
         }
         let nothing = |since| SessionChanges {
             since,
-            had_changes: false,
+            had_changes: None,
             partial: false,
             files: Vec::new(),
         };
@@ -539,7 +533,7 @@ impl Manager {
         };
         let Compared { files, partial } = git.compare(&commit).map_err(failed)?;
         Ok(SessionChanges {
-            had_changes: had_changes && since == ChangesSince::Start,
+            had_changes: had_changes.filter(|_| since == ChangesSince::Start),
             since,
             partial,
             files,

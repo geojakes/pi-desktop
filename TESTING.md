@@ -49,7 +49,7 @@ rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
-**What "Changes" compares.** In a Git folder, your files as they are now with the commit that was checked out when the session started. Pi Desktop asks your Git, and has it run none of the programs that the repository's own settings name, so files under a filter from those settings, for example after `git lfs install --local`, can be listed as changed when they are not. Ignored files are not listed.
+**What "Changes" compares.** In a Git folder, your files as they are now with the commit that was checked out when the session started. Pi Desktop asks your Git, and has it run no other program: no hook, no external diff, and no filter, also not those of your own settings. So the lines of a changed file under a filter are not shown. Files of Git LFS are listed only if they changed, because Pi Desktop compares them with what LFS committed; a file under another filter that was only written again can be listed as changed. Ignored files are not listed.
 
 **Signing in to Anthropic.** Anthropic takes an API key only: it does not allow other apps to offer the sign-in with a Claude plan.
 

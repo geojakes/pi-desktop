@@ -4,17 +4,20 @@
 //! programs for Git to run. None of them is run here, and nothing in the
 //! repository changes, not even its index.
 
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::ffi::OsStringExt;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pi_session_protocol::{ChangedFile, ChangedFileStatus as Status, NotShown};
+use sha2::{Digest, Sha256};
 
 use crate::launch::{Env, is_executable};
 use crate::process;
@@ -23,6 +26,15 @@ use crate::process;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// Git does not look into larger files, and calls them binary.
 const LARGE_FILE: u64 = 1024 * 1024;
+/// For reading the files of Git LFS, which can be very large.
+const LFS_PATIENCE: Duration = Duration::from_secs(10);
+/// Git LFS commits something smaller, and a link leads to something shorter.
+const SMALL_BLOB: usize = 4096;
+/// How many files are compared one by one that Git was told to forget.
+const FORGOTTEN: usize = 50;
+/// How much is named on one command line, and how much input is given.
+const NAMED_AT_ONCE: usize = 100 * 1024;
+const INPUT_AT_ONCE: usize = 8 * 1024;
 
 /// How much one comparison tells.
 #[derive(Clone, Copy)]
@@ -71,6 +83,8 @@ pub struct Git {
     program: PathBuf,
     folder: PathBuf,
     env: Env,
+    /// When all of its answers must be there.
+    until: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -104,7 +118,20 @@ impl Git {
             program,
             folder: folder.to_owned(),
             env,
+            until: None,
         })
+    }
+
+    /// Gives up after this time, whatever is asked.
+    pub fn within(mut self, time: Duration) -> Self {
+        self.until = Some(Instant::now() + time);
+        self
+    }
+
+    fn patience(&self) -> Duration {
+        let left = |until: Instant| until.saturating_duration_since(Instant::now());
+        self.until
+            .map_or(PATIENCE, |until| left(until).min(PATIENCE))
     }
 
     fn command(&self, settings: &[(String, String)], args: &[&str]) -> Command {
@@ -124,7 +151,7 @@ impl Git {
 
     /// The exit code and the output.
     fn ask(&self, args: &[&str]) -> Result<(Option<i32>, String), String> {
-        let done = process::run(&mut self.command(&[], args), PATIENCE)?;
+        let done = process::run(&mut self.command(&[], args), self.patience())?;
         Ok((done.code, done.stdout))
     }
 
@@ -149,41 +176,28 @@ impl Git {
     pub fn is_behind_head(&self, start: &str) -> bool {
         let mut cmd = self.command(&[], &["merge-base", "--is-ancestor", start, "HEAD"]);
         // That a commit is not there is an answer too.
-        let done = process::run(cmd.stderr(Stdio::null()), PATIENCE);
+        let done = process::run(cmd.stderr(Stdio::null()), self.patience());
         done.is_ok_and(|done| done.code == Some(0))
             || self.empty_tree().is_ok_and(|tree| tree == start)
     }
 
-    /// Settings that keep the repository's own filters from running. Those
-    /// from the user's settings, such as Git LFS, do run.
-    fn without_filters(&self) -> Result<Vec<(String, String)>, String> {
-        let list = [
-            "config",
-            "--show-scope",
-            "--name-only",
-            "-z",
-            "--get-regexp",
-            r"^filter\.",
-        ];
+    /// The names of the filters that are set up, by the repository or by the
+    /// user. The user's own can do what the repository tells them, as Git LFS
+    /// does, so none of them is run.
+    fn filters(&self) -> Result<HashSet<String>, String> {
+        let list = ["config", "--name-only", "-z", "--get-regexp", r"^filter\."];
         let mut cmd = self.command(&[], &list);
-        let (code, out) = process::read_from(&mut cmd, PATIENCE, NAMES as u64)?;
+        let (code, out) = process::read_from(&mut cmd, self.patience(), NAMES as u64)?;
         if !matches!(code, Some(0 | 1)) {
             return Err(refused());
         }
-        let mut drivers = HashSet::new();
-        let mut words = out.split(|b| *b == 0);
-        while let (Some(scope), Some(name)) = (words.next(), words.next()) {
-            if matches!(scope, b"local" | b"worktree") {
-                let name = String::from_utf8(name.to_vec()).map_err(|_| refused())?;
-                let driver = name.rsplit_once('.').map(|(driver, _)| driver.to_owned());
-                drivers.extend(driver);
-            }
+        let mut filters = HashSet::new();
+        for name in out.split(|b| *b == 0) {
+            let name = std::str::from_utf8(name).map_err(|_| refused())?;
+            let name = name.split_once('.').and_then(|(_, n)| n.rsplit_once('.'));
+            filters.extend(name.map(|(filter, _)| filter.to_owned()));
         }
-        let off = |driver: String| {
-            [("clean", ""), ("process", ""), ("required", "false")]
-                .map(|(name, value)| (format!("{driver}.{name}"), value.to_owned()))
-        };
-        Ok(drivers.into_iter().flat_map(off).collect())
+        Ok(filters)
     }
 
     /// How the files are different from those of a commit or tree.
@@ -192,10 +206,15 @@ impl Git {
     }
 
     fn compare_with(&self, commit: &str, limits: Limits) -> Result<Compared, String> {
-        let settings = self.without_filters()?;
+        let filters = self.filters()?;
+        let off = |filter: &String| {
+            [("clean", ""), ("process", ""), ("required", "false")]
+                .map(|(name, value)| (format!("filter.{filter}.{name}"), value.to_owned()))
+        };
+        let settings: Vec<_> = filters.iter().flat_map(off).collect();
         let read = |args: &[&str], most: usize| {
             let mut cmd = self.command(&settings, args);
-            let (code, out) = process::read_from(&mut cmd, PATIENCE, most as u64)?;
+            let (code, out) = process::read_from(&mut cmd, self.patience(), most as u64)?;
             let cut = out.len() >= most;
             if code != Some(0) && !cut {
                 return Err(refused());
@@ -204,9 +223,14 @@ impl Git {
         };
         let new = ["ls-files", "-z", "--others", "--exclude-standard"];
         let (new, new_cut) = read(&new, NAMES)?;
+        // The last one can be cut in two.
+        let end = new.iter().rposition(|b| *b == 0).unwrap_or(0);
+        let new = new[..end].split(|b| *b == 0).filter(|p| !p.is_empty());
+        let mut new: Vec<&[u8]> = new.collect();
         let diff = [
             "diff",
             "--raw",
+            "--no-abbrev",
             "--patch",
             "-z",
             "--find-renames",
@@ -214,6 +238,8 @@ impl Git {
             "--relative",
             "--submodule=short",
             "--ignore-submodules=dirty",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
@@ -222,15 +248,37 @@ impl Git {
             ".",
         ];
         let (diff, diff_cut) = read(&diff, NAMES + limits.all)?;
+        let (mut entries, mut partial) = entries(&diff, diff_cut);
+        self.find_forgotten(&mut entries, &mut new);
+        self.drop_unchanged(&settings, &mut entries)?;
+        if !filters.is_empty() {
+            self.look_at_filtered(&settings, &filters, &mut entries)?;
+        }
+        let forgotten = |e: &&mut Entry| e.is_forgotten && !e.is_filtered;
+        for entry in entries.iter_mut().filter(forgotten).take(FORGOTTEN) {
+            let old = String::from_utf8_lossy(entry.old_id);
+            let args = ["diff", "--unified=3", "--no-ext-diff", "--no-textconv"];
+            let mut cmd = self.command(&settings, &args);
+            cmd.args(["--no-color", &old, "--"])
+                .arg(OsStr::from_bytes(entry.new));
+            let most = (limits.one + NAMES) as u64;
+            let (code, out) = process::read_from(&mut cmd, self.patience(), most)?;
+            if code == Some(0) && !out.is_empty() {
+                entry.parts.push(out.into());
+            }
+        }
 
-        let (entries, mut partial) = entries(&diff, diff_cut);
         let mut left = limits.all;
-        let told = entries.into_iter().map(|e| e.told(limits, &mut left));
+        let told = entries.into_iter().filter_map(|e| {
+            // Its own text says more than what Git would make of it.
+            if e.is_filtered && e.status == b'A' {
+                return self.new_file(e.new, limits, &mut left);
+            }
+            Some(e.told(limits, &mut left))
+        });
         let mut files: Vec<ChangedFile> = told.collect();
-        // The last one can be cut in two.
-        let end = new.iter().rposition(|b| *b == 0).unwrap_or(0);
         partial |= new_cut;
-        for path in new[..end].split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        for path in new {
             if files.len() >= limits.files {
                 partial = true;
                 break;
@@ -241,6 +289,206 @@ impl Git {
         files.truncate(limits.files);
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Compared { files, partial })
+    }
+
+    fn full(&self, path: &[u8]) -> PathBuf {
+        self.folder.join(OsStr::from_bytes(path))
+    }
+
+    /// After `git rm --cached`, a file is still there but Git calls it both
+    /// deleted and new.
+    fn find_forgotten(&self, entries: &mut [Entry], new: &mut Vec<&[u8]>) {
+        let names: HashSet<&[u8]> = new.iter().copied().collect();
+        let mut found = HashSet::new();
+        for entry in entries.iter_mut() {
+            if entry.status != b'D' || !names.contains(entry.old) {
+                continue;
+            }
+            let Ok(meta) = self.full(entry.old).symlink_metadata() else {
+                continue;
+            };
+            let was_link = entry.old_mode == LINK;
+            entry.status = if meta.is_symlink() == was_link {
+                b'M'
+            } else {
+                b'T'
+            };
+            entry.new_mode = entry.old_mode;
+            entry.is_forgotten = true;
+            entry.cut = false;
+            entry.parts.clear();
+            found.insert(entry.old);
+        }
+        new.retain(|path| !found.contains(path));
+    }
+
+    /// Git also names files that were only written again as they were, and has
+    /// nothing to tell about them. Only those are dropped which are shown to
+    /// be the same: Git can have another reason to tell nothing.
+    fn drop_unchanged(
+        &self,
+        settings: &[(String, String)],
+        entries: &mut Vec<Entry>,
+    ) -> Result<(), String> {
+        let is_open = |e: &Entry| {
+            e.status == b'M'
+                && !e.cut
+                && e.parts.is_empty()
+                && e.old_mode == e.new_mode
+                && e.new_id.iter().all(|b| *b == b'0')
+        };
+        let mut same: HashSet<&[u8]> = HashSet::new();
+        let mut files: Vec<&Entry> = entries.iter().filter(|e| is_open(e)).collect();
+        let links: Vec<&Entry> = files.extract_if(.., |e| e.old_mode == LINK).collect();
+        files.retain(|e| e.old_mode.starts_with(b"100"));
+        // As Git would commit it, and as it is: a file can have been committed
+        // before the settings about the ends of lines.
+        for how in [
+            &["hash-object", "--"][..],
+            &["hash-object", "--no-filters", "--"],
+        ] {
+            let names: Vec<&[u8]> = files.iter().map(|e| e.new).collect();
+            let ids = self.hashes(settings, how, &names)?;
+            files.retain(|e| {
+                let is_same = ids.get(e.new).is_some_and(|id| id == e.old_id);
+                if is_same {
+                    same.insert(e.new);
+                }
+                !is_same
+            });
+        }
+        let targets = self.small_blobs(links.iter().map(|e| e.old_id))?;
+        for link in links {
+            let target = self.full(link.new).read_link();
+            let target = target.map(|t| t.into_os_string().into_vec());
+            if target.is_ok_and(|t| targets.get(link.old_id) == Some(&t)) {
+                same.insert(link.new);
+            }
+        }
+        entries.retain(|e| !(is_open(e) && same.contains(e.new)));
+        Ok(())
+    }
+
+    /// Runs Git with all these paths. If it fails, nothing is told about the
+    /// one that is to blame, such as one that is gone again.
+    fn hashes<'a>(
+        &self,
+        settings: &[(String, String)],
+        args: &[&str],
+        paths: &[&'a [u8]],
+    ) -> Result<HashMap<&'a [u8], Vec<u8>>, String> {
+        let mut ids = HashMap::new();
+        let mut parts: Vec<&[&[u8]]> = in_parts(paths, NAMED_AT_ONCE);
+        while let Some(part) = parts.pop() {
+            let mut cmd = self.command(settings, args);
+            cmd.args(part.iter().map(|p| OsStr::from_bytes(p)));
+            cmd.stderr(Stdio::null());
+            let (code, out) = process::read_from(&mut cmd, self.patience(), u64::MAX)?;
+            if code == Some(0) {
+                let lines = out.split(|b| *b == b'\n').map(<[u8]>::to_vec);
+                ids.extend(part.iter().copied().zip(lines));
+            } else if part.len() > 1 {
+                let (a, b) = part.split_at(part.len() / 2);
+                parts.extend([a, b]);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// What was committed under these ids, where it is small.
+    fn small_blobs<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<HashMap<&'a [u8], Vec<u8>>, String> {
+        let ask = |how: &str, ids: &[&[u8]]| {
+            let input = ids.iter().map(|id| String::from_utf8_lossy(id) + "\n");
+            let input: String = input.collect();
+            let mut cmd = self.command(&[], &["cat-file", how]);
+            let never = Arc::new(|| false);
+            let most = u64::MAX;
+            let done =
+                process::run_until(&mut cmd, &input, self.patience(), most, || false, never)?;
+            match done {
+                (Some(0), out) => Ok(out),
+                _ => Err(refused()),
+            }
+        };
+        // `<id> blob <size>`, or `<id> missing`.
+        let size = |line: &[u8]| {
+            let size = line.rsplit(|b| *b == b' ').next()?;
+            std::str::from_utf8(size).ok()?.parse::<usize>().ok()
+        };
+        let mut blobs = HashMap::new();
+        let ids: Vec<&[u8]> = ids.collect();
+        for part in in_parts(&ids, INPUT_AT_ONCE) {
+            let sizes = ask("--batch-check", part)?;
+            let sizes = sizes.split(|b| *b == b'\n').map(size);
+            let small = part.iter().zip(sizes);
+            let small = small.filter(|(_, size)| size.is_some_and(|size| size <= SMALL_BLOB));
+            let small: Vec<&[u8]> = small.map(|(id, _)| *id).collect();
+            if small.is_empty() {
+                continue;
+            }
+            let out = ask("--batch", &small)?;
+            let mut rest = &out[..];
+            for id in small {
+                let end = rest.iter().position(|b| *b == b'\n').ok_or_else(refused)?;
+                let size = size(&rest[..end]).ok_or_else(refused)?;
+                let blob = rest.get(end + 1..end + 1 + size).ok_or_else(refused)?;
+                blobs.insert(id, blob.to_vec());
+                rest = rest.get(end + size + 2..).unwrap_or_default();
+            }
+        }
+        Ok(blobs)
+    }
+
+    /// Marks the files that Git commits through a filter: what is in the
+    /// folder is not what it would commit, so its diff says nothing. A file of
+    /// Git LFS can be compared without it.
+    fn look_at_filtered(
+        &self,
+        settings: &[(String, String)],
+        filters: &HashSet<String>,
+        entries: &mut Vec<Entry>,
+    ) -> Result<(), String> {
+        let can_be = |e: &Entry| {
+            matches!(e.status, b'A' | b'M' | b'R') && !e.is_exact && e.new_mode.starts_with(b"100")
+        };
+        let names = entries.iter().filter(|e| can_be(e)).map(|e| e.new);
+        let names: Vec<&[u8]> = names.collect();
+        let mut filtered: HashSet<Vec<u8>> = HashSet::new();
+        for part in in_parts(&names, NAMED_AT_ONCE) {
+            let mut cmd = self.command(settings, &["check-attr", "-z", "filter", "--"]);
+            cmd.args(part.iter().map(|p| OsStr::from_bytes(p)));
+            let (code, out) = process::read_from(&mut cmd, self.patience(), u64::MAX)?;
+            if code != Some(0) {
+                return Err(refused());
+            }
+            // The path, `filter`, and the name of the filter.
+            let words: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+            for [path, _, filter] in words.as_chunks().0 {
+                if std::str::from_utf8(filter).is_ok_and(|name| filters.contains(name)) {
+                    filtered.insert(path.to_vec());
+                }
+            }
+        }
+        for entry in entries.iter_mut() {
+            entry.is_filtered = can_be(entry) && filtered.contains(entry.new);
+        }
+
+        let is_open = |e: &&Entry| e.is_filtered && e.status == b'M';
+        let pointers = self.small_blobs(entries.iter().filter(is_open).map(|e| e.old_id))?;
+        let until = Instant::now() + LFS_PATIENCE.min(self.patience());
+        entries.retain_mut(|e| {
+            let pointer = pointers.get(e.old_id).filter(|_| is_open(&&*e));
+            let pointer = pointer.and_then(|text| LfsPointer::read(text));
+            if pointer.is_some_and(|p| p.is_for(&self.full(e.new), until)) {
+                // Then only what kind of file it is can be different.
+                e.is_same_text = true;
+            }
+            !e.is_same_text || e.old_mode != e.new_mode
+        });
+        Ok(())
     }
 
     /// A file that Git does not know yet. `None` if it is gone again.
@@ -256,32 +504,42 @@ impl Git {
         if path.ends_with(b"/") {
             return Some(told(None, Some(NotShown::Kind)));
         }
-        let path = self.folder.join(OsString::from_vec(path.to_vec()));
+        let path = self.full(path);
         let meta = path.symlink_metadata().ok()?;
         let text = if meta.is_symlink() {
             path.read_link().ok()?.into_os_string().into_vec()
         } else if meta.len() > LARGE_FILE {
             return Some(told(None, Some(NotShown::Large)));
         } else {
-            let mut text = Vec::new();
-            // It can have become something else, which must not be waited for.
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                .open(&path);
-            let read = file.and_then(|f| f.take(LARGE_FILE + 1).read_to_end(&mut text));
-            if read.is_err() {
+            let read = open(&path).and_then(|mut file| {
+                let mut text = Vec::new();
+                file.by_ref()
+                    .take(GIT_LOOKS_AT as u64)
+                    .read_to_end(&mut text)?;
+                // Its diff is longer than itself.
+                let room = limits.one.min(*left) as u64;
+                if meta.len() <= room && !text.contains(&0) {
+                    file.take(LARGE_FILE + 1).read_to_end(&mut text)?;
+                }
+                Ok(text)
+            });
+            let Ok(text) = read else {
                 // Not readable: that it is new is still true.
                 return path.exists().then(|| told(None, Some(NotShown::Kind)));
-            }
+            };
             text
         };
         if text.is_empty() {
             return Some(told(None, None));
         }
-        // As Git finds it out.
-        if text[..text.len().min(8000)].contains(&0) {
+        if text[..text.len().min(GIT_LOOKS_AT)].contains(&0) {
             return Some(told(None, Some(NotShown::Binary)));
+        }
+        if meta.len() > limits.one as u64 {
+            return Some(told(None, Some(NotShown::Large)));
+        }
+        if meta.len() > *left as u64 {
+            return Some(told(None, Some(NotShown::Limit)));
         }
         let text = String::from_utf8_lossy(&text);
         let lines = text.split_terminator('\n').count();
@@ -296,6 +554,79 @@ impl Git {
         }
         let (hunks, not_shown) = fit(hunk, limits, left);
         Some(told(hunks, not_shown))
+    }
+}
+
+/// Where Git looks for a zero, to tell whether a file is text.
+const GIT_LOOKS_AT: usize = 8000;
+/// The mode of a link in Git.
+const LINK: &[u8] = b"120000";
+
+/// Opens a file, but not what may have taken its place: that must not be
+/// followed or waited for.
+fn open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Splits a list so that the text of no part is longer than `most`, unless it
+/// is a single one.
+fn in_parts<'a, 'b>(all: &'b [&'a [u8]], most: usize) -> Vec<&'b [&'a [u8]]> {
+    let mut parts = Vec::new();
+    let (mut start, mut size) = (0, 0);
+    for (i, one) in all.iter().enumerate() {
+        size += one.len() + 1;
+        if size > most && i > start {
+            parts.push(&all[start..i]);
+            (start, size) = (i, one.len() + 1);
+        }
+    }
+    if start < all.len() {
+        parts.push(&all[start..]);
+    }
+    parts
+}
+
+/// What Git LFS commits in place of a file.
+struct LfsPointer {
+    sha256: String,
+    size: u64,
+}
+
+impl LfsPointer {
+    /// `None` also if LFS had other programs change the file first.
+    fn read(text: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(text).ok()?;
+        let mut lines = text.lines();
+        (lines.next()? == "version https://git-lfs.github.com/spec/v1").then_some(())?;
+        let sha256 = lines.next()?.strip_prefix("oid sha256:")?.to_owned();
+        let size = lines.next()?.strip_prefix("size ")?.parse().ok()?;
+        lines.next().is_none().then_some(Self { sha256, size })
+    }
+
+    /// Whether this file is the one. False if that takes too long.
+    fn is_for(&self, path: &Path, until: Instant) -> bool {
+        let same = || -> io::Result<bool> {
+            let mut file = open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() != self.size {
+                return Ok(false);
+            }
+            let mut sum = Sha256::new();
+            let mut part = vec![0; 256 * 1024];
+            loop {
+                match file.read(&mut part)? {
+                    0 => break,
+                    n if Instant::now() < until => sum.update(&part[..n]),
+                    _ => return Ok(false),
+                }
+            }
+            let sum = sum.finalize();
+            Ok(sum.iter().map(|b| format!("{b:02x}")).collect::<String>() == self.sha256)
+        };
+        same().unwrap_or(false)
     }
 }
 
@@ -320,7 +651,9 @@ fn refused() -> String {
 /// Git on the `PATH`.
 fn find(env: &Env) -> Option<PathBuf> {
     let path = env.get("PATH")?;
-    let mut all = std::env::split_paths(path).map(|dir| dir.join("git"));
+    // Others would be looked for in the session's folder.
+    let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+    let mut all = dirs.map(|dir| dir.join("git"));
     all.find(|git| is_executable(git) && !is_only_an_offer(git))
 }
 
@@ -340,10 +673,23 @@ struct Entry<'a> {
     status: u8,
     old: &'a [u8],
     new: &'a [u8],
+    old_mode: &'a [u8],
+    new_mode: &'a [u8],
+    old_id: &'a [u8],
+    /// Zeros if it is only in the folder.
+    new_id: &'a [u8],
+    /// Renamed, and otherwise the same.
+    is_exact: bool,
+    /// It was committed, but Git was told to forget it.
+    is_forgotten: bool,
+    /// A filter makes something else of it that Git commits.
+    is_filtered: bool,
+    /// Not different from what was committed, though Git says so.
+    is_same_text: bool,
     /// Whether its text may be missing only because the output was cut off.
     cut: bool,
     /// From its `diff --git` on. Two for a file that became another kind.
-    parts: Vec<&'a [u8]>,
+    parts: Vec<Cow<'a, [u8]>>,
 }
 
 impl Entry<'_> {
@@ -363,6 +709,8 @@ impl Entry<'_> {
         };
         let (hunks, not_shown) = match &self.parts[..] {
             _ if self.status == b'T' => (None, Some(NotShown::Kind)),
+            _ if self.is_same_text => (None, None),
+            _ if self.is_filtered => (None, Some(NotShown::Filter)),
             _ if self.cut => (None, Some(NotShown::Limit)),
             [part] => {
                 let start = find_line(part, b"@@ ");
@@ -373,7 +721,8 @@ impl Entry<'_> {
                     None => (None, None),
                 }
             }
-            _ => (None, None),
+            [] if self.is_forgotten => (None, Some(NotShown::Limit)),
+            _ => (None, Some(NotShown::Unknown)),
         };
         ChangedFile {
             path: text(self.new),
@@ -398,7 +747,8 @@ fn find_line(text: &[u8], start: &[u8]) -> Option<usize> {
 }
 
 /// Reads the output of `git diff --raw --patch -z`, which can be `cut` off.
-/// Also tells whether there are files that it does not name.
+/// Also tells whether there are files that it does not name. A file without
+/// parts may only look changed.
 fn entries(out: &[u8], cut: bool) -> (Vec<Entry<'_>>, bool) {
     let mut entries = Vec::new();
     let mut rest = out;
@@ -415,8 +765,12 @@ fn entries(out: &[u8], cut: bool) -> (Vec<Entry<'_>>, bool) {
             unnamed = false;
             break;
         }
-        let status = line.rsplit(|b| *b == b' ').next();
-        let status = status.and_then(|s| s.first()).copied().unwrap_or(b'M');
+        // `:<old mode> <new mode> <old id> <new id> <status>`
+        let mut facts = line[1..].split(|b| *b == b' ');
+        let mut fact = || facts.next().unwrap_or_default();
+        let (old_mode, new_mode, old_id, new_id) = (fact(), fact(), fact(), fact());
+        let kind = fact();
+        let status = kind.first().copied().unwrap_or(b'M');
         let Some(old) = word() else { break };
         let new = if matches!(status, b'R' | b'C') {
             let Some(new) = word() else { break };
@@ -428,6 +782,14 @@ fn entries(out: &[u8], cut: bool) -> (Vec<Entry<'_>>, bool) {
             status,
             old,
             new,
+            old_mode,
+            new_mode,
+            old_id,
+            new_id,
+            is_exact: kind == b"R100",
+            is_forgotten: false,
+            is_filtered: false,
+            is_same_text: false,
             cut: false,
             parts: Vec::new(),
         });
@@ -448,14 +810,14 @@ fn entries(out: &[u8], cut: bool) -> (Vec<Entry<'_>>, bool) {
         // Where it was cut off is in this one.
         parts.pop();
     }
-    // They come in the same order. A file that only looks changed has none.
+    // They come in the same order.
     let mut of = 0;
     for part in parts {
         let heading = part.split(|b| *b == b'\n').next().unwrap_or_default();
         let found = entries[of..].iter().position(|e| e.heading() == heading);
         if let Some(found) = found {
             of += found;
-            entries[of].parts.push(part);
+            entries[of].parts.push(part.into());
         }
     }
     if cut {
@@ -463,7 +825,6 @@ fn entries(out: &[u8], cut: bool) -> (Vec<Entry<'_>>, bool) {
             entry.cut = entry.parts.is_empty();
         }
     }
-    entries.retain(|e| e.cut || !e.parts.is_empty());
     (entries, unnamed)
 }
 
@@ -697,6 +1058,8 @@ mod tests {
         for (name, value) in [
             ("diff.noprefix", "true"),
             ("diff.mnemonicPrefix", "true"),
+            ("diff.srcPrefix", "old/"),
+            ("diff.dstPrefix", "new/"),
             ("diff.context", "0"),
             ("diff.submodule", "log"),
             ("color.ui", "always"),
@@ -726,13 +1089,11 @@ mod tests {
         assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
         assert!(before == after, "something was written");
         let expected = [
-            "modified a.txt +more",
+            "modified a.txt (filter)",
             "added new.txt +n",
             "added staged.txt +s",
         ];
         assert_eq!(told(&compared), expected);
-        let hunks = compared.files[0].hunks.as_deref();
-        assert_eq!(hunks, Some("@@ -1 +1,2 @@\n a\n+more\n"));
     }
 
     #[test]
@@ -839,8 +1200,151 @@ mod tests {
         assert_eq!(cuts(out), (vec![false, true, true], false));
         let names = out.iter().position(|b| *b == b'd').unwrap();
         assert_eq!(cuts(&out[..names - 1]), (vec![true, true, true], true));
-        // All of it: `b` and `c` only look changed.
         let (whole, unnamed) = entries(&out[..names], false);
-        assert_eq!((whole.len(), unnamed), (0, false));
+        assert_eq!((whole.len(), unnamed), (3, false));
+        assert!(whole.iter().all(|e| !e.cut && e.parts.is_empty()));
+    }
+
+    #[test]
+    fn files_of_git_lfs_are_compared_without_it() {
+        let repo = Repo::new("lfs");
+        let ran = repo.0.with_extension("ran");
+        let _ = fs::remove_file(&ran);
+        // In the user's own settings, where it may do what it likes.
+        let user = repo.0.with_extension("user");
+        let _ = fs::remove_dir_all(&user);
+        fs::create_dir_all(&user).unwrap();
+        let trap = |what: &str| format!("echo {what} >> {}", ran.display());
+        // What Git LFS commits for a file. Not by its name: a computer can have
+        // it set up for everybody.
+        let clean = "f=$(mktemp); cat > $f; s=$(wc -c < $f | tr -d ' '); \
+            h=$( (sha256sum $f 2>/dev/null || shasum -a 256 $f) | cut -d' ' -f1); rm $f; \
+            printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize %s\\n' $h $s";
+        let program = user.join("clean");
+        let text = format!("#!/bin/sh\n{}\n{clean}\n", trap("clean"));
+        host_conformance::write_program(&program, text);
+        let settings = format!(
+            "[user]\nname = T\nemail = t@example.com\n\
+             [filter \"big\"]\nclean = {}\nrequired = true\n",
+            program.display()
+        );
+        fs::write(user.join(".gitconfig"), settings).unwrap();
+        let mut env = crate::launch::own_env();
+        env.insert("HOME".into(), user.display().to_string());
+        env.remove("XDG_CONFIG_HOME");
+        let git_as_user = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            let done = cmd.args(args).current_dir(&repo.0).env("HOME", &user);
+            let done = done.output().unwrap();
+            assert!(done.status.success(), "git {args:?}: {done:?}");
+        };
+        repo.put(".gitattributes", "*.bin filter=big -text\n");
+        for name in ["same", "touched", "edited", "run", "gone"] {
+            repo.put(&format!("{name}.bin"), format!("content of {name}\n"));
+        }
+        git_as_user(&["add", "--all"]);
+        git_as_user(&["commit", "-qm", "work"]);
+        assert!(ran.exists(), "the filter is not in use");
+        let git = Git::of(&repo.0, &env).unwrap();
+        let start = git.head().unwrap();
+
+        repo.put("touched.bin", "content of touched\n");
+        let later = std::time::SystemTime::now() + Duration::from_secs(100);
+        let file = File::options().write(true).open(repo.0.join("touched.bin"));
+        file.unwrap().set_modified(later).unwrap();
+        // As long as before.
+        repo.put("edited.bin", "content of edixed\n");
+        let program = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(repo.0.join("run.bin"), program).unwrap();
+        fs::remove_file(repo.0.join("gone.bin")).unwrap();
+        repo.put("new.bin", "n\n");
+        repo.put("staged.bin", "s\n");
+        git_as_user(&["add", "staged.bin"]);
+        fs::remove_file(&ran).unwrap();
+
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        state(&repo.0, &mut before);
+        let mut lines = told(&git.compare(&start).unwrap());
+        state(&repo.0, &mut after);
+        assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+        assert!(before == after, "something was written");
+        let gone = lines.iter().position(|l| l.starts_with("deleted gone.bin"));
+        lines.remove(gone.unwrap());
+        let expected = [
+            "modified edited.bin (filter)",
+            "added new.bin +n",
+            "modified run.bin",
+            "added staged.bin +s",
+        ];
+        assert_eq!(lines, expected);
+        let _ = fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn a_file_that_git_was_told_to_forget_is_there_once() {
+        let repo = Repo::new("forgotten");
+        for name in ["kept", "edited", "gone"] {
+            repo.put(name, "1\n");
+        }
+        symlink("kept", repo.0.join("link")).unwrap();
+        repo.commit();
+        let git = repo.ask();
+        let start = git.head().unwrap();
+        repo.git(&["rm", "-q", "--cached", "-r", "."]);
+        repo.put("edited", "1\n2\n");
+        fs::remove_file(repo.0.join("gone")).unwrap();
+        repo.put("new", "n\n");
+        let expected = ["modified edited +2", "deleted gone -1", "added new +n"];
+        assert_eq!(told(&git.compare(&start).unwrap()), expected);
+    }
+
+    #[test]
+    fn a_change_is_not_dropped_when_git_does_not_tell_what_it_is() {
+        let repo = Repo::new("untold");
+        repo.put("crlf", "1\r\n");
+        repo.put("edited", "1\n");
+        symlink("a", repo.0.join("link")).unwrap();
+        repo.commit();
+        repo.git(&["config", "core.autocrlf", "true"]);
+        let git = repo.ask();
+        let start = git.head().unwrap();
+        // Written again as they were.
+        fs::remove_file(repo.0.join("link")).unwrap();
+        symlink("a", repo.0.join("link")).unwrap();
+        repo.put("crlf", "1\r\n");
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let file = File::options().write(true).open(repo.0.join("crlf"));
+        file.unwrap().set_modified(old).unwrap();
+        assert!(git.compare(&start).unwrap().files.is_empty());
+
+        repo.put("edited", "2\n");
+        let id = "0123456789012345678901234567890123456789";
+        let none = "0".repeat(40);
+        let out = format!(":100644 100644 {id} {none} M\0edited\0\0diff --git x/edited y/edited\n");
+        let (mut entries, _) = entries(out.as_bytes(), false);
+        git.drop_unchanged(&[], &mut entries).unwrap();
+        let mut left = 100;
+        let told = entries.pop().unwrap().told(LIMITS, &mut left);
+        assert_eq!(told.not_shown, Some(NotShown::Unknown));
+    }
+
+    #[test]
+    fn git_is_not_looked_for_in_the_folder() {
+        let repo = Repo::new("path");
+        host_conformance::write_program(&repo.0.join("git"), "#!/bin/sh\n");
+        for path in ["", ".", "bin:.:"] {
+            let env = Env::from([("PATH".into(), path.into())]);
+            assert_eq!(Git::of(&repo.0, &env).err(), Some(NoGit::Missing));
+        }
+        let env = Env::from([("PATH".into(), repo.0.display().to_string())]);
+        assert!(Git::of(&repo.0, &env).is_ok());
+    }
+
+    #[test]
+    fn an_answer_can_be_needed_soon() {
+        let repo = Repo::new("soon");
+        let git = repo.ask().within(Duration::ZERO);
+        assert!(git.head().is_err());
+        assert!(repo.ask().within(PATIENCE).head().is_ok());
     }
 }
