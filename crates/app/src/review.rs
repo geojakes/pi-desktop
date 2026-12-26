@@ -366,7 +366,7 @@ fn parse(review: &Review) -> Vec<DiffFile> {
     let files = review.files.iter();
     let read = files.flat_map(|f| {
         DiffFile::parse(&f.patch).unwrap_or_else(|e| {
-            eprintln!("pi-desktop: a diff cannot be read: {e}");
+            pi_session_wire::log!("pi-desktop: a diff cannot be read: {e}");
             Vec::new()
         })
     });

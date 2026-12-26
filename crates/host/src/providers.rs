@@ -154,7 +154,7 @@ fn message(line: &[u8]) -> Option<ProvidersHostMessage> {
     }
     let message = proto::decode(record["statusText"].as_str()?);
     if message.is_err() {
-        eprintln!("pi-host: the providers extension sent something unknown");
+        pi_session_wire::log!("pi-host: the providers extension sent something unknown");
     }
     message.ok()
 }

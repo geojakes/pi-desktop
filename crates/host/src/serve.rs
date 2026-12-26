@@ -54,19 +54,19 @@ pub fn serve(session: &Arc<Session>, listener: UnixListener) {
             Ok(stream) => stream,
             Err(e) => {
                 // Out of file descriptors, most likely: let some close.
-                eprintln!("pi-host: accept: {e}");
+                pi_session_wire::log!("pi-host: accept: {e}");
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
         if !is_same_user(&stream) {
-            eprintln!("pi-host: refused a connection from another user");
+            pi_session_wire::log!("pi-host: refused a connection from another user");
             continue;
         }
         let session = session.clone();
         thread::spawn(move || {
             if let Err(e) = lines(&session, stream) {
-                eprintln!("pi-host: client: {e}");
+                pi_session_wire::log!("pi-host: client: {e}");
             }
         });
     }
@@ -156,7 +156,7 @@ pub fn client(
         return Ok(());
     };
 
-    eprintln!("pi-host: client {name:?} connected");
+    pi_session_wire::log!("pi-host: client {name:?} connected");
     let conn = session.join(protocol);
     let writer = {
         let session = session.clone();

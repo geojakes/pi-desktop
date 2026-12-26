@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod presence;
 pub mod process;
 pub mod providers;
+pub mod removed;
 pub mod serve;
 pub mod session;
 pub mod start;

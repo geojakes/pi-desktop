@@ -284,7 +284,9 @@ fn environment(login: bool) -> (Env, Option<Mode>) {
                 let mode = mode.map(|m| Mode::from_bits_truncate(m.into()));
                 return (shell.env, mode);
             }
-            Err(e) => eprintln!("pi-host: could not read your shell's environment: {e}"),
+            Err(e) => {
+                pi_session_wire::log!("pi-host: could not read your shell's environment: {e}")
+            }
         }
     }
     (own_env(), None)

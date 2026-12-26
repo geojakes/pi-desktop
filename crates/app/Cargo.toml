@@ -15,6 +15,8 @@ pi-session = { path = "../session" }
 pi-session-protocol = { path = "../../protocol/rust" }
 gpui-kit = { version = "1.0.0", features = ["syntect"] }
 futures = "0.3"
+pi-session-wire = { path = "../wire" }
+nix = { version = "0.32", features = ["fs", "signal"] }
 serde_json.workspace = true
 base64 = "0.22"
 # The version and formats that gpui already brings.

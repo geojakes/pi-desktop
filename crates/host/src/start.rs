@@ -19,12 +19,19 @@ use pi_session_wire as wire;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::removed;
+
 /// How long an old host gets to stop its idle sessions and exit.
 const RETIRE_WAIT: Duration = Duration::from_secs(20);
 /// How long the new host gets to answer.
 const START_WAIT: Duration = Duration::from_secs(30);
 /// The log starts again above this size, when the host is started.
 const MAX_LOG: u64 = 5 * 1024 * 1024;
+/// The host's log.
+const LOG: &str = "pi-host.log";
+/// The log of earlier builds, which could quote Pi. It has another name, so
+/// that such a host, if it is still busy, does not write into the new one.
+const OLD_LOG: &str = "host.log";
 
 pub struct Options {
     pub home: PathBuf,
@@ -74,6 +81,11 @@ pub fn start(o: &Options) -> Result<Value, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let program = fs::read(&me).map_err(|e| at(&me, e))?;
     let build = build_id(&program);
+    let agent_file = match &o.launch_agent {
+        Some(label) if cfg!(target_os = "macos") => Some(agent_file(label)?),
+        _ => None,
+    };
+    removed::note(&home, &me, agent_file.clone()).map_err(|e| at(&home, e))?;
     if let Some(running) = ask::<HostInfo>(&socket, "GET", "/host") {
         if running.build == build || o.any_build {
             return Ok(json!({"socket": socket, "outdated": false}));
@@ -92,14 +104,18 @@ pub fn start(o: &Options) -> Result<Value, String> {
     }
 
     let installed = install(&home, &program).map_err(|e| format!("install pi-host: {e}"))?;
-    let log = home.join("host.log");
+    let log = home.join(LOG);
     if log.metadata().is_ok_and(|m| m.len() > MAX_LOG) {
         let _ = fs::remove_file(&log);
     }
     let mut args = vec!["serve".to_owned(), "--home".to_owned(), text(&home)?];
     args.extend(o.serve_args.iter().cloned());
-    let started = match &o.launch_agent {
-        Some(label) if cfg!(target_os = "macos") => agent(label, &installed, &args, &log),
+    // launchd would make it readable by everybody.
+    open_log(&log)
+        .and_then(|log| log.set_permissions(fs::Permissions::from_mode(0o600)))
+        .map_err(|e| at(&log, e))?;
+    let started = match (&o.launch_agent, &agent_file) {
+        (Some(label), Some(file)) => agent(label, file, &installed, &args, &log),
         _ => Err("no launch agent".to_owned()),
     };
     if let Err(problem) = started {
@@ -120,6 +136,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
         }
         thread::sleep(Duration::from_millis(30));
     }
+    let _ = fs::remove_file(home.join(OLD_LOG));
     Ok(json!({"socket": socket, "outdated": false}))
 }
 
@@ -165,12 +182,16 @@ fn install(home: &Path, program: &[u8]) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn spawn(program: &Path, args: &[String], log: &Path) -> std::io::Result<()> {
-    let log = OpenOptions::new()
+fn open_log(log: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(log)?;
+        .open(log)
+}
+
+fn spawn(program: &Path, args: &[String], log: &Path) -> std::io::Result<()> {
+    let log = open_log(log)?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir("/")
@@ -188,27 +209,36 @@ fn spawn(program: &Path, args: &[String], log: &Path) -> std::io::Result<()> {
     cmd.spawn().map(|_| ())
 }
 
+fn agent_file(label: &str) -> Result<PathBuf, String> {
+    let home = std::env::home_dir().ok_or("no home folder")?;
+    Ok(home.join(format!("Library/LaunchAgents/{label}.plist")))
+}
+
 /// Runs the host as a launch agent. launchd then starts it at login, and
 /// again if it crashes.
-fn agent(label: &str, program: &Path, args: &[String], log: &Path) -> Result<(), String> {
-    let dir = std::env::home_dir()
-        .ok_or("no home folder")?
-        .join("Library/LaunchAgents");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join(format!("{label}.plist"));
+fn agent(
+    label: &str,
+    file: &Path,
+    program: &Path,
+    args: &[String],
+    log: &Path,
+) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     let plist = plist(label, &text(program)?, args, &text(log)?);
     let domain = format!("gui/{}", nix::unistd::getuid());
     let service = format!("{domain}/{label}");
-    let same = fs::read_to_string(&file).is_ok_and(|now| now == plist);
+    let same = fs::read_to_string(file).is_ok_and(|now| now == plist);
     if same && launchctl(&["kickstart", &service]).is_ok() {
         return Ok(());
     }
-    fs::write(&file, plist).map_err(|e| e.to_string())?;
+    fs::write(file, plist).map_err(|e| e.to_string())?;
     let _ = launchctl(&["bootout", &service]);
     let mut result = Err(String::new());
     // launchd may still be busy with the bootout.
     for _ in 0..20 {
-        result = launchctl(&["bootstrap", &domain, &text(&file)?]);
+        result = launchctl(&["bootstrap", &domain, &text(file)?]);
         if result.is_ok() {
             return Ok(());
         }

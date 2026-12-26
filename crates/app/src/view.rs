@@ -7,18 +7,20 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{
-    ApiFailure, Changes, Drafts, Effect, Host, Left, ListClient, ListUpdate, Message, Purpose,
-    Reply, Room, SessionClient, SignIns, Starter, Update, When, provider_name,
+    ApiFailure, Changes, Diagnostics, Drafts, Effect, Host, Left, ListClient, ListUpdate, Message,
+    Purpose, Reply, Room, SessionClient, SignIns, Starter, Update, When, provider_name,
 };
 use pi_session_protocol::{
-    ChangeSession, CreateSession, ForkSession, Position, SessionInfo, Status, Workspace,
+    ChangeSession, CreateSession, ForkSession, PiCheck, Position, SessionInfo, Status, Workspace,
 };
 
+use crate::about;
 use crate::card::{self, QuestionCard};
+use crate::crash;
 use crate::dock;
 use crate::mcp::McpScreen;
 use crate::open::OpenSession;
@@ -32,6 +34,11 @@ use crate::transcript::{is_shown, render_item, render_message};
 const NO_MODEL: &str = "Pi has no model that it can use yet. Connect a provider, then send your \
                         message again.";
 
+const CRASHED: &str = "Pi Desktop crashed the last time. Your sessions were not touched. Nothing \
+                       was sent to anyone.";
+const COPIED: &str = "The diagnostics are on the clipboard: versions and recent errors. They hold \
+                      no keys, prompts, replies or file contents.";
+
 pub struct AppView {
     starter: Starter,
     /// The folder the app was started with.
@@ -40,8 +47,10 @@ pub struct AppView {
     client: String,
     made: u32,
     host: HostState,
-    /// What is wrong with the installed Pi.
-    pi_problem: Option<String>,
+    /// The installed Pi.
+    pi: Option<PiCheck>,
+    /// The last run of the app ended in a crash.
+    crashed: bool,
     /// Why the last thing the user asked for did not work.
     problem: Option<String>,
     /// A session that is being made.
@@ -89,9 +98,15 @@ impl AppView {
         starter: Starter,
         drafts: Drafts,
         folder: Option<PathBuf>,
+        crashed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Theme::sync_system_appearance(Some(window), cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+        })
+        .detach();
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -101,7 +116,8 @@ impl AppView {
             client: format!("app-{}-{}", std::process::id(), started.as_millis()),
             made: 0,
             host: HostState::Starting,
-            pi_problem: None,
+            pi: None,
+            crashed,
             problem: None,
             making: false,
             trust: None,
@@ -238,12 +254,61 @@ impl AppView {
             |view, check, _, _| {
                 // If the host does not answer, the session says so.
                 if let Ok(check) = check {
-                    view.pi_problem = check.problem.filter(|_| !check.ok);
+                    view.pi = Some(check);
                 }
             },
             window,
             cx,
         );
+    }
+
+    pub fn pi_version(&self) -> Option<String> {
+        self.pi.as_ref()?.version.clone()
+    }
+
+    pub fn show_logs(&self, cx: &mut Context<Self>) {
+        // The host's log is beside it.
+        let log = crash::log_path(&self.starter.home);
+        let log = [log, self.starter.log()];
+        if let Some(log) = log.iter().find(|log| log.exists()) {
+            cx.reveal_path(log);
+        }
+    }
+
+    /// Puts what helps with a bug report on the clipboard.
+    pub fn copy_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (host, starter) = (self.host(), self.starter.clone());
+        let gather = move || {
+            let host = host.as_ref();
+            let diagnostics = Diagnostics {
+                app: about::version(),
+                system: system(),
+                host: host.and_then(|host| host.info().ok()),
+                pi: host.and_then(|host| host.pi(false).ok()),
+                sessions: host
+                    .and_then(|host| host.sessions().ok())
+                    .unwrap_or_default(),
+            };
+            let logs = [crash::log_path(&starter.home), starter.log()];
+            let user = std::env::home_dir().unwrap_or_default();
+            diagnostics.text(&[&logs[0], &logs[1]], &user)
+        };
+        let copy = |view: &mut Self, text, _: &mut Window, cx: &mut Context<Self>| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            view.problem = Some(COPIED.into());
+        };
+        self.in_background(gather, copy, window, cx);
+    }
+
+    /// In the folder of the shown session, or else in the first one.
+    pub fn new_session_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.session.as_ref().map(|s| s.folder.clone());
+        let first = self.sidebar.list.folders.iter().find(|f| !f.missing);
+        let folder = shown.or_else(|| first.map(|f| PathBuf::from(&*f.path)));
+        match folder {
+            Some(folder) => self.new_session(&folder, window, cx),
+            None => self.pick_folder(window, cx),
+        }
     }
 
     /// The latest session in `folder`, or its first.
@@ -878,6 +943,8 @@ impl AppView {
             HostState::Failed(why) => Some(why.clone()),
             _ => None,
         };
+        let pi_problem = self.pi.as_ref().filter(|pi| !pi.ok);
+        let pi_problem = pi_problem.and_then(|pi| pi.problem.clone());
         let no_model = self
             .session
             .as_ref()
@@ -889,7 +956,23 @@ impl AppView {
                         .on_click(cx.listener(|this, _, window, cx| this.start_host(window, cx))),
                 )
             }))
-            .children(self.pi_problem.clone().map(|why| {
+            .children(self.crashed.then(|| {
+                row(CRASHED.into())
+                    .child(
+                        Button::new("crash-log")
+                            .label("Show the log")
+                            .on_click(cx.listener(|this, _, _, cx| this.show_logs(cx))),
+                    )
+                    .child(
+                        Button::new("crash-dismiss")
+                            .label("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.crashed = false;
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .children(pi_problem.map(|why| {
                 row(why).child(
                     again("check-again")
                         .on_click(cx.listener(|this, _, window, cx| this.check_pi(window, cx))),
@@ -1104,6 +1187,21 @@ impl Render for AppView {
             .child(sidebar)
             .child(main)
     }
+}
+
+/// The name and version of the system, and the kind of processor.
+fn system() -> String {
+    let ask = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program).args(args).output();
+        let out = out.map(|out| out.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&out).trim().to_owned()
+    };
+    let name = if cfg!(target_os = "macos") {
+        format!("macOS {}", ask("/usr/bin/sw_vers", &["-productVersion"]))
+    } else {
+        ask("uname", &["-sr"])
+    };
+    format!("{name}, {}", std::env::consts::ARCH)
 }
 
 /// The sessions that are not archived, the latest first.

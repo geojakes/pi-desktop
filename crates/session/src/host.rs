@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pi_session_protocol::{
     ApiError, ApiProblem, ChangeFolder, ChangeSession, CreateSession, FindFiles, Folder,
-    ForkSession, FoundFiles, PiCheck, SessionChanges, SessionInfo, SessionList,
+    ForkSession, FoundFiles, HostInfo, PiCheck, SessionChanges, SessionInfo, SessionList,
 };
 use pi_session_wire as wire;
 use serde::Deserialize;
@@ -40,6 +40,13 @@ pub struct Starter {
     pub launch_agent: Option<String>,
     /// Options for `pi-host serve`.
     pub serve_args: Vec<String>,
+}
+
+impl Starter {
+    /// Where the host writes its log.
+    pub fn log(&self) -> PathBuf {
+        self.home.join("pi-host.log")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +192,11 @@ impl Host {
     pub fn delete(&self, session: &str) -> Result<(), ApiFailure> {
         self.call::<serde_json::Value>("DELETE", &format!("/sessions/{session}"), "")
             .map(|_| ())
+    }
+
+    /// The host program itself.
+    pub fn info(&self) -> Result<HostInfo, ApiFailure> {
+        self.call("GET", "/host", "")
     }
 
     /// Which Pi the host runs, and what is wrong with it. `look_again` after

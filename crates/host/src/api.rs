@@ -53,19 +53,19 @@ pub fn serve(api: Arc<Api>, listener: UnixListener) {
             Ok(stream) => stream,
             Err(e) => {
                 // Out of file descriptors, most likely: let some close.
-                eprintln!("pi-host: accept: {e}");
+                pi_session_wire::log!("pi-host: accept: {e}");
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
         if !is_same_user(&stream) {
-            eprintln!("pi-host: refused a connection from another user");
+            pi_session_wire::log!("pi-host: refused a connection from another user");
             continue;
         }
         let api = api.clone();
         thread::spawn(move || {
             if let Err(e) = api.connection(stream) {
-                eprintln!("pi-host: client: {e}");
+                pi_session_wire::log!("pi-host: client: {e}");
             }
         });
     }

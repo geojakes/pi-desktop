@@ -5692,10 +5692,12 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "nix",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pi-session",
  "pi-session-protocol",
+ "pi-session-wire",
  "serde_json",
 ]
 

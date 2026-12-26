@@ -40,12 +40,9 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 
 If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up, then at `~/.pi/agent/bin/pi`.
 
-**The background process.** On macOS, `pi-host` is the launch agent `dev.pi-desktop.host`, and stays when you quit the app. Its log is `~/Library/Application Support/Pi Desktop/host.log`. To remove it:
+**The background process.** On macOS, `pi-host` is the launch agent `dev.pi-desktop.host`, and stays when you quit the app. If you delete the app, it ends within two minutes, once no session works, and does not come back.
 
-```sh
-launchctl bootout gui/$(id -u)/dev.pi-desktop.host
-rm ~/Library/LaunchAgents/dev.pi-desktop.host.plist
-```
+**The logs** are `app.log` and `pi-host.log` in `~/Library/Application Support/Pi Desktop`. They hold no prompts, replies or keys: Pi's own words are left out, and so are the messages of crashes that could quote something. Nothing is sent anywhere. After a crash, the next start offers to show the log. "Copy Diagnostics" in the Help menu puts versions and recent errors on the clipboard.
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
@@ -104,13 +101,15 @@ This runs, in under a minute after the first build:
 - forks with real Pi (`crates/host/tests/fork.rs`): from the end, from the first and a later message, of a fork, while the original works, after a restart, and what the model then reads;
 - MCP servers with real Pi (`crates/host/tests/mcp.rs`), against a stand-in server with a command and one on the web that needs a sign-in: adding, switching off and on and removing, the sign-in finished, refused, cancelled and closed halfway, a tool used in a chat by a session that ran before, a project's own servers, changes made in the terminal, a server that never answers, a change, a cancel and a host that stops while Pi renews a sign-in, a host that stops during a sign-in, a server removed after its address or kind has changed, a broken `mcp.json`, and keys for headers and variables in a stand-in for the Keychain, also while it is locked.
 
-One more test uses the real Keychain of a Mac. It makes a Keychain of its own the default one while it runs, so it only runs when asked for:
+Another test uses the real Keychain of a Mac. It makes a Keychain of its own the default one while it runs, so it only runs when asked for:
 
 ```sh
 cargo test -p pi-host --test providers -- --ignored
 ```
 
-`scripts/app-smoke.sh` starts the real app with Fake Pi, quits it and starts it again, and checks that its session and pi-host outlive it. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
+And one has a real launch agent of its own for a moment, to see that the host does not come back after the app is deleted: `cargo test -p pi-host --test sessions -- --ignored`.
+
+`scripts/app-smoke.sh` starts the real app with Fake Pi, quits it and starts it again, and checks that its session and pi-host outlive it, and that a crash is noted. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 
