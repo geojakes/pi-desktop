@@ -1,0 +1,17 @@
+[package]
+name = "pi-update"
+version = "0.1.0"
+description = "Finds, checks and installs new versions of Pi Desktop"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

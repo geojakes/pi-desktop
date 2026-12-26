@@ -77,25 +77,33 @@ fn conversation(session: &Path, pi_session: &str) -> std::io::Result<Option<File
 }
 
 /// Whether a session file has only the beginning of what is in the seed, and
-/// nothing else.
+/// nothing else. Or nothing that Pi can use: without its first line, Pi does
+/// not find the file and begins with an empty conversation.
 fn is_cut_short(own: impl Read, seed: impl Read) -> std::io::Result<bool> {
-    let ids = |file| {
+    let entries = |file| {
         BufReader::new(file).lines().filter_map(|line| {
             let entry = line.map(|line| serde_json::from_str::<Value>(&line));
             match entry {
-                Ok(Ok(entry)) if entry["type"] == "session" => None,
-                Ok(Ok(entry)) => Some(Ok(entry["id"].clone())),
+                Ok(Ok(entry)) => Some(Ok(entry)),
                 // Half a line, where the writing stopped.
                 Ok(Err(_)) => None,
                 Err(e) => Some(Err(e)),
             }
         })
     };
-    let mut own = ids(Box::new(own) as Box<dyn Read>);
-    for id in ids(Box::new(seed)) {
+    let is_header = |entry: &Value| entry["type"] == "session";
+    let mut own = entries(Box::new(own) as Box<dyn Read>);
+    if !own.next().transpose()?.is_some_and(|e| is_header(&e)) {
+        return Ok(true);
+    }
+    for entry in entries(Box::new(seed)) {
+        let entry = entry?;
+        if is_header(&entry) {
+            continue;
+        }
         match own.next().transpose()? {
             None => return Ok(true),
-            Some(next) if next != id? => return Ok(false),
+            Some(next) if next["id"] != entry["id"] => return Ok(false),
             Some(_) => {}
         }
     }
@@ -293,6 +301,8 @@ mod tests {
         assert!(short(&[HEADER, &first, r#"{"type":"mess"#], &seed));
         assert!(!short(&seed, &seed));
         assert!(!short(&[HEADER, &first, &one, &two], &seed));
+        // Pi cannot open it.
+        assert!(short(&["\0\0", &first, &one, &two], &seed));
         // It has something of its own, which must not be lost.
         assert!(!short(&[HEADER, &first, &two], &seed));
     }

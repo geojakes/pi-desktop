@@ -20,15 +20,17 @@ It is made by its own authors, not by those of Pi. **There is no release yet**: 
 
 **What it does:** many sessions side by side, listed by folder. Messages while Pi works, pictures, slash commands, and file names after `@`. The changes of each step, and under "Changes" all that is different in the folder since the session started. "Fork" makes a new session that goes on from an earlier message or from the end; the files stay as they are. If an extension asks something while nobody is there, it is declined after 30 minutes. "MCP servers" gives Pi more tools.
 
+**Updates:** the app looks for a new version when it starts, and then once a day, or again after an hour if that fails. It says so in the window, and installs nothing before you agree. Restarting the app for an update does not stop your sessions. "Settings…" turns the looking off, and "Check for Updates…" does it at once.
+
 **What is stored where**
 
 | Place | What |
 |---|---|
-| `~/Library/Application Support/Pi Desktop` | Your sessions, drafts and logs. Only you can read them. |
+| `~/Library/Application Support/Pi Desktop` | Your sessions, drafts, settings and logs. Only you can read them. |
 | The macOS Keychain | API keys and MCP keys that you gave to the app. |
 | `~/.pi/agent` | Pi's own settings, sign-ins and MCP servers, shared with Pi in the terminal. |
 
-Nothing is sent to the makers of the app. What you write goes to the model provider that you chose.
+Nothing about you is sent to the makers of the app. The look for updates is an ordinary download from GitHub, without any identifier. What you write goes to the model provider that you chose.
 
 **Remove it:** drag the app to the Trash. Its background process ends within two minutes, once no session works, and does not come back. Pi in the terminal keeps working, also with the keys from the Keychain. To delete your sessions too, delete the first folder in the table. The keys are named "Pi Desktop" in the Keychain. Pi in the terminal reads them there, so delete them only if you don't use it with these keys any more. It is easiest before you remove the app: sign out under "Model providers", and remove the servers that have a key under "MCP servers".
 
@@ -49,6 +51,7 @@ Nothing is sent to the makers of the app. What you write goes to the model provi
 | `crates/wire/` | `pi-session-wire`: the session API's HTTP and WebSocket over a Unix socket, for both sides. |
 | `crates/host/` | `pi-host`: runs the Pi sessions of this device. Each session is saved in a SQLite journal, so it outlives the app and the host. |
 | `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `ListClient` the list of sessions, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |
+| `crates/update/` | `pi-update`: finds, checks and installs new versions of the app. `scripts/update-note.mjs` makes the key for them, and signs. |
 | `crates/app/` | The GPUI app. |
 | `assets/`, `scripts/` | The icon, and what makes the Mac app and its disk image. |
 
@@ -69,6 +72,10 @@ No test calls a real model or a real cloud. On Linux, building the app needs `li
 `./scripts/macos-app.sh` and `./scripts/macos-dmg.sh` make the app and its disk image. CI does so for every pull request, signed ad hoc, and installs the image on macOS 15, the oldest that the app runs on.
 
 The workflow "Release draft" signs and notarizes them, and puts them in a draft of a release. It runs only when started by hand on `main`, and stops without the certificate and the notary key; `.github/workflows/release.yml` names the secrets, and the rules that their environment needs first. The code of the dependencies runs on another machine than the one that gets the keys. A draft is not public. Somebody has to publish it by hand.
+
+**Updates.** A release also has the app as an archive, and `update.json`: the version, a few lines on what is new, the oldest macOS, and the address, size and SHA-256 of the archive for each kind of processor. It is signed with an Ed25519 key, whose public half is built into the app (`PI_DESKTOP_UPDATE_KEY`). A build without that key does not update itself. The app reads the note from the latest release that is published. It refuses a note with another signature and an older version, and an app that macOS finds changed, that has another identifier or version, or that another Apple team signed. The new app then takes the place of the old one in one step, so an update that is cut off leaves the old one. A busy pi-host goes on in its old version until no session works; CI runs each version with the pi-host of the release before. pi-host copies its list of sessions to `host.db.before-update` before it changes its format.
+
+`node scripts/update-note.mjs key` makes the key pair. Keep a copy of the private key in a safe place: without it, the apps that are installed can never be updated by themselves again.
 
 ## pi-host
 

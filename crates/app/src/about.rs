@@ -8,6 +8,7 @@ use gpui_kit::*;
 use pi_session::Host;
 
 use crate::menu::REPOSITORY;
+use crate::one_window;
 
 /// The version, and which build of it this is.
 pub fn version() -> String {
@@ -23,55 +24,26 @@ struct AboutWindow {
     licences: Option<PathBuf>,
 }
 
-/// The one that is open.
-struct Open(AnyWindowHandle);
-
-impl Global for Open {}
-
 pub fn show(pi: Option<String>, host: Option<Host>, cx: &mut App) {
-    let open = cx.try_global::<Open>().map(|open| open.0);
-    let there = open.map(|w| w.update(cx, |_, window, _| window.activate_window()));
-    if matches!(there, Some(Ok(()))) {
-        return;
-    }
     let size = size(px(380.), px(300.));
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size, cx)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("About Pi Desktop".into()),
-            ..Default::default()
-        }),
-        is_resizable: false,
-        is_minimizable: false,
-        ..Default::default()
-    };
-    let window = gpui_kit::open_window(options, cx, move |_, cx| {
-        let licences = licences();
-        cx.new(|cx| {
-            let ask = cx
-                .background_executor()
-                .spawn(async move { host?.info().ok().map(|host| host.host) });
-            cx.spawn(async move |this: WeakEntity<AboutWindow>, cx| {
-                let host = ask.await;
-                let _ = this.update(cx, |about, cx| {
-                    about.host = host.unwrap_or_else(|| "pi-host does not answer".into());
-                    cx.notify();
-                });
-            })
-            .detach();
-            AboutWindow {
-                pi,
-                host: "pi-host …".into(),
-                licences,
-            }
+    one_window::show("About Pi Desktop", size, cx, |cx| {
+        let ask = cx
+            .background_executor()
+            .spawn(async move { host?.info().ok().map(|host| host.host) });
+        cx.spawn(async move |this: WeakEntity<AboutWindow>, cx| {
+            let host = ask.await;
+            let _ = this.update(cx, |about, cx| {
+                about.host = host.unwrap_or_else(|| "pi-host does not answer".into());
+                cx.notify();
+            });
         })
-    });
-    cx.spawn(async move |cx| {
-        if let Ok((window, _)) = window.await {
-            cx.update(|cx| cx.set_global(Open(window)));
+        .detach();
+        AboutWindow {
+            pi,
+            host: "pi-host …".into(),
+            licences: licences(),
         }
-    })
-    .detach();
+    });
 }
 
 /// Of the open-source parts. `scripts/macos-app.sh` puts them in the app.

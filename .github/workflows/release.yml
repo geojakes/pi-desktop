@@ -7,6 +7,9 @@
 #   APPLE_CERTIFICATE_PASSWORD  of that file
 #   APPLE_API_KEY_P8            App Store Connect API key
 #   APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
+#   UPDATE_PRIVATE_KEY          signs updates; `update-note.mjs key` makes it
+# UPDATE_PUBLIC_KEY is a variable of the repository, and goes into the app.
+# Whoever loses the private key cannot update the apps that are out there.
 #
 # Before the secrets are added, that environment has to allow the branch main
 # only, and to need the approval of the owner. Whoever can push a branch can
@@ -16,6 +19,10 @@ name: Release draft
 
 on:
   workflow_dispatch:
+    inputs:
+      notes:
+        description: What is new, in a few short lines. The app shows it.
+        required: true
 
 permissions: {}
 
@@ -36,7 +43,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: ./scripts/macos-app.sh
+      - name: The app
+        env:
+          PI_DESKTOP_UPDATE_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          [ -n "$PI_DESKTOP_UPDATE_KEY" ] || { echo "::error::UPDATE_PUBLIC_KEY is missing"; exit 1; }
+          ./scripts/macos-app.sh
       # An archive keeps what may be run. Anybody who is signed in to GitHub
       # can download it, so nothing with the certificate's signature may be in
       # an artifact.
@@ -48,9 +60,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Runs only the scripts of this repository and what macOS brings. What comes
-  # from the other machine is only signed: nothing in it is run, and nothing it
-  # says gets into the environment of a step.
+  # Runs only the scripts of this repository and what the machine brings. What
+  # comes from the other machine is only signed: nothing in it is run, and
+  # nothing it says gets into the environment of a step.
   draft:
     name: Sign, notarize and make the draft
     needs: build
@@ -97,9 +109,10 @@ jobs:
           P8: ${{ secrets.APPLE_API_KEY_P8 }}
           KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY != '' && 'is there' || '' }}
         run: |
           set -eu
-          for name in P12 PASSWORD P8 KEY_ID ISSUER; do
+          for name in P12 PASSWORD P8 KEY_ID ISSUER UPDATE_PRIVATE_KEY; do
             [ -n "$(printenv $name)" ] || { echo "::error::The secret for $name is missing"; exit 1; }
           done
           umask 077
@@ -143,8 +156,19 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
           rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+      - name: The update
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.txt"
+          ./scripts/macos-update.sh "$RUNNER_TEMP/notes.txt"
       - name: Make the draft
         env:
+          NOTES: ${{ inputs.notes }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "v$VERSION" "$DMG" --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --generate-notes
+        run: |
+          gh release create "v$VERSION" "$DMG" "target/macos/Pi-Desktop-$VERSION-arm64.tar.gz" target/macos/update.json \
+            --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --notes "$NOTES"

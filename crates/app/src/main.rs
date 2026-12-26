@@ -9,6 +9,7 @@
 //!
 //! Environment, for tests: `PI_DESKTOP_HOME` keeps the sessions elsewhere,
 //! and starts a separate host for them, without a launch agent.
+//! `PI_DESKTOP_AGREE_TO_UPDATES` installs a new version without a click.
 
 mod about;
 mod card;
@@ -17,14 +18,17 @@ mod crash;
 mod dock;
 mod mcp;
 mod menu;
+mod one_window;
 mod open;
 mod pictures;
 mod prompt;
 mod providers;
 mod review;
 mod rows;
+mod settings;
 mod sidebar;
 mod transcript;
+mod updates;
 mod view;
 
 use std::path::PathBuf;

@@ -1,6 +1,7 @@
 //! The list of this device's sessions and folders, in one SQLite file. What a
 //! session said is in its own journal.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,6 +69,8 @@ const TITLE_CHARS: usize = 80;
 pub enum IndexError {
     #[error("the session list was written by a newer version of pi-host")]
     TooNew,
+    #[error("the session list could not be copied before its format changes: {0}")]
+    Copy(std::io::Error),
     #[error("session list: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -82,6 +85,24 @@ pub struct Index {
     had_no_titles: bool,
 }
 
+/// Copies the list as it was before this version changes its format. It has
+/// what a session's own files do not say, such as its name. Only the last copy
+/// is kept.
+fn keep_copy(db: &Connection, path: &Path) -> Result<()> {
+    let copy = path.with_extension("db.before-update");
+    let new = path.with_extension("db.copying");
+    // SQLite does not write over a file.
+    if let Err(e) = std::fs::remove_file(&new)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(IndexError::Copy(e));
+    }
+    db.execute("VACUUM INTO ?1", [new.to_string_lossy()])?;
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| std::fs::rename(&new, &copy))
+        .map_err(IndexError::Copy)
+}
+
 impl Index {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
@@ -92,6 +113,9 @@ impl Index {
         let Some(steps) = STEPS.get(version..) else {
             return Err(IndexError::TooNew);
         };
+        if version > 0 && !steps.is_empty() {
+            keep_copy(&db, path)?;
+        }
         let tx = db.transaction()?;
         for step in steps {
             tx.execute_batch(step)?;
@@ -588,7 +612,15 @@ mod tests {
         assert_eq!(i.trust("/b").unwrap(), None);
         assert_eq!(i.folders().unwrap().len(), 2);
         drop(i);
+        // The list as it was, which the next start leaves alone.
         Index::open(&file).unwrap();
+        let copy = dir.join("host.db.before-update");
+        let mode = copy.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let copy = Connection::open(copy).unwrap();
+        let about = "SELECT count(*), (SELECT user_version FROM pragma_user_version) FROM sessions";
+        let about = copy.query_row(about, [], |r| Ok((r.get(0)?, r.get(1)?)));
+        assert_eq!(about.unwrap(), (2, 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
