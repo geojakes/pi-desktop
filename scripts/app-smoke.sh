@@ -1,19 +1,26 @@
 #!/bin/sh
 # Starts the app the way a user does, and checks that it works with its host:
 #   - it starts pi-host and makes a session in the folder it is given;
+#   - Pi answers a prompt in it;
 #   - pi-host and the session outlive the app;
 #   - started again, the app opens that session and does not make another;
 #   - a crash is in the app's own log, and the next start knows of it.
 #
 # Usage: scripts/app-smoke.sh APP_PROGRAM FAKE_PI [SCREENSHOT.png]
+# FAKE_PI has `examples/say` of crates/session beside it, as cargo puts it.
 # Needs a screen (on Linux: run it under xvfb-run) and curl.
 set -eu
 APP=$1
 FAKE_PI=$2
 SHOT=${3:-}
-[ -x "$FAKE_PI" ] || { echo "there is no $FAKE_PI"; exit 1; }
+SAY="$(dirname "$FAKE_PI")/examples/say"
+for program in "$FAKE_PI" "$SAY"; do
+  [ -x "$program" ] || { echo "there is no $program"; exit 1; }
+done
 DIR=$(mktemp -d /tmp/pi-smoke-XXXXXX)
 DIR=$(cd "$DIR" && pwd -P)
+# Again and again, because the app also asks things that the recording has last.
+export FAKE_PI_LOOP=1
 export PI_DESKTOP_HOME="$DIR/home" PI_BIN="$FAKE_PI"
 mkdir "$DIR/project"
 PID=
@@ -63,6 +70,7 @@ wait_for "a session" one_session
 finds_pi() { curl -sS --unix-socket "$PI_DESKTOP_HOME/host.sock" http://pi-host/host/pi | grep -q '"ok":true'; }
 finds_pi || { echo "pi-host does not find Pi"; exit 1; }
 wait_for "the app to open it" connected 1
+"$SAY" "$PI_DESKTOP_HOME/host.sock" "Say hello" "running against a mock model"
 stop
 one_session || { echo "the session is gone with the app"; exit 1; }
 HOST=$(cat "$PI_DESKTOP_HOME/host.lock")

@@ -115,7 +115,7 @@ And one has a real launch agent of its own for a moment, to see that the host do
 
 `scripts/test-previous-host.sh` builds the pi-host of the release before, and has this version of the app use it while a session works, and replace it afterwards.
 
-`scripts/app-smoke.sh` starts the real app with Fake Pi, quits it and starts it again, and checks that its session and pi-host outlive it, and that a crash is noted. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
+`scripts/app-smoke.sh` starts the real app with Fake Pi, has a prompt answered, quits it and starts it again, and checks that its session and pi-host outlive it, and that a crash is noted. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 

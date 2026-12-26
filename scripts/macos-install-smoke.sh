@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs the app from its disk image as a user does, and starts it.
+# Installs the app from its disk image as a user does, starts it, and has a
+# chat in it.
 #
 # Usage: scripts/macos-install-smoke.sh DMG FAKE_PI SCREENSHOT.png
 set -eu
@@ -8,7 +9,7 @@ DMG=$1
 FAKE_PI=$(realpath "$2")
 APP="/Applications/Pi Desktop.app"
 [ ! -e "$APP" ] || { echo "$APP is there already"; exit 1; }
-chmod +x "$FAKE_PI"
+chmod +x "$FAKE_PI" "$(dirname "$FAKE_PI")/examples/say"
 
 MOUNT=$(mktemp -d)
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$DMG"
