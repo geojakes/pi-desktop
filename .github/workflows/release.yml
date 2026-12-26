@@ -48,7 +48,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Runs only the scripts of this repository and what macOS brings.
+  # Runs only the scripts of this repository and what macOS brings. What comes
+  # from the other machine is only signed: nothing in it is run, and nothing it
+  # says gets into the environment of a step.
   draft:
     name: Sign, notarize and make the draft
     needs: build
@@ -64,11 +66,20 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: not-signed
+          path: ${{ runner.temp }}/not-signed
       - name: Unpack the app
         run: |
+          set -eu
+          VERSION=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' crates/app/Cargo.toml)
+          [ -n "$VERSION" ] || { echo "::error::crates/app/Cargo.toml has no version"; exit 1; }
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/not-signed/unsigned.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          APP="$RUNNER_TEMP/unpacked/Pi Desktop.app"
+          [ -d "$APP" ] && [ ! -L "$APP" ] || { echo "::error::There is no app in the archive"; exit 1; }
+          [ "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION" ] ||
+            { echo "::error::The app has another version than crates/app/Cargo.toml"; exit 1; }
           mkdir -p target/macos
-          tar -xzf unsigned.tar.gz -C target/macos
-          VERSION=$(plutil -extract CFBundleShortVersionString raw "target/macos/Pi Desktop.app/Contents/Info.plist")
+          mv "$APP" target/macos/
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: Is this version new?
         env:
@@ -122,10 +133,11 @@ jobs:
         run: |
           DMG=$(./scripts/macos-dmg.sh)
           ./scripts/macos-notarize.sh "$DMG"
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
       - name: A Mac would open both
         run: |
           spctl --assess --type execute --verbose=2 "target/macos/Pi Desktop.app"
-          spctl --assess --type open --context context:primary-signature --verbose=2 target/macos/*.dmg
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
       - name: Forget the keys
         if: always()
         run: |
@@ -135,4 +147,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "v$VERSION" target/macos/*.dmg --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --generate-notes
+        run: gh release create "v$VERSION" "$DMG" --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --generate-notes
