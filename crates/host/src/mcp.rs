@@ -549,7 +549,7 @@ impl Pi {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        process::with_umask(&mut cmd, self.found.umask);
+        process::prepare(&mut cmd, self.found.umask);
         let busy = self.is_renewing();
         let (mut child, _listed) = process::start(&mut cmd, busy.clone())
             .map_err(|e| format!("Pi could not start: {e}"))?;

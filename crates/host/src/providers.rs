@@ -57,7 +57,7 @@ impl Providers {
         if let Some(tool) = &self.security_tool {
             cmd.env(SECURITY_TOOL, tool);
         }
-        process::with_umask(&mut cmd, pi.umask);
+        process::prepare(&mut cmd, pi.umask);
         Ok(cmd)
     }
 

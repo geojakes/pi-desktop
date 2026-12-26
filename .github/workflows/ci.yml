@@ -37,6 +37,7 @@ jobs:
       - name: Start the app
         run: |
           cargo build -p pi-desktop -p pi-host -p fake-pi
+          cargo build -p pi-session --example say
           xvfb-run -a -s "-screen 0 1000x800x24" ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi"
       - name: Update the app
         run: xvfb-run -a -s "-screen 0 1000x800x24" ./scripts/update-smoke.sh "$PWD/target/debug/fake-pi"
@@ -62,6 +63,7 @@ jobs:
       - name: Start the app
         run: |
           cargo build -p fake-pi
+          cargo build -p pi-session --example say
           ./scripts/app-smoke.sh "target/macos/Pi Desktop.app/Contents/MacOS/pi-desktop" "$PWD/target/debug/fake-pi" "$PWD/app-on-macos.png"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -92,7 +94,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fake-pi-macos
-          path: target/debug/fake-pi
+          path: |
+            target/debug/fake-pi
+            target/debug/examples/say
           if-no-files-found: error
 
   install-macos:
@@ -139,6 +143,7 @@ jobs:
       - name: Start the app
         run: |
           cargo build -p pi-desktop -p pi-host -p fake-pi
+          cargo build -p pi-session --example say
           ./scripts/app-smoke.sh target/debug/pi-desktop "$PWD/target/debug/fake-pi" "$PWD/app-on-intel.png"
       - uses: actions/upload-artifact@v4
         if: always()

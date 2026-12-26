@@ -95,6 +95,8 @@ pub type LaunchPi = Box<dyn Fn() -> Result<PiLaunch, String> + Send + Sync>;
 pub enum News<'a> {
     /// The status, and whether a dialog is open. One of them has changed.
     State(Status, bool),
+    /// A turn has ended. Comes before the status that follows from it.
+    TurnEnded { failed: bool },
     /// Pi began to work on this prompt.
     Prompt(&'a str),
     /// The session's name in Pi has changed.
@@ -248,6 +250,8 @@ struct State {
     pi: Option<RunningPi>,
     /// The first record of the turn Pi is running.
     turn_start: Option<u64>,
+    /// Pi's latest answer ends with an error. Pi may try again.
+    has_error: bool,
     compacting: bool,
     /// Commands that Pi has not answered yet, by host id.
     unanswered: HashMap<String, Unanswered>,
@@ -333,6 +337,7 @@ impl Session {
                 missed,
                 pi: None,
                 turn_start: None,
+                has_error: false,
                 compacting: false,
                 unanswered: HashMap::new(),
                 unanswered_message: None,
@@ -524,7 +529,9 @@ impl Session {
                 let reason = if st.stopping { "stopped" } else { "piExited" };
                 st.close_dialog(&id, reason, None);
             }
-            st.turn_start = None;
+            if st.turn_start.take().is_some() && !st.stopping {
+                st.tell(News::TurnEnded { failed: true });
+            }
             st.compacting = false;
             st.unanswered.clear();
             st.unanswered_message = None;
@@ -575,7 +582,7 @@ impl Session {
             cmd.env_clear()
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
-        process::with_umask(&mut cmd, launch.umask);
+        process::prepare(&mut cmd, launch.umask);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1320,6 +1327,10 @@ impl State {
         match kind.as_str() {
             "agent_start" if self.turn_start.is_none() => {
                 self.turn_start = Some(self.journal.last_seq() + 1);
+                self.has_error = false;
+            }
+            "message_end" if record["message"]["role"] == "assistant" => {
+                self.has_error = record["message"]["stopReason"] == "error";
             }
             "compaction_start" => self.compacting = true,
             "message_start" if record["message"]["role"] == "user" => {
@@ -1354,7 +1365,11 @@ impl State {
             }
             "message_update" | "tool_execution_update" => Change::Delta,
             "agent_settled" => match self.turn_start.take() {
-                Some(from) => Change::TurnSettled { from },
+                Some(from) => {
+                    let failed = self.has_error;
+                    self.tell(News::TurnEnded { failed });
+                    Change::TurnSettled { from }
+                }
                 None => Change::None,
             },
             _ => Change::None,

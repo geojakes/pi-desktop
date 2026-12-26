@@ -32,6 +32,7 @@ mod live;
 mod mcp;
 mod mentions;
 mod message;
+mod notices;
 mod providers;
 mod room;
 mod sent;
@@ -55,6 +56,7 @@ pub use mcp::{
 };
 pub use mentions::{Finder, Mention, mention};
 pub use message::{Message, Picture, When};
+pub use notices::{Notice, Notices, Wanted};
 pub use providers::{
     Confirmation, Effect, Intent, Note, Page, Providers, ProvidersClient, ProvidersUpdate, Purpose,
     Step, about_key, actions, attention, confirmation, describe, has_saved,

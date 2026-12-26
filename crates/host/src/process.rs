@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::libc;
+use nix::sys::resource::{Resource, getrlimit};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::stat::{Mode, umask};
 use nix::unistd::Pid;
@@ -146,15 +148,41 @@ static USERS_UMASK: OnceLock<Mode> = OnceLock::new();
 
 /// From now on, only this user can read the files that this process makes.
 /// What it starts for the user keeps the umask it would have had: see
-/// [`with_umask`].
+/// [`prepare`].
 pub fn make_private_files() {
     let old = umask(Mode::from_bits_truncate(0o077));
     let _ = USERS_UMASK.set(old);
 }
 
-/// Makes `cmd` run with this umask, or else with the one that this process
+/// More files than pi-host ever has open.
+const MOST_FILES: u64 = 10240;
+
+/// From now on, what this process starts inherits only its input and output.
+/// macOS can't make a pipe or a socket that is not inherited: it has to be
+/// marked just after, and a program that another thread starts in between
+/// gets it too. It would then hold it open for as long as it runs, and whoever
+/// waits for its end waits for ever.
+///
+/// Async-signal-safe, for use between fork and exec.
+pub fn keep_files() {
+    let most = getrlimit(Resource::RLIMIT_NOFILE).map_or(MOST_FILES, |(soft, _)| soft);
+    for file in 3..most.min(MOST_FILES) as i32 {
+        // SAFETY: this only marks a file. If there is none, it fails.
+        unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
+/// Prepares `cmd`, which may run for long: it inherits no files (see
+/// [`keep_files`]), and gets this umask, or else the one that this process
 /// was started with.
-pub fn with_umask(cmd: &mut Command, mode: Option<Mode>) {
+pub fn prepare(cmd: &mut Command, mode: Option<Mode>) {
+    // SAFETY: keep_files is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            keep_files();
+            Ok(())
+        });
+    }
     if let Some(mode) = mode.or(USERS_UMASK.get().copied()) {
         // SAFETY: umask is async-signal-safe.
         unsafe {
@@ -263,7 +291,7 @@ pub fn run_until(
             Ok(())
         });
     }
-    with_umask(cmd, None);
+    prepare(cmd, None);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let (mut child, listed) = start(cmd, busy.clone()).map_err(|e| format!("{name}: {e}"))?;
     let pid = Pid::from_raw(child.id() as i32);
@@ -335,7 +363,9 @@ mod tests {
 
     #[test]
     fn a_process_that_has_exited_has_no_start_time() {
-        let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+        let mut cmd = Command::new("sleep");
+        prepare(&mut cmd, None);
+        let mut child = cmd.arg("600").spawn().unwrap();
         let pid = Pid::from_raw(child.id() as i32);
         let running = mark(pid);
         assert!(running.len() > pid.to_string().len() + 10, "{running:?}");
@@ -362,8 +392,9 @@ mod tests {
         assert!(ended.is_err() && begun.elapsed() >= Duration::from_secs(1));
 
         // It begins in the moment before it is held still.
-        let mut child = Command::new("sleep").arg("60").process_group(0).spawn();
-        let child = child.as_mut().unwrap();
+        let mut cmd = Command::new("sleep");
+        prepare(&mut cmd, None);
+        let child = &mut cmd.arg("60").process_group(0).spawn().unwrap();
         let pid = Pid::from_raw(child.id() as i32);
         let looks = AtomicUsize::new(0);
         assert!(!kill_unless(pid, &|| looks.fetch_add(1, Ordering::SeqCst) == 1));
@@ -392,5 +423,36 @@ mod tests {
         let slow = run(Command::new("sleep").arg("60"), Duration::from_millis(200));
         assert!(slow.is_err());
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// True once `reader` has nothing more to come, so nobody holds the
+    /// other end.
+    fn ends(mut reader: io::PipeReader) -> bool {
+        let (send, end) = mpsc::channel();
+        thread::spawn(move || send.send(reader.read(&mut [0])));
+        matches!(end.recv_timeout(Duration::from_secs(5)), Ok(Ok(0)))
+    }
+
+    #[test]
+    fn what_is_started_inherits_no_other_files() {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = io::pipe().unwrap();
+        let mut cmd = Command::new("sleep");
+        let raw = writer.as_raw_fd();
+        // What macOS does to a pipe that another thread is making just now.
+        // SAFETY: fcntl is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::fcntl(raw, libc::F_SETFD, 0);
+                Ok(())
+            });
+        }
+        prepare(&mut cmd, None);
+        let mut child = cmd.arg("60").spawn().unwrap();
+        drop((writer, cmd));
+        let ended = ends(reader);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ended, "the program holds a pipe of ours open");
     }
 }

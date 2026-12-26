@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use host_conformance::{scratch_dir, write_program};
 use pi_session::{
     ApiFailure, AssistantBlock, Chat, Connection, Controls, Host, Left, ListClient, ListUpdate,
-    Message, Picture, Reply, Room, SessionClient, Starter, ToolStatus, TranscriptItem, Update,
-    When,
+    Message, Notice, Notices, Picture, Reply, Room, SessionClient, Starter, ToolStatus,
+    TranscriptItem, Update, When,
 };
 use pi_session_protocol::{
     ChangeSession, ChangesSince, CreateSession, SessionInfo, SessionList, Status,
@@ -1319,6 +1319,34 @@ fn two_apps_starting_together_get_one_host() {
     assert_eq!(mode(&desk.starter.home.join("host.db")), 0o600);
 }
 
+/// The app waits for the output of `pi-host start` to end. On macOS, that
+/// program can get a pipe that another thread of the app is making, and the
+/// host that it leaves must not keep it.
+#[test]
+fn the_host_keeps_no_pipe_of_the_app_open() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let desk = Desk::new(&[]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let raw = writer.as_raw_fd();
+    let mut cmd = Command::new(&desk.starter.pi_host);
+    cmd.arg("start").arg("--home").arg(&desk.starter.home);
+    cmd.arg("--").args(&desk.starter.serve_args);
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            nix::libc::fcntl(raw, nix::libc::F_SETFD, 0);
+            Ok(())
+        });
+    }
+    assert!(cmd.status().unwrap().success());
+    drop(writer);
+    let (send, end) = channel();
+    std::thread::spawn(move || send.send(reader.read(&mut [0]).unwrap()));
+    assert_eq!(end.recv_timeout(PATIENCE), Ok(0), "the host holds it open");
+}
+
 /// launchd runs the host, and starts it again after a crash.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1466,7 +1494,7 @@ fn rename(title: &str) -> ChangeSession {
 fn list_until(
     lists: &Receiver<ListUpdate>,
     what: &str,
-    done: impl Fn(&SessionList) -> bool,
+    mut done: impl FnMut(&SessionList) -> bool,
 ) -> SessionList {
     let deadline = Instant::now() + PATIENCE;
     loop {
@@ -1477,6 +1505,61 @@ fn list_until(
             Err(_) => panic!("timed out waiting: {what}"),
         }
     }
+}
+
+/// With the lists that the host really sends, for a user who looks at another
+/// app. Lists are a second apart, so the turns take longer than that.
+#[test]
+fn work_is_done_only_if_nothing_cut_it_short() {
+    let desk = Desk::new(&[("good", "tool-call 10"), ("bad", "error 15")]);
+    let host = desk.host();
+    let (tx, lists) = channel();
+    let _list = ListClient::connect(host.clone(), move |u| drop(tx.send(u)));
+    let good = desk.create(&host, "good");
+    let bad = desk.create(&host, "bad");
+    let mut notices = Notices::new(&desk.dir);
+    let mut told = |session: &SessionInfo| {
+        let mut said = None;
+        list_until(&lists, "a notice", |list| {
+            for notice in notices.look(list, false) {
+                if let Notice::Show { session, text, .. } = notice {
+                    assert!(said.replace((session, text)).is_none(), "only one");
+                }
+            }
+            said.is_some()
+        });
+        let (about, text) = said.unwrap();
+        assert_eq!(about, session.id.to_string());
+        text
+    };
+    let begin = |session: &SessionInfo| {
+        let mut w = Window::open(&desk.host(), session);
+        w.until("loaded", |c| c.loaded);
+        w.prompt("Go");
+        w.until("work", |c| c.status == Status::Working);
+        w
+    };
+    let (done, cut_short) = ("Pi is done.", "Pi stopped before it was done.");
+
+    let w = begin(&good);
+    assert_eq!(told(&good), done);
+    drop(w);
+    // Such as a key that the provider refuses.
+    let w = begin(&bad);
+    assert_eq!(told(&bad), cut_short);
+    drop(w);
+    let w = begin(&good);
+    kill("-KILL", &desk.pi_pid("good", desk.pis("good").len() - 1));
+    assert_eq!(told(&good), cut_short);
+    drop(w);
+    let w = begin(&good);
+    assert_eq!(told(&good), done);
+    drop(w);
+    let w = begin(&good);
+    desk.kill_host();
+    let _host = desk.host();
+    assert_eq!(told(&good), cut_short);
+    drop(w);
 }
 
 #[test]

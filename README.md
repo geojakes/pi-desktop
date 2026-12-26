@@ -20,7 +20,9 @@ It is made by its own authors, not by those of Pi. **There is no release yet**: 
 
 **What it does:** many sessions side by side, listed by folder. Messages while Pi works, pictures, slash commands, and file names after `@`. The changes of each step, and under "Changes" all that is different in the folder since the session started. "Fork" makes a new session that goes on from an earlier message or from the end; the files stay as they are. If an extension asks something while nobody is there, it is declined after 30 minutes. "MCP servers" gives Pi more tools.
 
-**Updates:** the app looks for a new version when it starts, and then once a day, or again after an hour if that fails. It says so in the window, and installs nothing before you agree. Restarting the app for an update does not stop your sessions. "Settings…" turns the looking off, and "Check for Updates…" does it at once.
+**Notifications:** while Pi Desktop is open and another app is in front, macOS tells you when Pi has a question, is done, or stopped before it was done. A click opens the session. They show the title of the session, and nothing else that was written. Each kind can be turned off under "Settings…". macOS asks for its permission when the first one comes.
+
+**Updates:** the app looks for a new version when it starts, and then once a day, or again after an hour if that fails. It says so in the window, and installs nothing before you agree. Restarting the app for an update does not stop your sessions. "Settings…" turns this off, and "Check for Updates…" does it at once.
 
 **What is stored where**
 

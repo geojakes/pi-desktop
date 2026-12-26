@@ -171,6 +171,9 @@ impl Manager {
             self.find_first_prompts()?;
         }
         for s in self.index.sessions()? {
+            if s.status == Status::Working {
+                self.index.turn_ended(&s.id, true);
+            }
             if s.needs_input || !matches!(s.status, Status::Stopped | Status::Failed) {
                 let manager = self.clone();
                 thread::spawn(move || manager.open(&s.id));
@@ -466,6 +469,10 @@ impl Manager {
                     Box::new(move |news| {
                         let saved = match news {
                             News::State(status, asks) => index.set_state(&id, status, asks),
+                            News::TurnEnded { failed } => {
+                                index.turn_ended(&id, failed);
+                                Ok(())
+                            }
                             News::Prompt(text) => index.prompted(&id, text),
                             News::Name(name) => index.named_in_pi(&id, name),
                             News::Provider(provider) => index.set_provider(&id, provider),
