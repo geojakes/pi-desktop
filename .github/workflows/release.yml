@@ -7,6 +7,11 @@
 #   APPLE_CERTIFICATE_PASSWORD  of that file
 #   APPLE_API_KEY_P8            App Store Connect API key
 #   APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
+#
+# Before the secrets are added, that environment has to allow the branch main
+# only, and to need the approval of the owner. Whoever can push a branch can
+# change this file there, so nothing in it protects the secrets. GitHub makes
+# an environment without any such rule when a workflow first names it.
 name: Release draft
 
 on:
@@ -17,20 +22,63 @@ permissions: {}
 concurrency: release
 
 jobs:
+  # The code of all dependencies runs here, so this machine gets no secret.
   build:
-    name: Build, sign and notarize
+    name: Build
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: ./scripts/macos-app.sh
+      # An archive keeps what may be run. Anybody who is signed in to GitHub
+      # can download it, so nothing with the certificate's signature may be in
+      # an artifact.
+      - run: tar -czf unsigned.tar.gz -C target/macos "Pi Desktop.app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: not-signed
+          path: unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only the scripts of this repository and what macOS brings.
+  draft:
+    name: Sign, notarize and make the draft
+    needs: build
     if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     environment: release
     permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.dmg.outputs.version }}
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: not-signed
+      - name: Unpack the app
+        run: |
+          mkdir -p target/macos
+          tar -xzf unsigned.tar.gz -C target/macos
+          VERSION=$(plutil -extract CFBundleShortVersionString raw "target/macos/Pi Desktop.app/Contents/Info.plist")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Is this version new?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "::error::There is a release v$VERSION already. Raise the version in crates/app/Cargo.toml."
+            exit 1
+          fi
       - name: The certificate and the notary key
         env:
           P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -44,18 +92,22 @@ jobs:
             [ -n "$(printenv $name)" ] || { echo "::error::The secret for $name is missing"; exit 1; }
           done
           umask 077
-          printf %s "$P12" | base64 -D > "$RUNNER_TEMP/certificate.p12"
-          printf '%s\n' "$P8" > "$RUNNER_TEMP/notary.p8"
           KEYCHAIN="$RUNNER_TEMP/release.keychain-db"
           KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          printf %s "$P12" | base64 -D > "$RUNNER_TEMP/certificate.p12"
           security import "$RUNNER_TEMP/certificate.p12" -P "$PASSWORD" -f pkcs12 -k "$KEYCHAIN" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p')
           [ -n "$IDENTITY" ] || { echo "::error::The certificate is not a Developer ID Application one"; exit 1; }
+          # It has the name of the account's owner.
+          echo "::add-mask::$IDENTITY"
+          printf '%s\n' "$P8" > "$RUNNER_TEMP/notary.p8"
           {
             echo "SIGN_IDENTITY=$IDENTITY"
             echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8"
@@ -64,14 +116,12 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: The app
         run: |
-          ./scripts/macos-app.sh
+          ./scripts/macos-sign.sh
           ./scripts/macos-notarize.sh "target/macos/Pi Desktop.app"
       - name: The disk image
-        id: dmg
         run: |
           DMG=$(./scripts/macos-dmg.sh)
           ./scripts/macos-notarize.sh "$DMG"
-          echo "version=$(plutil -extract CFBundleShortVersionString raw "target/macos/Pi Desktop.app/Contents/Info.plist")" >> "$GITHUB_OUTPUT"
       - name: A Mac would open both
         run: |
           spctl --assess --type execute --verbose=2 "target/macos/Pi Desktop.app"
@@ -81,31 +131,8 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
           rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release
-          path: target/macos/*.dmg
-          if-no-files-found: error
-
-  draft:
-    name: Draft of the release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release
-          path: release
       - name: Make the draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          if gh release view "v$VERSION" > /dev/null 2>&1; then
-            echo "::error::There is a release v$VERSION already. Raise the version in crates/app/Cargo.toml."
-            exit 1
-          fi
-          gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --generate-notes
+        run: gh release create "v$VERSION" target/macos/*.dmg --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --generate-notes

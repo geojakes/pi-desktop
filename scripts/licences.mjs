@@ -70,11 +70,14 @@ function standardText(p) {
 
 const byText = new Map();
 const add = (text, name) => byText.set(text, [...(byText.get(text) ?? []), name]);
+/** Where the source is, which the MPL asks for. */
+const source = (p) =>
+  p.source.startsWith("registry+") ? `https://crates.io/crates/${p.name}/${p.version}` : p.source.replace(/^git\+/, "");
 const list = [...parts].map((id) => packages.get(id)).filter((p) => p.source);
 list.sort((a, b) => a.name.localeCompare(b.name));
 for (const p of list) {
   const found = texts(p);
-  for (const text of found.length ? found : [standardText(p)]) add(text, `${p.name} ${p.version}`);
+  for (const text of found.length ? found : [standardText(p)]) add(text, `${p.name} ${p.version}, ${source(p)}`);
 }
 add(apache, "the Rust standard library");
 

@@ -30,7 +30,7 @@ It is made by its own authors, not by those of Pi. **There is no release yet**: 
 
 Nothing is sent to the makers of the app. What you write goes to the model provider that you chose.
 
-**Remove it:** drag the app to the Trash. Its background process ends within two minutes, once no session works, and does not come back. Pi in the terminal keeps working, also with the keys from the Keychain. To delete your sessions too, delete the first folder in the table.
+**Remove it:** drag the app to the Trash. Its background process ends within two minutes, once no session works, and does not come back. Pi in the terminal keeps working, also with the keys from the Keychain. To delete your sessions too, delete the first folder in the table. The keys are named "Pi Desktop" in the Keychain. Pi in the terminal reads them there, so delete them only if you don't use it with these keys any more. It is easiest before you remove the app: sign out under "Model providers", and remove the servers that have a key under "MCP servers".
 
 **If something is wrong:** Help > Copy Diagnostics puts versions and recent errors on the clipboard, without keys, prompts, replies or file contents. Help > Report a Problem opens the [issues](https://github.com/geojakes/pi-desktop/issues).
 
@@ -68,7 +68,7 @@ No test calls a real model or a real cloud. On Linux, building the app needs `li
 
 `./scripts/macos-app.sh` and `./scripts/macos-dmg.sh` make the app and its disk image. CI does so for every pull request, signed ad hoc, and installs the image on macOS 15, the oldest that the app runs on.
 
-The workflow "Release draft" signs and notarizes them, and puts them in a draft of a release. It runs only when started by hand on `main`, and stops without the certificate and the notary key; `.github/workflows/release.yml` names the secrets. A draft is not public. Somebody has to publish it by hand.
+The workflow "Release draft" signs and notarizes them, and puts them in a draft of a release. It runs only when started by hand on `main`, and stops without the certificate and the notary key; `.github/workflows/release.yml` names the secrets, and the rules that their environment needs first. The code of the dependencies runs on another machine than the one that gets the keys. A draft is not public. Somebody has to publish it by hand.
 
 ## pi-host
 

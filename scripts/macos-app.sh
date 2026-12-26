@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds "Pi Desktop.app" in target/macos/, for Apple silicon.
 #
-# SIGN_IDENTITY names the certificate to sign with. Without it the app is
-# signed ad hoc, and not notarized: see TESTING.md for how to open it.
+# It is signed ad hoc, and not notarized: see TESTING.md for how to open it.
+# release.yml signs it again, on another machine.
 set -eu
 cd "$(dirname "$0")/.."
 # The oldest macOS that CI tests the app on.
@@ -39,19 +39,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-if command -v codesign >/dev/null; then
-  sign() {
-    if [ -n "${SIGN_IDENTITY:-}" ]; then
-      # What notarization asks for.
-      codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$@"
-    else
-      codesign --force --sign - "$@"
-    fi
-  }
-  # From the inside out: the app's signature covers pi-host.
-  sign --identifier dev.pi-desktop.host "$APP/Contents/MacOS/pi-host"
-  sign "$APP"
-else
-  echo "codesign not available; the app is unsigned"
-fi
+./scripts/macos-sign.sh
 echo "Built $APP"
