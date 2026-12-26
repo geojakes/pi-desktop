@@ -18,6 +18,12 @@ PID=
 
 finish() {
   status=$?
+  # Where a Mac app hangs that says nothing.
+  if [ $status -ne 0 ] && [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && [ "$(uname)" = Darwin ]; then
+    [ -z "$SHOT" ] || screencapture -x "$SHOT" || true
+    sample "$PID" 3 -file "$DIR/sample.txt" >/dev/null 2>&1 || true
+    echo "--- what the app is doing"; head -n 400 "$DIR/sample.txt" || true
+  fi
   [ -z "$PID" ] || kill "$PID" 2>/dev/null || true
   [ ! -f "$PI_DESKTOP_HOME/host.lock" ] || kill "$(cat "$PI_DESKTOP_HOME/host.lock")" || true
   if [ $status -ne 0 ]; then
