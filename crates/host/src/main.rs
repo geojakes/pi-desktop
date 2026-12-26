@@ -98,6 +98,9 @@ check: prints, as JSON, which Pi would run and whether it is supported.";
     }
 
     pub fn main() {
+        // The app may have given it a pipe by mistake, and the host that
+        // `start` leaves in the background must not hold that open.
+        process::keep_files();
         pi_session_wire::panics::log("pi-host", |_| {});
         let mut args = std::env::args().skip(1);
         match args.next().as_deref() {

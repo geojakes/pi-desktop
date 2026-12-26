@@ -582,7 +582,7 @@ impl Session {
             cmd.env_clear()
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
-        process::with_umask(&mut cmd, launch.umask);
+        process::prepare(&mut cmd, launch.umask);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
