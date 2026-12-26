@@ -238,6 +238,8 @@ fn a_fork_can_be_forked_before_pi_has_its_conversation() {
     assert!(dir(&desk, &made.id).join("fork.jsonl").exists());
     let mut new = Talk::open(&host, &made.id);
     new.says("recite", "You said: one, two, three, recite.");
+    let kept = std::fs::read(file.with_extension("damaged")).unwrap();
+    assert_eq!(kept, text[..half]);
 }
 
 #[test]

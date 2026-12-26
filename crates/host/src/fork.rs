@@ -122,7 +122,9 @@ pub fn pi_args(session_dir: &Path, pi_session: &str) -> Result<Vec<String>, Stri
         let open = |path: &Path| File::open(path).map_err(|e| e.to_string());
         let short = is_cut_short(open(file)?, open(&seed)?);
         if short.map_err(|e| e.to_string())? {
-            std::fs::remove_file(file).map_err(|e| e.to_string())?;
+            // Kept, under a name that Pi does not look for.
+            let aside = file.with_extension("damaged");
+            std::fs::rename(file, aside).map_err(|e| e.to_string())?;
             own = None;
         }
     }
