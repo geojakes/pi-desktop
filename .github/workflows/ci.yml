@@ -62,6 +62,31 @@ jobs:
           name: pi-desktop-macos
           path: target/macos/pi-desktop-macos.zip
 
+  # macOS itself is the same on both kinds of Mac, and GitHub often has only
+  # these free. What is left for the job above is the start of the app.
+  rust-macos-intel:
+    name: Rust (macOS on Intel)
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Real Pi, for the tests of the model providers
+        run: cd protocol/recorder && npm ci
+      - run: cargo test --workspace
+      - name: A key in the real Keychain
+        run: cargo test -p pi-host --test providers -- --ignored
+      - name: Build Pi Desktop.app for Apple silicon, as build.yml does
+        run: |
+          rustup target add aarch64-apple-darwin
+          ./scripts/macos-app.sh
+          codesign --verify --deep --strict "target/macos/Pi Desktop.app"
+          for program in pi-desktop pi-host; do
+            [ "$(lipo -archs "target/macos/Pi Desktop.app/Contents/MacOS/$program")" = arm64 ]
+          done
+
   typescript:
     name: TypeScript protocol types
     runs-on: ubuntu-latest

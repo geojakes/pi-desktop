@@ -14,7 +14,9 @@ cargo build --release -p pi-desktop -p pi-host
 ./target/release/pi-desktop ~/some/project
 ```
 
-**Or build the app bundle:** `./scripts/macos-app.sh` makes `target/macos/Pi Desktop.app`. Every CI run on a pull request also uploads it as the `pi-desktop-macos` artifact (a zip). The app is signed ad hoc, not notarized, so macOS blocks it the first time. Open it once, then go to **System Settings > Privacy & Security** and choose **Open Anyway**.
+**Or have GitHub build it from `main`:** open [Build the Mac app](https://github.com/geojakes/pi-desktop/actions/workflows/build.yml), choose **Run workflow**, and wait for the run to end. The app is then on the page of the run, under Artifacts, as `pi-desktop-macos`. You have to be signed in to GitHub. macOS blocks it the first time, as said below.
+
+**Or build the app bundle yourself:** `./scripts/macos-app.sh` makes `target/macos/Pi Desktop.app`. Every CI run on a pull request also uploads it as the `pi-desktop-macos` artifact (a zip). The app is signed ad hoc, not notarized, so macOS blocks it the first time. Open it once, then go to **System Settings > Privacy & Security** and choose **Open Anyway**.
 
 With a folder, the app opens the latest session in it, or makes one. Without, it opens the latest session of all, or asks for a folder.
 

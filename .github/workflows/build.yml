@@ -1,0 +1,35 @@
+# Builds the app from main when somebody wants it: Actions > Build the Mac app
+# > Run workflow. The app is at the end of the run's page, under Artifacts.
+#
+# It is signed ad hoc, not with an Apple account, and not notarized. Nothing is
+# published.
+name: Build the Mac app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Unsigned app from main
+    if: github.ref == 'refs/heads/main'
+    # An Intel Mac, which can build for Apple silicon. GitHub has had none with
+    # Apple silicon free for hours at a time.
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add aarch64-apple-darwin
+      - name: Build Pi Desktop.app
+        run: ./scripts/macos-app.sh
+      - name: Zip the app
+        run: |
+          codesign --verify --deep --strict "target/macos/Pi Desktop.app"
+          ditto -c -k --keepParent "target/macos/Pi Desktop.app" target/macos/pi-desktop-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-desktop-macos
+          path: target/macos/pi-desktop-macos.zip
+          if-no-files-found: error
