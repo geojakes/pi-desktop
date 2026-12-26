@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -50,19 +53,46 @@ jobs:
       - name: Build Pi Desktop.app
         run: ./scripts/macos-app.sh
       - name: Start the app
-        run: ./scripts/app-smoke.sh "target/macos/Pi Desktop.app/Contents/MacOS/pi-desktop" "$PWD/target/debug/fake-pi" "$PWD/app-on-macos.png"
+        run: |
+          cargo build -p fake-pi
+          ./scripts/app-smoke.sh "target/macos/Pi Desktop.app/Contents/MacOS/pi-desktop" "$PWD/target/debug/fake-pi" "$PWD/app-on-macos.png"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: app-on-macos
           path: app-on-macos.png
           if-no-files-found: ignore
-      - name: Zip the app
-        run: cd target/macos && ditto -c -k --keepParent "Pi Desktop.app" pi-desktop-macos.zip
+      - name: Put the app in a disk image
+        run: ./scripts/macos-dmg.sh
       - uses: actions/upload-artifact@v4
         with:
           name: pi-desktop-macos
-          path: target/macos/pi-desktop-macos.zip
+          path: target/macos/*.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fake-pi-macos
+          path: target/debug/fake-pi
+          if-no-files-found: error
+
+  install-macos:
+    name: Install on the oldest macOS
+    needs: rust-macos
+    # The LSMinimumSystemVersion of the app.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Install the app from the disk image and start it
+        run: ./scripts/macos-install-smoke.sh built/pi-desktop-macos/*.dmg built/fake-pi-macos/fake-pi "$PWD/installed.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-installed
+          path: installed.png
+          if-no-files-found: ignore
 
   # macOS itself is the same on both kinds of Mac, and GitHub often has only
   # these free. The job above starts the app as it is on Apple silicon.
@@ -109,6 +139,7 @@ jobs:
           for program in pi-desktop pi-host; do
             [ "$(lipo -archs "target/macos/Pi Desktop.app/Contents/MacOS/$program")" = arm64 ]
           done
+          ./scripts/macos-dmg.sh
 
   typescript:
     name: TypeScript protocol types

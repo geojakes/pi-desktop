@@ -24,12 +24,12 @@ jobs:
       - run: rustup target add aarch64-apple-darwin
       - name: Build Pi Desktop.app
         run: ./scripts/macos-app.sh
-      - name: Zip the app
+      - name: Put the app in a disk image
         run: |
           codesign --verify --deep --strict "target/macos/Pi Desktop.app"
-          ditto -c -k --keepParent "target/macos/Pi Desktop.app" target/macos/pi-desktop-macos.zip
+          ./scripts/macos-dmg.sh
       - uses: actions/upload-artifact@v4
         with:
           name: pi-desktop-macos
-          path: target/macos/pi-desktop-macos.zip
+          path: target/macos/*.dmg
           if-no-files-found: error

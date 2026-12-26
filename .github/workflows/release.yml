@@ -1,0 +1,150 @@
+# Makes a signed and notarized release, as a draft that only the people of this
+# repository see. It becomes public when somebody publishes the draft by hand.
+#
+# Runs only when started by hand, on main, and stops if the certificate or the
+# notary key is missing. These are secrets of the environment "release":
+#   APPLE_CERTIFICATE_P12       "Developer ID Application", with its key, base64
+#   APPLE_CERTIFICATE_PASSWORD  of that file
+#   APPLE_API_KEY_P8            App Store Connect API key
+#   APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
+#
+# Before the secrets are added, that environment has to allow the branch main
+# only, and to need the approval of the owner. Whoever can push a branch can
+# change this file there, so nothing in it protects the secrets. GitHub makes
+# an environment without any such rule when a workflow first names it.
+name: Release draft
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: release
+
+jobs:
+  # The code of all dependencies runs here, so this machine gets no secret.
+  build:
+    name: Build
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: ./scripts/macos-app.sh
+      # An archive keeps what may be run. Anybody who is signed in to GitHub
+      # can download it, so nothing with the certificate's signature may be in
+      # an artifact.
+      - run: tar -czf unsigned.tar.gz -C target/macos "Pi Desktop.app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: not-signed
+          path: unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only the scripts of this repository and what macOS brings. What comes
+  # from the other machine is only signed: nothing in it is run, and nothing it
+  # says gets into the environment of a step.
+  draft:
+    name: Sign, notarize and make the draft
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: not-signed
+          path: ${{ runner.temp }}/not-signed
+      - name: Unpack the app
+        run: |
+          set -eu
+          VERSION=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' crates/app/Cargo.toml)
+          [ -n "$VERSION" ] || { echo "::error::crates/app/Cargo.toml has no version"; exit 1; }
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/not-signed/unsigned.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          APP="$RUNNER_TEMP/unpacked/Pi Desktop.app"
+          [ -d "$APP" ] && [ ! -L "$APP" ] || { echo "::error::There is no app in the archive"; exit 1; }
+          [ "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION" ] ||
+            { echo "::error::The app has another version than crates/app/Cargo.toml"; exit 1; }
+          mkdir -p target/macos
+          mv "$APP" target/macos/
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Is this version new?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "::error::There is a release v$VERSION already. Raise the version in crates/app/Cargo.toml."
+            exit 1
+          fi
+      - name: The certificate and the notary key
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -eu
+          for name in P12 PASSWORD P8 KEY_ID ISSUER; do
+            [ -n "$(printenv $name)" ] || { echo "::error::The secret for $name is missing"; exit 1; }
+          done
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/release.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          printf %s "$P12" | base64 -D > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$PASSWORD" -f pkcs12 -k "$KEYCHAIN" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p')
+          [ -n "$IDENTITY" ] || { echo "::error::The certificate is not a Developer ID Application one"; exit 1; }
+          # It has the name of the account's owner.
+          echo "::add-mask::$IDENTITY"
+          printf '%s\n' "$P8" > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "SIGN_IDENTITY=$IDENTITY"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY_ID=$KEY_ID"
+            echo "NOTARY_ISSUER=$ISSUER"
+          } >> "$GITHUB_ENV"
+      - name: The app
+        run: |
+          ./scripts/macos-sign.sh
+          ./scripts/macos-notarize.sh "target/macos/Pi Desktop.app"
+      - name: The disk image
+        run: |
+          DMG=$(./scripts/macos-dmg.sh)
+          ./scripts/macos-notarize.sh "$DMG"
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
+      - name: A Mac would open both
+        run: |
+          spctl --assess --type execute --verbose=2 "target/macos/Pi Desktop.app"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+      - name: Forget the keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "v$VERSION" "$DMG" --draft --target "$GITHUB_SHA" --title "Pi Desktop $VERSION" --generate-notes

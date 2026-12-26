@@ -11,6 +11,7 @@ set -eu
 APP=$1
 FAKE_PI=$2
 SHOT=${3:-}
+[ -x "$FAKE_PI" ] || { echo "there is no $FAKE_PI"; exit 1; }
 DIR=$(mktemp -d /tmp/pi-smoke-XXXXXX)
 DIR=$(cd "$DIR" && pwd -P)
 export PI_DESKTOP_HOME="$DIR/home" PI_BIN="$FAKE_PI"
@@ -59,6 +60,8 @@ stop() { kill "$PID"; wait "$PID" 2>/dev/null || true; }
 
 start "$DIR/project"
 wait_for "a session" one_session
+finds_pi() { curl -sS --unix-socket "$PI_DESKTOP_HOME/host.sock" http://pi-host/host/pi | grep -q '"ok":true'; }
+finds_pi || { echo "pi-host does not find Pi"; exit 1; }
 wait_for "the app to open it" connected 1
 stop
 one_session || { echo "the session is gone with the app"; exit 1; }
