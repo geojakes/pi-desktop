@@ -1,0 +1,14 @@
+name: Probe (temporary)
+on:
+  push:
+    branches: [claude/project-thread-2aciyh]
+permissions:
+  contents: read
+jobs:
+  leak:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --edition 2024 -O -o /tmp/leak .github/probe/leak.rs
+      - run: /tmp/leak
