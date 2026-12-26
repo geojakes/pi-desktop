@@ -19,7 +19,7 @@ mod feed;
 mod settings;
 mod updates;
 
-pub use bundle::{Place, Staged, applications, bundle_of, copy_app, place};
+pub use bundle::{Place, Staged, There, applications, bundle_of, copy_app, place, there};
 pub use feed::{Archive, Feed, Release, check, download, make_key, open, sign};
 pub use settings::Settings;
 pub use updates::{Check, Download, Installation, Notice, Updates};

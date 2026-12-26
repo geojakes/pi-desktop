@@ -1,7 +1,7 @@
 //! New versions of the app: the notice in the window, and what its buttons do.
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -9,7 +9,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::*;
 use pi_session_protocol::Status;
-use pi_update::{Feed, Installation, Notice, Place, Updates, applications, bundle_of};
+use pi_update::{Feed, Installation, Notice, Place, There, Updates, applications, bundle_of};
+use semver::Version;
 
 use crate::view::{AppView, system_version};
 
@@ -24,27 +25,50 @@ const AGREE: &str = "PI_DESKTOP_AGREE_TO_UPDATES";
 
 pub struct UpdatesView {
     pub updates: Rc<RefCell<Updates>>,
-    /// Why the app should move to Applications, if the user is to be asked.
-    offer: Option<Place>,
+    /// What to tell the user about where the app is, if anything.
+    offer: Option<Offer>,
     moving: bool,
     agrees: bool,
+}
+
+/// The app should be in Applications.
+#[derive(PartialEq)]
+struct Offer {
+    why: Place,
+    to: PathBuf,
+    there: There,
+}
+
+impl Offer {
+    fn new(app: &Path, why: Place) -> Option<Self> {
+        let to = applications().join(app.file_name()?);
+        let there = pi_update::there(app, &this_version(), &to);
+        Some(Self { why, to, there })
+    }
+}
+
+fn this_version() -> Version {
+    env!("CARGO_PKG_VERSION").parse().expect("a version")
 }
 
 impl UpdatesView {
     pub fn new(home: &Path) -> Self {
         let program = std::env::current_exe().unwrap_or_default();
         let app = bundle_of(&program);
-        let place = app.as_deref().map(pi_update::place);
+        let offer = app.as_deref().and_then(|app| {
+            let why = Some(pi_update::place(app)).filter(|p| *p == Place::NotInstalled)?;
+            Offer::new(app, why)
+        });
         let updates = Updates::new(Installation {
             feed: Feed::of_this_build(),
-            version: env!("CARGO_PKG_VERSION").parse().expect("a version"),
+            version: this_version(),
             system: system_version(),
             app,
             home: home.to_owned(),
         });
         Self {
             updates: Rc::new(RefCell::new(updates)),
-            offer: place.filter(|place| *place == Place::NotInstalled),
+            offer,
             moving: false,
             agrees: std::env::var_os(AGREE).is_some(),
         }
@@ -113,15 +137,13 @@ impl AppView {
     }
 
     fn download_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let place = self
-            .updates
-            .updates
-            .borrow()
-            .app()
-            .map(|app| pi_update::place(app));
-        if let Some(place) = place.filter(|place| *place != Place::Fine) {
-            self.updates.offer = Some(place);
-            return cx.notify();
+        let app = self.updates.updates.borrow().app().cloned();
+        if let Some(app) = app {
+            let place = pi_update::place(&app);
+            if place != Place::Fine {
+                self.updates.offer = Offer::new(&app, place);
+                return cx.notify();
+            }
         }
         let download = self.updates.updates.borrow_mut().download();
         if let Some(download) = download {
@@ -153,13 +175,19 @@ impl AppView {
 
     fn move_to_applications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let app = self.updates.updates.borrow().app().cloned();
-        let Some((app, name)) = app.and_then(|app| {
-            let name = app.file_name()?.to_owned();
-            Some((app, name))
-        }) else {
+        let (Some(app), Some(offer)) = (app, &self.updates.offer) else {
             return;
         };
-        let to = applications().join(name);
+        // Something else may be there since the user was asked.
+        let now = Offer::new(&app, offer.why);
+        if now.as_ref() != Some(offer) {
+            self.updates.offer = now;
+            return cx.notify();
+        }
+        let to = offer.to.clone();
+        if let There::Newer(_) = offer.there {
+            return restart(&to, cx);
+        }
         self.updates.moving = true;
         let there = to.clone();
         self.in_background(
@@ -188,8 +216,8 @@ impl AppView {
     }
 
     pub fn update_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.updates.offer.is_some() {
-            return Some(self.move_banner(cx));
+        if let Some(offer) = &self.updates.offer {
+            return Some(self.move_banner(offer, cx));
         }
         let updates = self.updates.updates.borrow();
         let update = |label: &'static str, cx: &mut Context<Self>| {
@@ -258,7 +286,7 @@ impl AppView {
                     ""
                 };
                 row.child(text(format!(
-                    "Pi Desktop {version} is ready. Restart Pi Desktop to finish.{go_on}"
+                    "Pi Desktop {version} is ready. Restart Pi Desktop to finish, or it is installed when you quit.{go_on}"
                 )))
                 .child(
                     Button::new("restart")
@@ -272,35 +300,49 @@ impl AppView {
         Some(banner)
     }
 
-    fn move_banner(&self, cx: &mut Context<Self>) -> Div {
+    fn move_banner(&self, offer: &Offer, cx: &mut Context<Self>) -> Div {
         let row = notice_row(cx);
         if self.updates.moving {
             return row.child(text("Copying Pi Desktop to the Applications folder…"));
         }
-        let why = match self.updates.offer {
-            Some(Place::NotInstalled) => "Pi Desktop is not in your Applications folder yet.",
+        let why = match offer.why {
+            Place::NotInstalled => "Pi Desktop is not in your Applications folder yet.",
             _ => "Pi Desktop cannot update itself in the folder where it is now.",
         };
-        let name = self.updates.updates.borrow();
-        let name = name.app().and_then(|app| app.file_name());
-        let replaces = name.is_some_and(|name| applications().join(name).exists());
-        let (then, button) = if replaces {
-            (
-                "Another copy is there. This one can take its place.",
-                "Replace and restart",
-            )
-        } else {
-            ("It can move there by itself.", "Move and restart")
+        let this = this_version();
+        let (says, button) = match &offer.there {
+            There::Nothing => (
+                format!("{why} It can move there by itself."),
+                Some("Move and restart"),
+            ),
+            There::Newer(other) => (
+                format!("This is Pi Desktop {this}. The newer version {other} is in your Applications folder."),
+                Some("Open the newer one"),
+            ),
+            There::Replaceable(other) => {
+                let other = match other {
+                    Some(other) => format!("version {other} of Pi Desktop"),
+                    None => "another copy of Pi Desktop".into(),
+                };
+                (
+                    format!("Your Applications folder has {other}. This is version {this}, and can take its place."),
+                    Some("Replace and restart"),
+                )
+            }
+            There::Itself => (
+                "Pi Desktop cannot update itself, because another user of this Mac installed it. Ask them to update it.".into(),
+                None,
+            ),
         };
-        row.child(text(format!("{why} {then}")))
-            .child(
+        row.child(text(says))
+            .children(button.map(|button| {
                 Button::new("move")
                     .label(button)
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.move_to_applications(window, cx);
-                    })),
-            )
+                    }))
+            }))
             .child(
                 Button::new("move-later")
                     .label("Not now")

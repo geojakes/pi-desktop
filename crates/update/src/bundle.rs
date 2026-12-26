@@ -28,6 +28,40 @@ pub enum Place {
     NotOurs,
 }
 
+/// What is where the app would move to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum There {
+    Nothing,
+    /// The app that asks. It belongs to somebody else, or it could update.
+    Itself,
+    /// A newer version, which this one must not replace.
+    Newer(Version),
+    /// This version or an older one. None if it does not say which.
+    Replaceable(Option<Version>),
+}
+
+/// What is at `to`, for the `app` with this `version`.
+pub fn there(app: &Path, version: &Version, to: &Path) -> There {
+    if to == app {
+        There::Itself
+    } else if !to.exists() {
+        There::Nothing
+    } else {
+        match version_of(to) {
+            Some(other) if other > *version => There::Newer(other),
+            other => There::Replaceable(other),
+        }
+    }
+}
+
+/// Of our own apps, whose `Info.plist` is text (`scripts/macos-app.sh`).
+fn version_of(app: &Path) -> Option<Version> {
+    let plist = fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
+    let (_, rest) = plist.split_once("<key>CFBundleShortVersionString</key>")?;
+    let value = rest.trim_start().strip_prefix("<string>")?;
+    value.split_once("</string>")?.0.parse().ok()
+}
+
 /// The bundle that a program runs from.
 pub fn bundle_of(program: &Path) -> Option<PathBuf> {
     let app = program.parent()?.parent()?.parent()?;
@@ -204,10 +238,14 @@ fn swap(one: &Path, other: &Path) -> std::io::Result<()> {
         )
     };
     if done == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+        return Ok(());
     }
+    let why = std::io::Error::last_os_error();
+    if why.raw_os_error() == Some(libc::ENOTSUP) {
+        let disk = "This disk cannot exchange two apps in one step. Install the new version from its disk image.";
+        return Err(std::io::Error::new(why.kind(), disk));
+    }
+    Err(why)
 }
 
 /// What a command prints, or what it says is wrong.

@@ -10,6 +10,7 @@ use crate::bundle::Staged;
 use crate::feed::{self, Feed, Release};
 use crate::settings::Settings;
 
+const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 const NO_FEED: &str = "This build of Pi Desktop does not update itself. Only a release does.";
@@ -48,7 +49,8 @@ pub struct Updates {
     notice: Notice,
     /// Whether the user asked for the check that runs.
     checking: Option<bool>,
-    last_check: Option<SystemTime>,
+    /// When to look again. None: at once.
+    next_check: Option<SystemTime>,
     ready: Option<Staged>,
 }
 
@@ -86,7 +88,7 @@ impl Updates {
             here,
             notice: Notice::None,
             checking: None,
-            last_check: None,
+            next_check: None,
             ready: None,
         }
     }
@@ -139,9 +141,7 @@ impl Updates {
             *was_asked |= asked;
             return None;
         }
-        let is_time = self
-            .last_check
-            .is_none_or(|last| now.duration_since(last).is_ok_and(|waited| waited >= DAY));
+        let is_time = self.next_check.is_none_or(|next| now >= next);
         if !asked && !(self.settings.check_for_updates && is_time) {
             return None;
         }
@@ -152,7 +152,6 @@ impl Updates {
             return None;
         };
         self.checking = Some(asked);
-        self.last_check = Some(now);
         Some(Check {
             feed,
             version: self.here.version.clone(),
@@ -162,6 +161,8 @@ impl Updates {
 
     pub fn checked(&mut self, found: Result<Option<Release>, String>, now: SystemTime) {
         let asked = self.checking.take().unwrap_or_default();
+        // The network may not be up yet when a Mac has just started.
+        self.next_check = Some(now + if found.is_ok() { DAY } else { HOUR });
         if matches!(self.notice, Notice::Downloading(_)) {
             return;
         }

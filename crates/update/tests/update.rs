@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use pi_update::{
-    Archive, Feed, Installation, Notice, Place, Release, Updates, check, copy_app, download,
-    make_key, place, sign,
+    Archive, Feed, Installation, Notice, Place, Release, There, Updates, check, copy_app, download,
+    make_key, place, sign, there,
 };
 use semver::Version;
 
@@ -275,12 +275,27 @@ fn an_app_can_be_moved_to_its_place() {
     std::fs::create_dir(&folder).unwrap();
     let to = folder.join("Pi Desktop.app");
     let version = || std::fs::read_to_string(to.join("Contents/MacOS/version")).unwrap();
+    let version_of = |v: &str| v.parse::<Version>().unwrap();
+    let there = |current: &str| there(&server.app(), &version_of(current), &to);
+    assert_eq!(there("1.9.0"), There::Nothing);
     copy_app(&server.app(), &to).unwrap();
     assert_eq!(version(), "1.9.0");
+    // An old disk image must not bring the old version back.
+    assert_eq!(there("1.8.0"), There::Newer(version_of("1.9.0")));
+    for current in ["1.9.0", NEW] {
+        let older = There::Replaceable(Some(version_of("1.9.0")));
+        assert_eq!(there(current), older, "{current}");
+    }
     make_app(&server.app(), NEW);
     copy_app(&server.app(), &to).unwrap();
     assert_eq!(version(), NEW);
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+
+    assert_eq!(there("1.9.0"), There::Newer(version_of(NEW)));
+    let itself = pi_update::there(&to, &version_of(NEW), &to);
+    assert_eq!(itself, There::Itself);
+    std::fs::write(to.join("Contents/Info.plist"), "strange").unwrap();
+    assert_eq!(there("1.9.0"), There::Replaceable(None));
 
     assert_eq!(place(&to), Place::Fine);
     let image = Path::new("/Volumes/Pi Desktop/Pi Desktop.app");
@@ -315,8 +330,16 @@ fn from_the_notice_to_the_next_quit() {
     assert!(matches!(updates.notice(), Notice::NotChecked(_)));
     updates.dismiss();
 
-    // Once a day.
+    // After a failure, again in an hour.
     let hour = Duration::from_secs(60 * 60);
+    assert!(updates.check(false, now + hour / 2).is_none());
+    let now = now + hour;
+    server.publish("1.9.0", "app.tar.gz", |_| {});
+    let check = updates.check(false, now).unwrap();
+    updates.checked(check.run(), now);
+    assert_eq!(updates.notice(), &Notice::None);
+
+    // Once a day.
     assert!(updates.check(false, now + 23 * hour).is_none());
     server.publish(NEW, "app.tar.gz", |_| {});
     let now = now + 24 * hour;
