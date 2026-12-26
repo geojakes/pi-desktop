@@ -1319,6 +1319,34 @@ fn two_apps_starting_together_get_one_host() {
     assert_eq!(mode(&desk.starter.home.join("host.db")), 0o600);
 }
 
+/// The app waits for the output of `pi-host start` to end. On macOS, that
+/// program can get a pipe that another thread of the app is making, and the
+/// host that it leaves must not keep it.
+#[test]
+fn the_host_keeps_no_pipe_of_the_app_open() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let desk = Desk::new(&[]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let raw = writer.as_raw_fd();
+    let mut cmd = Command::new(&desk.starter.pi_host);
+    cmd.arg("start").arg("--home").arg(&desk.starter.home);
+    cmd.arg("--").args(&desk.starter.serve_args);
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            nix::libc::fcntl(raw, nix::libc::F_SETFD, 0);
+            Ok(())
+        });
+    }
+    assert!(cmd.status().unwrap().success());
+    drop(writer);
+    let (send, end) = channel();
+    std::thread::spawn(move || send.send(reader.read(&mut [0]).unwrap()));
+    assert_eq!(end.recv_timeout(PATIENCE), Ok(0), "the host holds it open");
+}
+
 /// launchd runs the host, and starts it again after a crash.
 #[cfg(target_os = "macos")]
 #[test]

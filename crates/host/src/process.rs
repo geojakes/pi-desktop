@@ -393,4 +393,74 @@ mod tests {
         assert!(slow.is_err());
         assert!(started.elapsed() < Duration::from_secs(20));
     }
+
+    /// True once `reader` has nothing more to come, so nobody holds the
+    /// other end.
+    fn ends(mut reader: io::PipeReader) -> bool {
+        let (send, end) = mpsc::channel();
+        thread::spawn(move || send.send(reader.read(&mut [0])));
+        matches!(end.recv_timeout(Duration::from_secs(5)), Ok(Ok(0)))
+    }
+
+    #[test]
+    fn what_is_started_inherits_no_other_files() {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = io::pipe().unwrap();
+        let mut cmd = Command::new("sleep");
+        let raw = writer.as_raw_fd();
+        // What macOS does to a pipe that another thread is making just now.
+        // SAFETY: fcntl is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                nix::libc::fcntl(raw, nix::libc::F_SETFD, 0);
+                Ok(())
+            });
+        }
+        with_umask(&mut cmd, None);
+        let mut child = cmd.arg("60").spawn().unwrap();
+        drop((writer, cmd));
+        let ended = ends(reader);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ended, "the program holds a pipe of ours open");
+    }
+
+    /// A Pi stops when its input closes. On macOS, one that was started at
+    /// the same moment could hold that input open.
+    #[test]
+    fn programs_started_together_do_not_hold_each_others_input() {
+        let started: Vec<_> = (0..8)
+            .map(|_| {
+                thread::spawn(|| -> Vec<Child> {
+                    let start = |_| {
+                        let mut cmd = Command::new("cat");
+                        with_umask(&mut cmd, None);
+                        let piped = cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+                        piped.spawn().unwrap()
+                    };
+                    (0..25).map(start).collect()
+                })
+            })
+            .collect();
+        let all = started.into_iter().flat_map(|t| t.join().unwrap());
+        let mut all: Vec<Child> = all.collect();
+        // One after the other, while the rest still run.
+        let mut stuck = 0;
+        for child in &mut all {
+            drop(child.stdin.take());
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    stuck += 1;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        for child in &mut all {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(stuck, 0, "of 200 programs did not see their input close");
+    }
 }
