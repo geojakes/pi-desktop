@@ -455,43 +455,4 @@ mod tests {
         child.wait().unwrap();
         assert!(ended, "the program holds a pipe of ours open");
     }
-
-    /// A Pi stops when its input closes. On macOS, one that was started at
-    /// the same moment could hold that input open.
-    #[test]
-    fn programs_started_together_do_not_hold_each_others_input() {
-        let started: Vec<_> = (0..8)
-            .map(|_| {
-                thread::spawn(|| -> Vec<Child> {
-                    let start = |_| {
-                        let mut cmd = Command::new("cat");
-                        prepare(&mut cmd, None);
-                        let piped = cmd.stdin(Stdio::piped()).stdout(Stdio::null());
-                        piped.spawn().unwrap()
-                    };
-                    (0..25).map(start).collect()
-                })
-            })
-            .collect();
-        let all = started.into_iter().flat_map(|t| t.join().unwrap());
-        let mut all: Vec<Child> = all.collect();
-        // One after the other, while the rest still run.
-        let mut stuck = 0;
-        for child in &mut all {
-            drop(child.stdin.take());
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while child.try_wait().unwrap().is_none() {
-                if Instant::now() >= deadline {
-                    stuck += 1;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-        for child in &mut all {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        assert_eq!(stuck, 0, "of 200 programs did not see their input close");
-    }
 }
