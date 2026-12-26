@@ -224,6 +224,12 @@ fn a_fork_can_be_forked_before_pi_has_its_conversation() {
     let made = fork(&host, &id, "short", None).unwrap();
     wait_until("Pi has its file", || !pi_files(&desk, &made.id).is_empty());
     host.stop(&made.id).unwrap();
+    // Else it goes on writing after its file is cut below.
+    wait_until("Pi is gone", || {
+        let sessions = host.sessions().unwrap();
+        let made = sessions.iter().find(|s| s.id == made.id);
+        made.is_some_and(|s| s.status == Status::Stopped)
+    });
     let [(file, text)] = &pi_files(&desk, &made.id)[..] else {
         panic!("one file");
     };
