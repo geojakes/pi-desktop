@@ -110,9 +110,14 @@ impl Drop for RunningHost {
 /// Writes a program for a test. Another process does it: if this one had the
 /// file open, a child that another thread forks at that moment would have it
 /// open too until its exec, and nothing can run a file that is open for writing.
+/// For the same reason it takes the place of an older one in one step.
 pub fn write_program(path: &Path, text: impl AsRef<[u8]>) {
     let mut sh = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .args([
+            "-c",
+            "cat > \"$1.new\" && chmod 755 \"$1.new\" && mv \"$1.new\" \"$1\"",
+            "sh",
+        ])
         .arg(path)
         .stdin(Stdio::piped())
         .spawn()
