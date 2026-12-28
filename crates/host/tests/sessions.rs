@@ -2072,12 +2072,15 @@ fn an_answer_is_kept_but_never_typed_text() {
     assert_eq!(outcomes.collect::<Vec<_>>(), expected);
 
     // Nor is it anywhere else in pi-host's folder.
+    fn is_socket(path: &Path) -> bool {
+        pi_platform::files::is_socket(&path.symlink_metadata().unwrap())
+    }
     fn files(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 files(&path, found);
-            } else if path.is_file() {
+            } else if path.is_file() && !is_socket(&path) {
                 found.push(path);
             }
         }

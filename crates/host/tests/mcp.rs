@@ -98,10 +98,19 @@ fn everything_written(dir: &Path) -> String {
     let entries = match std::fs::read_dir(dir) {
         // One of Pi's locks, which has just gone.
         Err(_) if !dir.exists() => return all,
-        entries => entries.unwrap(),
+        entries => entries.unwrap_or_else(|e| panic!("{}: {e}", dir.display())),
     };
     for entry in entries {
-        let path = entry.unwrap().path();
+        let entry = entry.unwrap();
+        let path = entry.path();
+        // Windows and the browser that it opens keep things in the user's
+        // folder too, behind links that nobody may follow.
+        if cfg!(windows)
+            && (entry.file_type().unwrap().is_symlink()
+                || path.ends_with("AppData/Local/Microsoft"))
+        {
+            continue;
+        }
         if path.is_dir() {
             all += &everything_written(&path);
         } else if !path.ends_with("mcp-auth.json") && !path.ends_with("keychain.json") {

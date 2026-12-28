@@ -615,6 +615,12 @@ impl PiLock {
         loop {
             match std::fs::create_dir(&lock) {
                 Ok(()) => return Ok(Self(lock)),
+                // Windows says so while the last lock is being removed.
+                Err(e) if cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => {
+                    if Instant::now() > deadline {
+                        return Err(e);
+                    }
+                }
                 Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
                 Err(e) if Instant::now() > deadline => return Err(e),
                 Err(_) => {}
