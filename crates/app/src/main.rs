@@ -11,6 +11,9 @@
 //! and starts a separate host for them, without a launch agent.
 //! `PI_DESKTOP_AGREE_TO_UPDATES` installs a new version without a click.
 
+// No console window beside the app.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod about;
 mod card;
 mod change;
@@ -31,17 +34,24 @@ mod sidebar;
 mod transcript;
 mod updates;
 mod view;
+#[cfg(windows)]
+mod windows;
 
 use std::path::PathBuf;
 
 use gpui_kit::*;
+use pi_platform::files::canonical;
+use pi_platform::{HOME, program};
 use pi_session::{Drafts, Starter};
+
+/// Names the app to Windows, for its notifications and the taskbar.
+const APP_ID: &str = "dev.pi-desktop.app";
 
 const LAUNCH_AGENT: &str = "dev.pi-desktop.host";
 
 fn main() {
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
-    let folder = folder.map(|f| f.canonicalize().unwrap_or(f));
+    let folder = folder.map(|f| canonical(&f).unwrap_or(f));
     let starter = starter();
     let crashed = crash::watch(&starter.home);
     let drafts = Drafts::new(starter.home.join("drafts"));
@@ -50,6 +60,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            if cfg!(windows) {
+                cx.set_app_identity(APP_ID, "Pi Desktop");
+            }
             prompt::init(cx);
             let unsaved = drafts.clone();
             cx.on_app_quit(move |_| {
@@ -74,9 +87,7 @@ fn main() {
                     Err(e) => {
                         // Else the app would go on with nothing to see.
                         pi_session_wire::log!("pi-desktop: cannot open a window: {e:#}");
-                        if cfg!(target_os = "macos") {
-                            show_alert(&format!("{e:#}"));
-                        }
+                        show_alert(&format!("{e:#}"));
                         std::process::exit(1);
                     }
                 };
@@ -96,8 +107,18 @@ fn main() {
         });
 }
 
-/// Tells why there is no window, to a user who started the app in Finder.
+/// Tells why there is no window, to a user who sees no output.
+#[cfg(windows)]
 fn show_alert(why: &str) {
+    windows::alert("Pi Desktop can't open its window", why);
+}
+
+/// Tells why there is no window, to a user who started the app in Finder.
+#[cfg(not(windows))]
+fn show_alert(why: &str) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     const SHOW: &str = "on run argv
         display alert \"Pi Desktop can't open its window\" message (item 1 of argv) as critical giving up after 60
     end run";
@@ -111,7 +132,7 @@ fn starter() -> Starter {
     let other_home = std::env::var_os("PI_DESKTOP_HOME").filter(|h| !h.is_empty());
     let launch_agent = cfg!(target_os = "macos") && other_home.is_none();
     Starter {
-        pi_host: own.with_file_name("pi-host"),
+        pi_host: own.with_file_name(program("pi-host")),
         home: other_home.map_or_else(default_home, PathBuf::from),
         launch_agent: launch_agent.then(|| LAUNCH_AGENT.to_owned()),
         serve_args: vec!["--login-env".into()],
@@ -120,7 +141,13 @@ fn starter() -> Starter {
 
 fn default_home() -> PathBuf {
     let dir = |name| std::env::var_os(name).map(PathBuf::from);
-    let user = dir("HOME").unwrap_or_else(|| "/".into());
+    if cfg!(windows) {
+        // Not the folder that goes along to the user's other computers.
+        let local = dir("LOCALAPPDATA").filter(|d| d.is_absolute());
+        let user = || dir(HOME).unwrap_or_default().join(r"AppData\Local");
+        return local.unwrap_or_else(user).join("Pi Desktop");
+    }
+    let user = dir(HOME).unwrap_or_else(|| "/".into());
     if cfg!(target_os = "macos") {
         return user.join("Library/Application Support/Pi Desktop");
     }

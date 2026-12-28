@@ -46,11 +46,16 @@ pub fn show(pi: Option<String>, host: Option<Host>, cx: &mut App) {
     });
 }
 
-/// Of the open-source parts. `scripts/macos-app.sh` puts them in the app.
+/// Of the open-source parts. `scripts/macos-app.sh` puts them in the app, and
+/// `scripts/windows-app.sh` beside it.
 fn licences() -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let contents = program.parent()?.parent()?;
-    let file = contents.join("Resources/Licences.txt");
+    let folder = program.parent()?;
+    let file = if cfg!(windows) {
+        folder.join("Licences.txt")
+    } else {
+        folder.parent()?.join("Resources/Licences.txt")
+    };
     file.exists().then_some(file)
 }
 

@@ -179,6 +179,16 @@ fn heading(known: &ReviewedFile, file: &DiffFile, cx: &App) -> Div {
 
 /// Opens a file to read or change it. A script must not run instead, as it
 /// would if it was opened like a document.
+#[cfg(windows)]
+fn open_in_editor(file: &Path, cx: &App) {
+    let file = file.to_owned();
+    let open = async move { crate::windows::edit(&file) };
+    cx.background_executor().spawn(open).detach();
+}
+
+/// Opens a file to read or change it. A script must not run instead, as it
+/// would if it was opened like a document.
+#[cfg(unix)]
 fn open_in_editor(file: &Path, cx: &App) {
     if !cfg!(target_os = "macos") {
         return cx.open_with_system(file);

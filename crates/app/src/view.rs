@@ -8,9 +8,11 @@ use std::rc::Rc;
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{ActiveTheme, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use pi_platform::files::canonical;
 use pi_session::{
     ApiFailure, Changes, Diagnostics, Drafts, Effect, Host, Left, ListClient, ListUpdate, Message,
     Notices, Purpose, Reply, Room, SessionClient, SignIns, Starter, Update, When, provider_name,
@@ -78,6 +80,8 @@ pub struct AppView {
     pub review: Option<ReviewScreen>,
     pub sign_ins: SignIns,
     pub rows: Rows,
+    /// Where the system has none for all apps.
+    pub menu_bar: Option<Entity<AppMenuBar>>,
 }
 
 enum HostState {
@@ -142,6 +146,7 @@ impl AppView {
             review: None,
             sign_ins: SignIns::default(),
             rows: Rows::new(),
+            menu_bar: None,
         };
         view.start_host(window, cx);
         view.watch_for_updates(window, cx);
@@ -883,7 +888,7 @@ impl AppView {
                 let Some(host) = view.host() else { return };
                 view.in_background(
                     move || {
-                        let folder = folder.canonicalize().unwrap_or(folder);
+                        let folder = canonical(&folder).unwrap_or(folder);
                         open_sessions(&host).map(|sessions| (folder, sessions))
                     },
                     |view, found, window, cx| match found {
@@ -1197,7 +1202,17 @@ impl Render for AppView {
         };
         let sidebar = self.render_sidebar(cx);
         let theme = cx.theme();
-        h_flex()
+        let menu_bar = self.menu_bar.clone().map(|bar| {
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(32.))
+                .px_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(bar)
+        });
+        v_flex()
             .key_context(prompt::WINDOW)
             .on_action(cx.listener(|this, _: &StopPi, window, cx| {
                 // Escape in another field, such as an answer, is not for Pi.
@@ -1223,15 +1238,23 @@ impl Render for AppView {
                 }
             }))
             .size_full()
-            .items_start()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(sidebar)
-            .child(main)
+            .children(menu_bar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_start()
+                    .child(sidebar)
+                    .child(main),
+            )
     }
 }
 
 /// What a program of the system prints.
+#[cfg(unix)]
 fn ask(program: &str, args: &[&str]) -> String {
     let out = std::process::Command::new(program).args(args).output();
     let out = out.map(|out| out.stdout).unwrap_or_default();
@@ -1239,6 +1262,13 @@ fn ask(program: &str, args: &[&str]) -> String {
 }
 
 /// Such as `15.6`, on macOS.
+#[cfg(windows)]
+pub fn system_version() -> String {
+    crate::windows::version()
+}
+
+/// Such as `15.6`, on macOS.
+#[cfg(unix)]
 pub fn system_version() -> String {
     if cfg!(target_os = "macos") {
         ask("/usr/bin/sw_vers", &["-productVersion"])
@@ -1251,6 +1281,8 @@ pub fn system_version() -> String {
 fn system() -> String {
     let name = if cfg!(target_os = "macos") {
         "macOS"
+    } else if cfg!(windows) {
+        "Windows"
     } else {
         "Linux"
     };

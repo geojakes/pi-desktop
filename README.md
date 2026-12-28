@@ -1,16 +1,16 @@
 # Pi Desktop
 
-A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first. The Windows version is being made: `pi-host` runs there, the app does not yet. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
+A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. For Mac and Windows. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
-It is made by its own authors, not by those of Pi. **There is no release yet**: the Mac release (phase L3) is in progress. [TESTING.md](TESTING.md) says how to try it now.
+It is made by its own authors, not by those of Pi. **There is no release yet.** [TESTING.md](TESTING.md) says how to try it now, on a Mac and on Windows.
 
 ![The app with a session](docs/l3/diff.png)
 
 ## For users
 
-**You need** a Mac with Apple silicon and macOS 15 or newer, and [Pi](https://pi.dev) 1.10 for the terminal, which the app runs. The app says so if Pi is missing or does not fit.
+**You need** a Mac with Apple silicon and macOS 15 or newer, or a PC with 64-bit Windows 10 (version 1809) or newer, and [Pi](https://pi.dev) 1.10 for the terminal, which the app runs. On Windows, Pi itself needs [Git for Windows](https://git-scm.com/download/win), for its Bash. The app says so if Pi is missing or does not fit.
 
-**Install:** open the disk image and drag Pi Desktop to Applications.
+**Install:** on a Mac, open the disk image and drag Pi Desktop to Applications. On Windows, start the installer. It is for you alone and asks for no administrator.
 
 **Start:**
 
@@ -20,21 +20,21 @@ It is made by its own authors, not by those of Pi. **There is no release yet**: 
 
 **What it does:** many sessions side by side, listed by folder. Messages while Pi works, pictures, slash commands, and file names after `@`. The changes of each step, and under "Changes" all that is different in the folder since the session started. "Fork" makes a new session that goes on from an earlier message or from the end; the files stay as they are. If an extension asks something while nobody is there, it is declined after 30 minutes. "MCP servers" gives Pi more tools.
 
-**Notifications:** while Pi Desktop is open and another app is in front, macOS tells you when Pi has a question, is done, or stopped before it was done. A click opens the session. They show the title of the session, and nothing else that was written. Each kind can be turned off under "Settings…". macOS asks for its permission when the first one comes.
+**Notifications:** while Pi Desktop is open and another app is in front, the system tells you when Pi has a question, is done, or stopped before it was done. A click opens the session. They show the title of the session, and nothing else that was written. Each kind can be turned off under "Settings…". macOS asks for its permission when the first one comes.
 
-**Updates:** the app looks for a new version when it starts, and then once a day, or again after an hour if that fails. It says so in the window, and installs nothing before you agree. Restarting the app for an update does not stop your sessions. "Settings…" turns this off, and "Check for Updates…" does it at once.
+**Updates** (Mac only for now; on Windows, install the new version over the old one): the app looks for a new version when it starts, and then once a day, or again after an hour if that fails. It says so in the window, and installs nothing before you agree. Restarting the app for an update does not stop your sessions. "Settings…" turns this off, and "Check for Updates…" does it at once.
 
 **What is stored where**
 
-| Place | What |
-|---|---|
-| `~/Library/Application Support/Pi Desktop` | Your sessions, drafts, settings and logs. Only you can read them. |
-| The macOS Keychain | API keys and MCP keys that you gave to the app. |
-| `~/.pi/agent` | Pi's own settings, sign-ins and MCP servers, shared with Pi in the terminal. |
+| On a Mac | On Windows | What |
+|---|---|---|
+| `~/Library/Application Support/Pi Desktop` | `%LOCALAPPDATA%\Pi Desktop` | Your sessions, drafts, settings and logs. Only you can read them. |
+| The Keychain | Pi's own files, in the last row | API keys and MCP keys that you gave to the app. |
+| `~/.pi/agent` | `%USERPROFILE%\.pi\agent` | Pi's own settings, sign-ins and MCP servers, shared with Pi in the terminal. |
 
 Nothing about you is sent to the makers of the app. The look for updates is an ordinary download from GitHub, without any identifier. What you write goes to the model provider that you chose.
 
-**Remove it:** drag the app to the Trash. Its background process ends within two minutes, once no session works, and does not come back. Pi in the terminal keeps working, also with the keys from the Keychain. To delete your sessions too, delete the first folder in the table. The keys are named "Pi Desktop" in the Keychain. Pi in the terminal reads them there, so delete them only if you don't use it with these keys any more. It is easiest before you remove the app: sign out under "Model providers", and remove the servers that have a key under "MCP servers".
+**Remove it:** drag the app to the Trash, or on Windows, remove it under Settings > Apps. Its background process ends within two minutes, once no session works, and does not come back. Pi in the terminal keeps working, also with the keys that you gave to the app. To delete your sessions too, delete the first folder in the table. On a Mac, the keys are named "Pi Desktop" in the Keychain. Pi in the terminal reads them there, so delete them only if you don't use it with these keys any more. It is easiest before you remove the app: sign out under "Model providers", and remove the servers that have a key under "MCP servers".
 
 **If something is wrong:** Help > Copy Diagnostics puts versions and recent errors on the clipboard, without keys, prompts, replies or file contents. Help > Report a Problem opens the [issues](https://github.com/geojakes/pi-desktop/issues).
 
@@ -56,7 +56,7 @@ Nothing about you is sent to the makers of the app. The look for updates is an o
 | `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `ListClient` the list of sessions, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |
 | `crates/update/` | `pi-update`: finds, checks and installs new versions of the app. `scripts/update-note.mjs` makes the key for them, and signs. |
 | `crates/app/` | The GPUI app. |
-| `assets/`, `scripts/` | The icon, and what makes the Mac app and its disk image. |
+| `assets/`, `scripts/` | The icon, and what makes the Mac app with its disk image, and the Windows app with its installer. |
 
 ## Checks
 
@@ -72,9 +72,9 @@ No test calls a real model or a real cloud. On Linux, building the app needs `li
 
 ## Releases
 
-`./scripts/macos-app.sh` and `./scripts/macos-dmg.sh` make the app and its disk image. CI does so for every pull request, signed ad hoc, and installs the image on macOS 15, the oldest that the app runs on.
+`./scripts/macos-app.sh` and `./scripts/macos-dmg.sh` make the app and its disk image. CI does so for every pull request, signed ad hoc, and installs the image on macOS 15, the oldest that the app runs on. `./scripts/windows-app.sh` makes the installer for Windows. CI does so too, installs it, starts the app and removes it again. It is not signed, and `release.yml` does not make it yet.
 
-The workflow "Release draft" signs and notarizes them, and puts them in a draft of a release. It runs only when started by hand on `main`, and stops without the certificate and the notary key; `.github/workflows/release.yml` names the secrets, and the rules that their environment needs first. The code of the dependencies runs on another machine than the one that gets the keys. A draft is not public. Somebody has to publish it by hand.
+The workflow "Release draft" signs and notarizes the Mac app and its disk image, and puts them in a draft of a release. It runs only when started by hand on `main`, and stops without the certificate and the notary key; `.github/workflows/release.yml` names the secrets, and the rules that their environment needs first. The code of the dependencies runs on another machine than the one that gets the keys. A draft is not public. Somebody has to publish it by hand.
 
 **Updates.** A release also has the app as an archive, and `update.json`: the version, a few lines on what is new, the oldest macOS, and the address, size and SHA-256 of the archive for each kind of processor. It is signed with an Ed25519 key, whose public half is built into the app (`PI_DESKTOP_UPDATE_KEY`). A build without that key does not update itself. The app reads the note from the latest release that is published. It refuses a note with another signature and an older version, and an app that macOS finds changed, that has another identifier or version, or that another Apple team signed. The new app then takes the place of the old one in one step, so an update that is cut off leaves the old one. A busy pi-host goes on in its old version until no session works; CI runs each version with the pi-host of the release before. pi-host copies its list of sessions to `host.db.before-update` before it changes its format.
 

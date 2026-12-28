@@ -8,7 +8,7 @@ use pi_session_protocol::{
     ChangedFile, ChangedFileStatus as Status, ChangesSince as Since, NotShown, SessionChanges,
 };
 
-use crate::change::{ChangeKind, FileChange, writable};
+use crate::change::{ChangeKind, FileChange, ends, writable};
 use crate::transcript::{Transcript, TranscriptItem};
 
 /// The changed files of one session, and whether they are being looked at.
@@ -299,7 +299,7 @@ fn patch(key: &str, hunks: &str, status: Status) -> String {
         Status::Deleted => (format!("a/{key}"), "/dev/null".into()),
         _ => (format!("a/{key}"), format!("b/{key}")),
     };
-    format!("--- {old}\n+++ {new}\n{hunks}")
+    format!("--- {old}\n+++ {new}\n{}", ends(hunks))
 }
 
 /// Where the file is that a tool call names, as Pi reads it.

@@ -15,10 +15,10 @@ pi-session = { path = "../session" }
 pi-session-protocol = { path = "../../protocol/rust" }
 gpui-kit = { version = "1.0.0", features = ["syntect"] }
 futures = "0.3"
+pi-platform = { path = "../platform" }
 pi-session-wire = { path = "../wire" }
 pi-update = { path = "../update" }
 semver = "1"
-nix = { version = "0.32", features = ["fs", "signal"] }
 serde_json.workspace = true
 base64 = "0.22"
 # The version and formats that gpui already brings.
@@ -28,6 +28,24 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
 # Comes with gpui-kit's `syntect`. For the licences of its syntaxes.
 two-face = { version = "0.4", default-features = false }
+
+[build-dependencies]
+# The one that gpui already brings.
+embed-resource = "3"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["fs", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The versions that gpui already brings.
