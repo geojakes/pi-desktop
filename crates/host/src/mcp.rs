@@ -7,8 +7,6 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use nix::unistd::Pid;
+use pi_platform::files::Private;
 use pi_session_protocol::{
     self as proto, McpClientMessage, McpHostMessage, McpServer, McpServerState, NewMcpServer,
 };
@@ -26,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::keychain::{Deleted, Keychain};
-use crate::launch::Found;
+use crate::launch::{Found, pi_command};
 use crate::{process, trust};
 
 /// Pi gives each server a minute for an answer, and tries three times.
@@ -399,7 +397,7 @@ impl Pi {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.bin);
+        let mut cmd = pi_command(&self.bin);
         cmd.arg("mcp")
             .current_dir(&self.folder)
             .env_clear()
@@ -547,8 +545,7 @@ impl Pi {
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
         process::prepare(&mut cmd, self.found.umask);
         let busy = self.is_renewing();
         let (mut child, _listed) = process::start(&mut cmd, busy.clone())
@@ -563,7 +560,7 @@ impl Pi {
                 String::from_utf8_lossy(&text).trim().to_owned()
             });
             let ended = &ended;
-            let pid = Pid::from_raw(child.id() as i32);
+            let pid = process::pid_of(&child);
             scope.spawn(move || {
                 while !ended.load(Ordering::SeqCst) {
                     if stop.load(Ordering::SeqCst) && process::kill_unless(pid, &*busy) {
@@ -879,11 +876,7 @@ fn replace(path: &Path, text: &[u8], is_private: bool) -> std::io::Result<()> {
     let write = || {
         // Only for the user, because a command can contain a key.
         let mut options = std::fs::OpenOptions::new();
-        let mut file = options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&new)?;
+        let mut file = options.write(true).create_new(true).private().open(&new)?;
         if let Ok(old) = path.metadata()
             && !is_private
         {
@@ -911,7 +904,6 @@ fn indentation(text: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pi-host-mcp-{name}-{}", std::process::id()));
@@ -929,8 +921,10 @@ mod tests {
         add(config, new, &keychain, &AtomicBool::new(false))
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_edit_leaves_the_rest_of_the_file_as_it_is() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = folder("edit");
         let (kept, config) = (dir.join("kept.json"), dir.join("mcp.json"));
         let before = "{\n\t\"zeta\": 1,\n\t\"mcpServers\": {\n\t\t\"b\": {\n\t\t\t\"command\": \"x\",\n\t\t\t\

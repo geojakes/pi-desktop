@@ -3509,6 +3509,7 @@ version = "0.1.0"
 dependencies = [
  "fake-pi",
  "jsonschema 0.66.1",
+ "pi-platform",
  "pi-session-protocol",
  "pi-session-wire",
  "serde_json",
@@ -5712,6 +5713,7 @@ dependencies = [
  "host-conformance",
  "ignore",
  "nix",
+ "pi-platform",
  "pi-session",
  "pi-session-protocol",
  "pi-session-wire",
@@ -5723,12 +5725,23 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-normalization",
  "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pi-platform"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "pi-session"
 version = "0.1.0"
 dependencies = [
+ "pi-platform",
  "pi-session-protocol",
  "pi-session-wire",
  "serde",
@@ -5755,7 +5768,7 @@ name = "pi-session-wire"
 version = "0.1.0"
 dependencies = [
  "httparse",
- "nix",
+ "pi-platform",
  "tungstenite",
 ]
 
@@ -6449,6 +6462,7 @@ version = "0.1.0"
 dependencies = [
  "fake-pi",
  "host-conformance",
+ "pi-platform",
  "pi-session-protocol",
  "serde_json",
 ]

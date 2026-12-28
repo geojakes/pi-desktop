@@ -2,11 +2,11 @@
 //! session said is in its own journal.
 
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use pi_platform::files::make_private;
 use pi_session_protocol::{Folder, ForkedFrom, Position, SessionInfo, Status, Workspace};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
@@ -102,7 +102,7 @@ fn keep_copy(db: &Connection, path: &Path) -> Result<()> {
         return Err(IndexError::Copy(e));
     }
     db.execute("VACUUM INTO ?1", [new.to_string_lossy()])?;
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))
+    make_private(&new)
         .and_then(|()| std::fs::rename(&new, &copy))
         .map_err(IndexError::Copy)
 }
@@ -642,8 +642,12 @@ mod tests {
         // The list as it was, which the next start leaves alone.
         Index::open(&file).unwrap();
         let copy = dir.join("host.db.before-update");
-        let mode = copy.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = copy.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let copy = Connection::open(copy).unwrap();
         let about = "SELECT count(*), (SELECT user_version FROM pragma_user_version) FROM sessions";
         let about = copy.query_row(about, [], |r| Ok((r.get(0)?, r.get(1)?)));

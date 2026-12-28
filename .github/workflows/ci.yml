@@ -166,6 +166,21 @@ jobs:
           done
           ./scripts/macos-dmg.sh
 
+  rust-windows:
+    name: Rust (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Real Pi, for the tests of the model providers
+        run: cd protocol/recorder && npm ci
+      # The app itself and its updates do not run on Windows yet.
+      - run: cargo clippy --workspace --exclude pi-desktop --exclude pi-update --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude pi-desktop --exclude pi-update --no-fail-fast
+
   typescript:
     name: TypeScript protocol types
     runs-on: ubuntu-latest

@@ -5,8 +5,6 @@
 //! (`protocol/schema`). The same program runs on a Mac and, later, beside Pi
 //! in a cloud container.
 
-#![cfg(unix)]
-
 pub mod api;
 pub mod files;
 pub mod fork;

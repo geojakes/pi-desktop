@@ -22,7 +22,6 @@
 //! Every message a host sends is also checked against the protocol schema.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +30,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pi_platform::socket::UnixStream;
 use serde_json::{Value, json};
 
 mod cases;
@@ -112,6 +112,10 @@ impl Drop for RunningHost {
 /// open too until its exec, and nothing can run a file that is open for writing.
 /// For the same reason it takes the place of an older one in one step.
 pub fn write_program(path: &Path, text: impl AsRef<[u8]>) {
+    if cfg!(windows) {
+        std::fs::write(path, text).expect("write the program");
+        return;
+    }
     let mut sh = Command::new("/bin/sh")
         .args([
             "-c",

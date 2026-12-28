@@ -16,8 +16,6 @@
 //!
 //! No UI code, so all of it is tested against pi-host and Fake Pi.
 
-#![cfg(unix)]
-
 mod change;
 mod changes;
 mod chat;

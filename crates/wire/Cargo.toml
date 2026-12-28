@@ -8,7 +8,5 @@ repository.workspace = true
 
 [dependencies]
 httparse = "1.10"
+pi-platform = { path = "../platform" }
 tungstenite = "0.30"
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["socket", "user"] }

@@ -1,17 +1,17 @@
 //! The session API on a Unix socket. The paths and bodies are described in
 //! `protocol/schema`; a cloud gateway serves the same ones.
 
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use pi_platform::socket::{UnixListener, UnixStream, is_same_user};
 use pi_session_protocol::{
     self as proto, ApiError, ChangeFolder, CreateSession, HostInfo, Retired, VersionRange,
 };
-use pi_session_wire::{self as wire, Receiver, Request, Sender, is_same_user};
+use pi_session_wire::{self as wire, Receiver, Request, Sender};
 use serde::Serialize;
 
 use crate::manager::{Manager, Problem};

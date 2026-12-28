@@ -5,18 +5,15 @@
 //! it into a WebSocket whose text messages are session protocol messages,
 //! one each. The paths and bodies are in `protocol/schema`.
 
-#![cfg(unix)]
-
 pub mod log;
 pub mod panics;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pi_platform::socket::{self, UnixStream};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
 use tungstenite::{Error, Message};
 
@@ -30,16 +27,6 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn invalid(problem: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, problem)
-}
-
-/// Whether the process at the other end runs as this user.
-pub fn is_same_user(stream: &UnixStream) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let peer = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
-        .map(|c| nix::unistd::Uid::from_raw(c.uid()));
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let peer = nix::unistd::getpeereid(stream).map(|(uid, _)| uid);
-    peer.is_ok_and(|uid| uid == nix::unistd::geteuid())
 }
 
 // ----- the WebSocket -----
@@ -133,7 +120,7 @@ impl Sender {
     /// Says goodbye and ends the connection.
     pub fn close(mut self) {
         let _ = self.0.close(None);
-        let _ = self.0.get_ref().read.shutdown(Shutdown::Both);
+        socket::end(&self.0.get_ref().read);
     }
 }
 
@@ -141,7 +128,7 @@ pub struct Closer(UnixStream);
 
 impl Closer {
     pub fn close(&self) {
-        let _ = self.0.shutdown(Shutdown::Both);
+        socket::end(&self.0);
     }
 }
 
@@ -290,9 +277,9 @@ pub fn open(socket: &Path, target: &str) -> io::Result<Result<(Receiver, Sender)
     split(stream, early, Role::Client).map(Ok)
 }
 
-fn connect(socket: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket)?;
-    if !is_same_user(&stream) {
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    let stream = socket::connect(path)?;
+    if !socket::is_same_user(&stream) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the host belongs to another user",
@@ -357,11 +344,16 @@ fn read_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
+    use pi_platform::socket::UnixListener;
     use std::thread;
 
     fn socket(name: &str) -> (std::path::PathBuf, UnixListener) {
-        let path = std::path::PathBuf::from(format!("/tmp/pi-wire-{name}-{}", std::process::id()));
+        let dir = if cfg!(unix) {
+            "/tmp".into()
+        } else {
+            std::env::temp_dir()
+        };
+        let path = dir.join(format!("pi-wire-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         (path, listener)

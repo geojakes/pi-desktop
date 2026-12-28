@@ -7,19 +7,19 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pi_platform::files::{Private, canonical, make_private, make_private_dir};
+use pi_platform::socket;
 use pi_session_protocol::{HostInfo, Retired};
 use pi_session_wire as wire;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::removed;
+use crate::{process, removed};
 
 /// How long an old host gets to stop its idle sessions and exit.
 const RETIRE_WAIT: Duration = Duration::from_secs(20);
@@ -67,11 +67,10 @@ pub fn own_build() -> std::io::Result<String> {
 /// that an older host is still busy and carries on.
 pub fn start(o: &Options) -> Result<Value, String> {
     let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    fs::create_dir_all(&o.home).map_err(|e| at(&o.home, e))?;
-    fs::set_permissions(&o.home, fs::Permissions::from_mode(0o700)).map_err(|e| at(&o.home, e))?;
-    let home = o.home.canonicalize().map_err(|e| at(&o.home, e))?;
+    make_private_dir(&o.home).map_err(|e| at(&o.home, e))?;
+    let home = canonical(&o.home).map_err(|e| at(&o.home, e))?;
     let socket = socket_path(&home);
-    std::os::unix::net::SocketAddr::from_pathname(&socket).map_err(|e| at(&socket, e))?;
+    socket::check_path(&socket).map_err(|e| at(&socket, e))?;
 
     // One at a time: two apps may start together.
     let lock_path = home.join("start.lock");
@@ -95,7 +94,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
             return Ok(json!({"socket": socket, "outdated": true}));
         }
         let deadline = Instant::now() + RETIRE_WAIT;
-        while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        while socket::connect(&socket).is_ok() {
             if Instant::now() > deadline {
                 return Err("the older pi-host does not stop".into());
             }
@@ -103,7 +102,8 @@ pub fn start(o: &Options) -> Result<Value, String> {
         }
     }
 
-    let installed = install(&home, &program).map_err(|e| format!("install pi-host: {e}"))?;
+    let installed =
+        install(&home, &program, &build).map_err(|e| format!("install pi-host: {e}"))?;
     let log = home.join(LOG);
     if log.metadata().is_ok_and(|m| m.len() > MAX_LOG) {
         let _ = fs::remove_file(&log);
@@ -112,7 +112,7 @@ pub fn start(o: &Options) -> Result<Value, String> {
     args.extend(o.serve_args.iter().cloned());
     // launchd would make it readable by everybody.
     open_log(&log)
-        .and_then(|log| log.set_permissions(fs::Permissions::from_mode(0o600)))
+        .and_then(|_| make_private(&log))
         .map_err(|e| at(&log, e))?;
     let started = match (&o.launch_agent, &agent_file) {
         (Some(label), Some(file)) => agent(label, file, &installed, &args, &log),
@@ -161,20 +161,32 @@ fn last_lines(log: &Path) -> String {
 /// Puts the program in the host's folder. It is written anew instead of
 /// copied, so that macOS's quarantine mark does not come along, and renamed
 /// into place, because the old one may be running.
-fn install(home: &Path, program: &[u8]) -> std::io::Result<PathBuf> {
+///
+/// Windows lets nothing take the place of a program that runs, so each build
+/// has a name of its own there.
+fn install(home: &Path, program: &[u8], build: &str) -> std::io::Result<PathBuf> {
     let bin = home.join("bin");
-    let path = bin.join("pi-host");
+    let path = if cfg!(windows) {
+        bin.join(format!("pi-host-{build}.exe"))
+    } else {
+        bin.join("pi-host")
+    };
     if fs::read(&path).is_ok_and(|now| now == program) {
         return Ok(path);
     }
     fs::create_dir_all(&bin)?;
     let new = bin.join("pi-host.new");
     let _ = fs::remove_file(&new);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&new)?;
+    if cfg!(windows) {
+        // Those that still run stay.
+        for old in fs::read_dir(&bin)?.flatten() {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+    let mut file = options.write(true).create_new(true).open(&new)?;
     file.write_all(program)?;
     file.sync_all()?;
     drop(file);
@@ -186,27 +198,24 @@ fn open_log(log: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .append(true)
         .create(true)
-        .mode(0o600)
+        .private()
         .open(log)
 }
 
 fn spawn(program: &Path, args: &[String], log: &Path) -> std::io::Result<()> {
     let log = open_log(log)?;
     let mut cmd = Command::new(program);
+    // Not where the app was started, which would then be in use.
+    let place = match program.parent() {
+        Some(bin) if cfg!(windows) => bin,
+        _ => Path::new("/"),
+    };
     cmd.args(args)
-        .current_dir("/")
+        .current_dir(place)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe. The host must not get the signals
-    // of the terminal or the app that started it.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()?;
-            Ok(())
-        });
-    }
-    cmd.spawn().map(|_| ())
+    process::spawn_for_long(&mut cmd)
 }
 
 fn agent_file(label: &str) -> Result<PathBuf, String> {
@@ -227,7 +236,7 @@ fn agent(
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let plist = plist(label, &text(program)?, args, &text(log)?);
-    let domain = format!("gui/{}", nix::unistd::getuid());
+    let domain = format!("gui/{}", user_id());
     let service = format!("{domain}/{label}");
     let same = fs::read_to_string(file).is_ok_and(|now| now == plist);
     if same && launchctl(&["kickstart", &service]).is_ok() {
@@ -245,6 +254,13 @@ fn agent(
         thread::sleep(Duration::from_millis(250));
     }
     result
+}
+
+fn user_id() -> String {
+    #[cfg(unix)]
+    return nix::unistd::getuid().to_string();
+    #[cfg(windows)]
+    String::new()
 }
 
 fn launchctl(args: &[&str]) -> Result<(), String> {

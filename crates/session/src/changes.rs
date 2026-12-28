@@ -2,7 +2,7 @@
 //! the host found by asking Git, and what the session's own steps tell.
 
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, is_separator};
 
 use pi_session_protocol::{
     ChangedFile, ChangedFileStatus as Status, ChangesSince as Since, NotShown, SessionChanges,
@@ -242,7 +242,13 @@ fn done(
     keys: &mut HashSet<String>,
 ) -> ReviewedFile {
     let path = step.full.strip_prefix(folder).unwrap_or(&step.full);
+    // As Git writes it.
     let path = path.display().to_string();
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    };
     let mut what = match step.change.kind {
         ChangeKind::Created => "new".into(),
         // What was there before is not known.
@@ -301,8 +307,8 @@ fn place(path: &str, folder: &Path, home: Option<&Path>) -> PathBuf {
     let path = path.strip_prefix('@').unwrap_or(path);
     let path = path.strip_prefix("file://").unwrap_or(path);
     let path = match (path.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(is_separator) => {
+            home.join(rest.trim_start_matches(is_separator))
         }
         _ => folder.join(path),
     };
@@ -320,7 +326,9 @@ fn place(path: &str, folder: &Path, home: Option<&Path>) -> PathBuf {
         return clean;
     }
     // The same folder can have two names, as /tmp has on a Mac.
-    let real = clean.parent().and_then(|p| p.canonicalize().ok());
+    let real = clean
+        .parent()
+        .and_then(|p| pi_platform::files::canonical(p).ok());
     match (real, clean.file_name()) {
         (Some(real), Some(name)) if real.starts_with(folder) => real.join(name),
         _ => clean,
@@ -441,6 +449,7 @@ mod tests {
         assert_eq!(review.notes, [why]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_with_two_names_is_one_folder() {
         let dir = std::env::temp_dir().join(format!("pi-changes-{}", std::process::id()));

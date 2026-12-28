@@ -105,7 +105,7 @@ impl Host {
         if any_build {
             cmd.arg("--any-build");
         }
-        let out = cmd
+        let out = pi_platform::no_window(&mut cmd)
             .arg("--")
             .args(&s.serve_args)
             .stdin(Stdio::null())

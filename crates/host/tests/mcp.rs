@@ -4,10 +4,9 @@
 //! Needs `npm ci` in `protocol/recorder`. The servers, the model and the
 //! browser are stand-ins on this computer.
 
-#![cfg(unix)]
-
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +16,8 @@ use std::time::{Duration, Instant};
 #[path = "common/desk.rs"]
 mod desk;
 
-use desk::{Desk, PATIENCE, Talk, runs, stand_in, wait_until};
+use desk::os::alive as runs;
+use desk::{Desk, PATIENCE, Talk, stand_in, wait_until};
 use pi_session::{Host, McpClient, McpIntent, McpServers, McpStep, McpUpdate, Typed, new_server};
 use pi_session_protocol::{McpClientMessage, McpServer, McpServerState as State, NewMcpServer};
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ impl Desk {
     }
 
     /// The keys in the Keychain.
+    #[cfg(unix)]
     fn kept(&self) -> Vec<String> {
         let items = self.read("keychain.json");
         let items = items.as_object().cloned().unwrap_or_default();
@@ -38,7 +39,7 @@ impl Desk {
 
     /// What Pi in the terminal says about its servers.
     fn terminal(&self) -> Vec<(String, String)> {
-        let out = Command::new(self.dir.join("pi"))
+        let out = Command::new(self.pi())
             .args(["mcp", "list", "--json"])
             .current_dir(self.dir.join("user"))
             .output()
@@ -78,7 +79,7 @@ impl Desk {
     }
 
     fn in_terminal(&self, args: &[&str]) {
-        let mut pi = Command::new(self.dir.join("pi"));
+        let mut pi = Command::new(self.pi());
         let out = pi.arg("mcp").args(args).current_dir(self.dir.join("user"));
         assert!(out.output().unwrap().status.success(), "{args:?}");
     }
@@ -251,7 +252,7 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     assert_eq!(screen.shown.list, Some(vec![]));
     let notes = desk.dir.join("started");
     let command = format!(
-        "node '{}' stdio {} \"two words\" '' ~/x",
+        "node '{}' stdio '{}' \"two words\" '' ~/x",
         stand_in(),
         notes.display()
     );
@@ -262,8 +263,11 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     let saved = &saved["mcpServers"]["my-notes"];
     assert_eq!(saved["command"], "node");
     assert_eq!(saved["args"][3], "two words");
-    let mode = desk.config().metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = desk.config().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     assert_eq!(desk.terminal(), [("my-notes".into(), "connected".into())]);
 
     // In the session that ran before.
@@ -271,8 +275,11 @@ fn a_server_with_a_command_works_in_pi_everywhere() {
     talk.says("greet with my_notes", reply);
     let items = format!("{:?}", talk.room.chat.transcript.items);
     // Pi knows what ~ is.
-    let hello = format!("Hello from two words||{}/user/x", desk.dir.display());
-    assert!(items.contains(&hello), "{items}");
+    let user = desk.dir.join("user").join("x");
+    let hello = format!("Hello from two words||{}", user.display());
+    // Each \\ is written twice, or more often.
+    let bare = |text: &str| text.replace('\\', "");
+    assert!(bare(&items).contains(&bare(&hello)), "{items}");
 
     let again = plain("my_notes", "true");
     let (text, problem) = screen.want("my_notes", McpIntent::Add(Box::new(again)));
@@ -333,6 +340,8 @@ fn a_server_that_needs_a_sign_in_can_be_used_after_it() {
     talk.says("hi", "Nothing to do.");
     screen.begin("my-web", McpIntent::SignIn);
     let page = screen.page();
+    // Windows opens it in the browser that there is.
+    #[cfg(unix)]
     wait_until("Pi has opened it", || {
         std::fs::read_to_string(desk.dir.join("opened"))
             .is_ok_and(|all| all.lines().last() == Some(&page))
@@ -366,7 +375,8 @@ fn a_server_that_never_answers_holds_nothing_up() {
     let host = desk.host();
     let mut screen = Screen::open(&host, None);
     let notes = desk.dir.join("stuck");
-    let command = format!("sh -c 'echo $$ >> {}; exec sleep 1000'", notes.display());
+    let code = "require('fs').appendFileSync(process.argv[1], process.pid + '\\n'); setInterval(() => {}, 1e6)";
+    let command = format!("node -e \"{code}\" '{}'", notes.display());
     screen.add(plain("stuck", &command));
     wait_until("it runs", || desk.started("stuck").1 == 1);
 
@@ -410,7 +420,7 @@ fn a_server_can_be_removed_whatever_its_sign_in_is() {
     desk.in_terminal(&["remove", "my-web"]);
     screen.wait("it is gone", |s| s.list == Some(vec![]));
     let command = format!(
-        "node '{}' stdio {}",
+        "node '{}' stdio '{}'",
         stand_in(),
         desk.dir.join("started").display()
     );
@@ -464,7 +474,7 @@ fn a_sign_in_that_is_being_renewed_is_not_lost() {
     screen.add(plain("my-web", &url));
     screen.state("my-web", State::NeedsSignIn);
     screen.sign_in("my-web");
-    screen.add(plain("other", "true"));
+    screen.add(plain("other", "/no/such/program"));
     screen.state("other", State::Failed);
 
     // The server has given a new one, and Pi does not have it yet.
@@ -598,6 +608,7 @@ fn what_others_set_up_is_shown_as_it_is() {
     screen.wait("it is told", |s| !s.problems.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn keys_are_in_the_keychain_and_pi_reads_them_there() {
     let desk = Desk::with(true);
@@ -694,6 +705,7 @@ fn keys_are_in_the_keychain_and_pi_reads_them_there() {
 }
 
 /// macOS asks the user to unlock the Keychain, and the tool waits for that.
+#[cfg(unix)]
 #[test]
 fn nothing_else_waits_for_the_keychain() {
     let desk = Desk::with(true);
@@ -776,8 +788,11 @@ fn without_a_keychain_pi_reads_the_keys_in_its_file() {
     // As Pi makes it.
     let empty = r#"{"mcpServers": {}}"#;
     std::fs::write(desk.config(), empty).unwrap();
-    let readable = std::fs::Permissions::from_mode(0o644);
-    std::fs::set_permissions(desk.config(), readable).unwrap();
+    #[cfg(unix)]
+    {
+        let readable = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(desk.config(), readable).unwrap();
+    }
     let mut screen = Screen::open(&desk.host(), None);
     let typed = Typed {
         name: "keyed".into(),
@@ -787,6 +802,9 @@ fn without_a_keychain_pi_reads_the_keys_in_its_file() {
     };
     screen.add(new_server(&typed).unwrap());
     screen.state("keyed", State::Connected);
-    let mode = desk.config().metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = desk.config().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }

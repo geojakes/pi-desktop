@@ -4,17 +4,17 @@
 //! Needs `npm ci` in `protocol/recorder`. The providers are stand-ins on this
 //! computer, and so is the Keychain, but for the tests that are ignored.
 
-#![cfg(unix)]
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use host_conformance::{scratch_dir, write_program};
+use host_conformance::scratch_dir;
+use pi_platform::files::canonical;
 use pi_session::{
     Host, Intent, Message, Providers, ProvidersClient, ProvidersUpdate, Purpose, Room,
     SessionClient, SignIns, Starter, Step, Trouble, TroubleKind, Update, When, describe, now_ms,
@@ -24,6 +24,9 @@ use pi_session_protocol::{
     ProvidersClientMessage, Status,
 };
 use serde_json::{Value, json};
+
+#[path = "common/os.rs"]
+mod os;
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -185,6 +188,7 @@ fn answer(mut stream: &TcpStream, status: u16, kind: &str, body: &str) -> std::i
     )
 }
 
+#[cfg(unix)]
 /// Does what macOS's `security` does for the commands used here. Notes its
 /// arguments, as another program could see them.
 const SECURITY: &str = include_str!("common/security.py");
@@ -197,11 +201,18 @@ struct Desk {
 
 impl Desk {
     fn new(keychain: bool) -> Self {
-        let dir = scratch_dir().canonicalize().unwrap();
-        let tool = dir.join("security");
-        write_program(&tool, SECURITY);
-        // Not given, macOS would use the real one.
-        Self::with_tool(dir, if keychain { Some(tool) } else { None })
+        let dir = canonical(&scratch_dir()).unwrap();
+        #[cfg(unix)]
+        let tool = {
+            let tool = dir.join("security");
+            host_conformance::write_program(&tool, SECURITY);
+            // Not given, macOS would use the real one.
+            keychain.then_some(tool)
+        };
+        // Pi's own file has the keys there.
+        #[cfg(windows)]
+        let tool = (keychain && false).then(PathBuf::new);
+        Self::with_tool(dir, tool)
     }
 
     fn with_tool(dir: PathBuf, tool: Option<PathBuf>) -> Self {
@@ -227,18 +238,7 @@ impl Desk {
             .join(modules)
             .join("dist/cli.js");
         assert!(cli.exists(), "run `npm ci` in protocol/recorder first");
-        // None of the developer's own keys.
-        let script = format!(
-            "#!/bin/sh\necho \"$$ $*\" >> '{dir}/pis.log'\nexec env -i PATH=\"$PATH\" HOME='{dir}/user' PI_OFFLINE=1 \
-             PI_CODING_AGENT_DIR='{dir}/agent' STAND_IN='{provider}' \
-             NODE_OPTIONS='--import={dir}/redirect.mjs' \
-             ${{PI_HOST_SECURITY_TOOL:+PI_HOST_SECURITY_TOOL=\"$PI_HOST_SECURITY_TOOL\"}} \
-             $(cat '{dir}/variables') node '{cli}' \"$@\"\n",
-            dir = dir.display(),
-            cli = cli.display()
-        );
-        let pi = dir.join("pi");
-        write_program(&pi, &script);
+        let pi = pi(&dir, &cli, &provider);
         let mut serve_args = vec!["--pi-bin".into(), pi.display().to_string()];
         if let Some(tool) = tool {
             serve_args.extend(["--security-tool".into(), tool.display().to_string()]);
@@ -250,6 +250,11 @@ impl Desk {
             serve_args,
         };
         Self { dir, starter }
+    }
+
+    /// What runs Pi in the terminal.
+    fn pi(&self) -> PathBuf {
+        self.dir.join(if cfg!(windows) { "pi.cmd" } else { "pi" })
     }
 
     fn host(&self) -> Host {
@@ -269,8 +274,14 @@ impl Desk {
         self.read("agent/auth.json")
     }
 
-    /// The keys in the Keychain.
+    /// The keys in the Keychain, or, on Windows, in Pi's own file.
     fn kept(&self) -> Vec<String> {
+        if cfg!(windows) {
+            let auth = self.auth();
+            let all = auth.as_object().into_iter().flat_map(|all| all.values());
+            let keys = all.filter_map(|one| one["key"].as_str());
+            return keys.map(str::to_owned).collect();
+        }
         let items = self.read("keychain.json");
         let items = items.as_object().cloned().unwrap_or_default();
         items.values().map(|v| v.as_str().unwrap().into()).collect()
@@ -282,7 +293,7 @@ impl Desk {
     }
 
     fn terminal_says(&self, command: &str, provider: &str) -> String {
-        let out = Command::new(self.dir.join("pi"))
+        let out = Command::new(self.pi())
             .args(["auth", command, "--provider", provider])
             .output()
             .unwrap();
@@ -292,16 +303,9 @@ impl Desk {
     /// The Pis that run for the providers.
     fn helpers(&self) -> usize {
         let started = std::fs::read_to_string(self.dir.join("pis.log")).unwrap();
-        let mine = started.lines().filter(|l| l.contains("/providers.ts"));
-        mine.filter(|line| {
-            let pid = line.split(' ').next().unwrap();
-            let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
-            let stat = String::from_utf8_lossy(&ps.unwrap().stdout)
-                .trim()
-                .to_owned();
-            !stat.is_empty() && !stat.starts_with('Z')
-        })
-        .count()
+        let mine = started.lines().filter(|l| l.contains("providers.ts"));
+        mine.filter(|l| os::alive(l.split(' ').next().unwrap()))
+            .count()
     }
 
     /// Every file of the test but Pi's own and the Keychain.
@@ -322,12 +326,51 @@ impl Desk {
     }
 
     fn stop(&self) {
-        let pid = std::fs::read_to_string(self.starter.home.join("host.lock")).unwrap();
-        let _ = Command::new("kill").arg(pid.trim()).status();
+        os::ask_to_stop(&self.starter.home);
         wait_until("the host is gone", || {
             !self.starter.home.join("host.sock").exists()
         });
     }
+}
+
+/// The real Pi, with this provider and none of the developer's own keys.
+#[cfg(unix)]
+fn pi(dir: &Path, cli: &Path, provider: &str) -> PathBuf {
+    let script = format!(
+        "#!/bin/sh\necho \"$$ $*\" >> '{dir}/pis.log'\nexec env -i PATH=\"$PATH\" HOME='{dir}/user' PI_OFFLINE=1 \
+         PI_CODING_AGENT_DIR='{dir}/agent' STAND_IN='{provider}' \
+         NODE_OPTIONS='--import={dir}/redirect.mjs' \
+         ${{PI_HOST_SECURITY_TOOL:+PI_HOST_SECURITY_TOOL=\"$PI_HOST_SECURITY_TOOL\"}} \
+         $(cat '{dir}/variables') node '{cli}' \"$@\"\n",
+        dir = dir.display(),
+        cli = cli.display()
+    );
+    let pi = dir.join("pi");
+    host_conformance::write_program(&pi, &script);
+    pi
+}
+
+#[cfg(windows)]
+fn pi(dir: &Path, cli: &Path, provider: &str) -> PathBuf {
+    let user = dir.join("user").display().to_string();
+    let agent = dir.join("agent").display().to_string();
+    let env = [
+        ("USERPROFILE", user.clone()),
+        ("HOME", user),
+        ("PI_OFFLINE", "1".into()),
+        ("PI_CODING_AGENT_DIR", agent),
+        ("STAND_IN", provider.into()),
+    ];
+    let first = format!(
+        "for (const v of readFileSync({}, 'utf8').split(/\\s+/).filter(Boolean)) {{\n\
+           const at = v.indexOf('=');\n\
+           process.env[v.slice(0, at)] = v.slice(at + 1);\n\
+         }}\n\
+         await import(pathToFileURL({}));",
+        json!(dir.join("variables")),
+        json!(dir.join("redirect.mjs"))
+    );
+    os::npm_pi(dir, cli, &env, &first)
 }
 
 impl Drop for Desk {
@@ -465,6 +508,8 @@ impl Screen {
     }
 }
 
+// About the Keychain.
+#[cfg(unix)]
 #[test]
 fn a_key_from_the_app_works_in_pi_everywhere() {
     let desk = Desk::new(true);
@@ -526,6 +571,8 @@ fn a_key_from_the_app_works_in_pi_everywhere() {
     assert!(!desk.dir.join("deleted-in-use").exists());
 }
 
+// About the Keychain.
+#[cfg(unix)]
 #[test]
 fn a_key_that_could_not_be_deleted_is_not_forgotten() {
     let desk = Desk::new(true);
@@ -574,6 +621,8 @@ fn a_key_that_could_not_be_deleted_is_not_forgotten() {
     assert_eq!(desk.terminal_key(), "good-2");
 }
 
+// About the Keychain.
+#[cfg(unix)]
 #[test]
 fn closing_while_a_key_is_saved_leaves_one_that_works() {
     let desk = Desk::new(true);
@@ -841,7 +890,7 @@ fn an_account_signs_in_with_a_code() {
     // Without extensions: Pi 1.10.0 reads its models a second time in the
     // background for an extension that adds a provider, as its own for llama.cpp
     // does, and lists the models of every account until that is done.
-    let models = Command::new(desk.dir.join("pi"))
+    let models = Command::new(desk.pi())
         .args(["-ne", "--list-models"])
         .output()
         .unwrap();
@@ -937,6 +986,8 @@ fn what_terminal_pi_and_the_environment_say_is_shown() {
     assert_eq!(desk.auth(), json!({}));
 }
 
+// About the Keychain.
+#[cfg(unix)]
 #[test]
 fn a_locked_keychain_is_a_reason_not_a_loss() {
     let desk = Desk::new(true);
@@ -976,8 +1027,13 @@ fn without_a_keychain_the_key_is_in_pis_own_file() {
         assert!(changed > before);
     }
     let file = desk.dir.join("agent/auth.json");
-    let mode = file.metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    assert!(file.exists());
 }
 
 /// A session as a window shows it.
@@ -1152,7 +1208,9 @@ fn a_window_that_opens_later_knows_that_the_sign_in_is_new() {
     desk.stop();
     let host = desk.host();
     assert!(over(&host), "also after the host has started again");
-    assert!(!desk.everything_written().contains("good-1"));
+    if cfg!(unix) {
+        assert!(!desk.everything_written().contains("good-1"));
+    }
 
     // With Pi in the terminal.
     desk.write_auth(&json!({"anthropic": {"type": "api_key", "key": "revoked-2"}}));
@@ -1264,7 +1322,7 @@ impl Drop for RealKeychain {
 #[cfg(target_os = "macos")]
 #[ignore = "changes the user's default Keychain while it runs"]
 fn the_real_keychain_keeps_a_key() {
-    let dir = scratch_dir().canonicalize().unwrap();
+    let dir = canonical(&scratch_dir()).unwrap();
     let keychain = RealKeychain::new(&dir);
     let desk = Desk::with_tool(dir, None);
     let home = std::env::var("HOME").unwrap();

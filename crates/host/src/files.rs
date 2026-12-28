@@ -123,7 +123,11 @@ fn read(folder: &Path, limits: Limits) -> Listing {
         let Some(path) = path.to_str().filter(|p| can_be_written(p)) else {
             continue;
         };
-        let mut path = path.to_owned();
+        let mut path = if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_owned()
+        };
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             path.push('/');
         }
@@ -318,6 +322,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_that_leads_back_does_not_matter() {
         let dir = folder("links");

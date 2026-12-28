@@ -6,16 +6,17 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pi_platform::files::open_itself as open;
+use pi_platform::program;
 use pi_session_protocol::{ChangedFile, ChangedFileStatus as Status, NotShown};
 use sha2::{Digest, Sha256};
 
@@ -168,7 +169,7 @@ impl Git {
     }
 
     fn empty_tree(&self) -> Result<String, String> {
-        match self.ask(&["hash-object", "-t", "tree", "/dev/null"])? {
+        match self.ask(&["hash-object", "-t", "tree", "--stdin"])? {
             (Some(0), tree) => Ok(tree),
             _ => Err(refused()),
         }
@@ -261,8 +262,7 @@ impl Git {
             let old = String::from_utf8_lossy(entry.old_id);
             let args = ["diff", "--unified=3", "--no-ext-diff", "--no-textconv"];
             let mut cmd = self.command(&settings, &args);
-            cmd.args(["--no-color", &old, "--"])
-                .arg(OsStr::from_bytes(entry.new));
+            cmd.args(["--no-color", &old, "--"]).arg(named(entry.new));
             let most = (limits.one + NAMES) as u64;
             let (code, out) = process::read_from(&mut cmd, self.patience(), most)?;
             if code == Some(0) && !out.is_empty() {
@@ -294,7 +294,7 @@ impl Git {
     }
 
     fn full(&self, path: &[u8]) -> PathBuf {
-        self.folder.join(OsStr::from_bytes(path))
+        self.folder.join(named(path))
     }
 
     /// After `git rm --cached`, a file is still there but Git calls it both
@@ -362,7 +362,7 @@ impl Git {
         let targets = self.small_blobs(links.iter().map(|e| e.old_id))?;
         for link in links {
             let target = self.full(link.new).read_link();
-            let target = target.map(|t| t.into_os_string().into_vec());
+            let target = target.map(|t| as_git_writes(t.into_os_string()));
             if target.is_ok_and(|t| targets.get(link.old_id) == Some(&t)) {
                 same.insert(link.new);
             }
@@ -383,7 +383,7 @@ impl Git {
         let mut parts: Vec<&[&[u8]]> = in_parts(paths, NAMED_AT_ONCE);
         while let Some(part) = parts.pop() {
             let mut cmd = self.command(settings, args);
-            cmd.args(part.iter().map(|p| OsStr::from_bytes(p)));
+            cmd.args(part.iter().map(|p| named(p)));
             cmd.stderr(Stdio::null());
             let (code, out) = process::read_from(&mut cmd, self.patience(), u64::MAX)?;
             if code == Some(0) {
@@ -461,7 +461,7 @@ impl Git {
         let mut filtered: HashSet<Vec<u8>> = HashSet::new();
         for part in in_parts(&names, NAMED_AT_ONCE) {
             let mut cmd = self.command(settings, &["check-attr", "-z", "filter", "--"]);
-            cmd.args(part.iter().map(|p| OsStr::from_bytes(p)));
+            cmd.args(part.iter().map(|p| named(p)));
             let (code, out) = process::read_from(&mut cmd, self.patience(), u64::MAX)?;
             if code != Some(0) {
                 return Err(refused());
@@ -509,7 +509,7 @@ impl Git {
         let path = self.full(path);
         let meta = path.symlink_metadata().ok()?;
         let text = if meta.is_symlink() {
-            path.read_link().ok()?.into_os_string().into_vec()
+            as_git_writes(path.read_link().ok()?.into_os_string())
         } else if meta.len() > LARGE_FILE {
             return Some(told(None, Some(NotShown::Large)));
         } else {
@@ -564,13 +564,22 @@ const GIT_LOOKS_AT: usize = 8000;
 /// The mode of a link in Git.
 const LINK: &[u8] = b"120000";
 
-/// Opens a file, but not what may have taken its place: that must not be
-/// followed or waited for.
-fn open(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
+/// A name as Git gives it. On Windows that is UTF-8.
+#[cfg(unix)]
+fn named(name: &[u8]) -> &OsStr {
+    std::os::unix::ffi::OsStrExt::from_bytes(name)
+}
+#[cfg(windows)]
+fn named(name: &[u8]) -> OsString {
+    String::from_utf8_lossy(name).into_owned().into()
+}
+
+/// The other way around.
+fn as_git_writes(name: OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::into_vec(name);
+    #[cfg(windows)]
+    name.to_string_lossy().replace('\\', "/").into_bytes()
 }
 
 /// Splits a list so that the text of no part is longer than `most`, unless it
@@ -655,7 +664,7 @@ fn find(env: &Env) -> Option<PathBuf> {
     let path = env.get("PATH")?;
     // Others would be looked for in the session's folder.
     let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
-    let mut all = dirs.map(|dir| dir.join("git"));
+    let mut all = dirs.map(|dir| dir.join(program("git")));
     all.find(|git| is_executable(git) && !is_only_an_offer(git))
 }
 
@@ -862,9 +871,10 @@ fn quoted(name: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;

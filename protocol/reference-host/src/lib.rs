@@ -50,7 +50,6 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
@@ -58,6 +57,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pi_platform::socket::{self, UnixListener, UnixStream};
 use pi_session_protocol::{self as proto, ClientMessage, PiCommand, Status};
 use serde_json::{Value, json};
 
@@ -225,11 +225,7 @@ impl Host {
     pub fn run(self: &Arc<Self>) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&self.config.socket);
         let listener = UnixListener::bind(&self.config.socket)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.config.socket, std::fs::Permissions::from_mode(0o600))?;
-        }
+        pi_platform::files::make_private(&self.config.socket)?;
         self.lock().pi_version = self.probe_pi_version();
         {
             let host = self.clone();
@@ -652,7 +648,7 @@ impl Host {
                     break;
                 }
             }
-            let _ = writer.shutdown(std::net::Shutdown::Both);
+            socket::end(&writer);
         });
 
         let mut client_id: Option<String> = None;

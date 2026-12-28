@@ -1,9 +1,9 @@
 //! What pi-host adds to the protocol: sessions outlive the host process, and
 //! Pi starts the way the user's terminal would start it.
 
-#![cfg(unix)]
-
 mod common;
+#[path = "common/os.rs"]
+mod os;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +13,7 @@ use common::harness;
 use host_conformance::{
     Client, Launch, RunningHost, is_delta, lasting, record_type, write_program,
 };
+use os::alive;
 use serde_json::{Value, json};
 
 fn prompt(text: &str) -> Value {
@@ -64,17 +65,9 @@ fn read_written(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn alive(pid: &str) -> bool {
-    let out = Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()
-        .unwrap();
-    let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    !stat.is_empty() && !stat.starts_with('Z')
-}
-
 /// A `pi` that writes its process id to `pi.pid` in `dir`, then becomes Fake
 /// Pi.
+#[cfg(unix)]
 fn traced_pi(dir: &Path) -> PathBuf {
     let fake = fake_pi::binary_path().unwrap();
     script(
@@ -216,6 +209,7 @@ fn a_live_client_that_reads_slowly_still_gets_every_delta() {
 
 /// Kills the host and puts its journal back to an earlier copy, as a restored
 /// backup or a lost disk would.
+#[cfg(unix)]
 #[test]
 fn an_epoch_missing_from_a_restored_journal_is_not_reused() {
     let h = harness(&[]);
@@ -265,7 +259,7 @@ fn a_client_that_stops_reading_does_not_hold_up_the_others() {
     let host = h.start(&Launch::recording("tool-call").fake("LOOP", "1"));
     // Says hello and resumes, then never reads: its socket buffer fills.
     use std::io::Write;
-    let mut stuck = std::os::unix::net::UnixStream::connect(&*host.socket).unwrap();
+    let mut stuck = pi_platform::socket::connect(&host.socket).unwrap();
     stuck
         .write_all(b"{\"hello\":{\"protocol\":[1,1],\"client\":\"stuck\"}}\n{\"resumeFrom\":{\"journal\":\"x\",\"epoch\":0,\"seq\":0}}\n")
         .unwrap();
@@ -277,6 +271,7 @@ fn a_client_that_stops_reading_does_not_hold_up_the_others() {
     assert!(started.elapsed() < Duration::from_secs(15));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pi_left_behind_by_a_dead_host_is_stopped_first() {
     let h0 = harness(&[]);
@@ -297,6 +292,7 @@ fn a_pi_left_behind_by_a_dead_host_is_stopped_first() {
     assert!(!alive(old.trim()), "two Pis on one session");
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_stops_pi_and_tells_clients() {
     let mut h = harness(&[]);
@@ -334,12 +330,24 @@ fn one_journal_has_one_host() {
 fn a_pi_that_stops_reading_is_restarted() {
     let mut h = harness(&[]);
     let dir = host_conformance::scratch_dir();
-    h.fake_pi = script(
-        &dir,
-        "pi",
-        // Like Pi, it runs its tool in a process group of its own.
-        "#!/bin/bash\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\nset -m\nsleep 601 &\necho $! > tool.new; [ -e tool ] || mv tool.new tool\nexec sleep 600\n",
-    );
+    // Like Pi, it runs its tool in a process group of its own.
+    h.fake_pi = if cfg!(windows) {
+        let code = "import { spawn } from 'node:child_process';\n\
+                    import { renameSync, writeFileSync } from 'node:fs';\n\
+                    if (process.argv[2] === '--version') { console.log('1.10.0'); process.exit(); }\n\
+                    const wait = ['-e', 'setTimeout(() => {}, 600_000)'];\n\
+                    const tool = spawn(process.execPath, wait, { detached: true, stdio: 'ignore' });\n\
+                    writeFileSync('tool.new', String(tool.pid));\n\
+                    try { renameSync('tool.new', 'tool'); } catch {}\n\
+                    setTimeout(() => {}, 600_000);\n";
+        os::npm_program(&dir, "pi", code)
+    } else {
+        script(
+            &dir,
+            "pi",
+            "#!/bin/bash\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\nset -m\nsleep 601 &\necho $! > tool.new; [ -e tool ] || mv tool.new tool\nexec sleep 600\n",
+        )
+    };
     let host = h.start_in(dir.clone(), &Launch::default());
     let (mut a, _) = join_idle(&host, "a");
     // More than a pipe holds.
@@ -361,6 +369,7 @@ fn a_pi_that_stops_reading_is_restarted() {
     wait_until("the tool of the killed Pi is gone", || !alive(tool.trim()));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pi_that_hangs_on_its_version_does_not_hold_up_a_stop() {
     let dir = host_conformance::scratch_dir();
@@ -415,6 +424,7 @@ fn a_file_that_is_not_a_socket_is_left_alone() {
 
 /// The first line a client gets is Pi's own way of starting: which
 /// arguments and which environment.
+#[cfg(unix)]
 #[test]
 fn pi_starts_with_the_guard_its_session_and_the_shells_environment() {
     let dir = host_conformance::scratch_dir();
@@ -477,10 +487,17 @@ fn check_says_which_pi_runs_and_whether_it_is_supported() {
             .unwrap();
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let good = script(&dir, "good", "#!/bin/sh\necho 1.10.2\n");
+    let pi = |name: &str, version: &str| {
+        if cfg!(windows) {
+            os::npm_program(&dir, name, &format!("console.log('{version}')"))
+        } else {
+            script(&dir, name, &format!("#!/bin/sh\necho {version}\n"))
+        }
+    };
+    let good = pi("good", "1.10.2");
     let r = check(&good);
     assert_eq!((&r["ok"], &r["version"]), (&json!(true), &json!("1.10.2")));
-    let old = script(&dir, "old", "#!/bin/sh\necho 1.9.0\n");
+    let old = pi("old", "1.9.0");
     let r = check(&old);
     assert_eq!(r["ok"], false);
     assert!(r["problem"].as_str().unwrap().contains("1.9.0"), "{r}");

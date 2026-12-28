@@ -368,6 +368,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_changes_while_the_user_is_asked_counts() {
         let dir = host_conformance::scratch_dir();

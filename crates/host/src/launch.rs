@@ -2,20 +2,22 @@
 //! its version is supported, and the guard extension.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use nix::sys::stat::{Mode, umask};
+use pi_platform::{HOME, program};
 use pi_session_protocol::{PiCheck, PiVersions};
-use serde::{Deserialize, Serialize};
 
 use crate::journal::{Journal, JournalError};
-use crate::process;
+use crate::process::{self, Mode};
+
+#[cfg(unix)]
+mod shell;
+#[cfg(unix)]
+pub use shell::print_env;
 
 /// Pi versions this release was built for: from the first, up to but not
 /// including the second.
@@ -24,8 +26,6 @@ pub const PI_SUPPORTED: ([u64; 3], [u64; 3]) = ([1, 10, 0], [2, 0, 0]);
 const GUARD: &str = include_str!("../assets/guard.ts");
 const PROVIDERS: &str = include_str!("../assets/providers.ts");
 
-/// How long the user's shell gets to start and print its environment.
-const SHELL_WAIT: Duration = Duration::from_secs(10);
 /// How long `pi --version` gets.
 const VERSION_WAIT: Duration = Duration::from_secs(10);
 
@@ -33,96 +33,30 @@ pub type Env = BTreeMap<String, String>;
 
 /// This process's own environment. Entries that are not UTF-8 are left out.
 pub fn own_env() -> Env {
-    std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+    text_only(std::env::vars_os())
+}
+
+/// Without what is not UTF-8.
+fn text_only(all: impl IntoIterator<Item = (OsString, OsString)>) -> Env {
+    all.into_iter()
+        .filter_map(|(k, v)| Some((one_name(k.into_string().ok()?), v.into_string().ok()?)))
         .collect()
 }
 
-/// What Pi gets from the user's login shell, as it would in a terminal.
-#[derive(Serialize, Deserialize)]
-pub struct Shell {
-    pub env: Env,
-    /// In octal.
-    umask: String,
-}
-
-/// The environment and umask of the user's interactive login shell.
-///
-/// A program started by macOS rather than from a terminal has a short `PATH`
-/// and none of the user's exported keys. Tools such as nvm add themselves in
-/// `.zshrc`, which only an interactive shell reads, so this runs
-/// `$SHELL -i -l -c '<pi-host> print-env FILE'`, like VS Code does. The
-/// result comes back in a file, because start-up scripts may print anything
-/// and may leave background processes that hold the output open.
-pub fn shell_env(pi_host: &Path) -> Result<Shell, String> {
-    let shell = std::env::var_os("SHELL").or_else(|| {
-        let me = nix::unistd::User::from_uid(nix::unistd::getuid());
-        Some(me.ok()??.shell.into_os_string())
-    });
-    let shell = shell.ok_or("there is no login shell")?;
-    let file = std::env::temp_dir().join(format!(
-        "pi-host-env-{}-{:x}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos() as u64
-            ^ std::time::UNIX_EPOCH
-                .elapsed()
-                .map_or(0, |d| d.as_nanos() as u64)
-    ));
-    let result = run_shell(&shell, pi_host, &file);
-    let text = std::fs::read(&file);
-    let _ = std::fs::remove_file(&file);
-    result?;
-    let text = text.map_err(|e| format!("the shell did not run the command: {e}"))?;
-    let mut shell: Shell = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-    // These describe the helper shell, not the user's set-up.
-    for name in ["PWD", "OLDPWD", "SHLVL", "_", RESOLVING] {
-        shell.env.remove(name);
+/// Windows does not mind how a variable's name is written, and writes `Path`.
+/// This is how those are written that are looked up here.
+fn one_name(name: String) -> String {
+    const OURS: [&str; 5] = ["PATH", HOME, "PI_BIN", "PI_CODING_AGENT_DIR", "PATHEXT"];
+    let is = |own: &&str| cfg!(windows) && name.eq_ignore_ascii_case(own);
+    match OURS.iter().copied().find(is) {
+        Some(own) => own.to_owned(),
+        None => name,
     }
-    Ok(shell)
-}
-
-/// Set while the shell runs, so that start-up scripts can tell.
-const RESOLVING: &str = "PI_DESKTOP_RESOLVING_ENVIRONMENT";
-
-fn run_shell(shell: &OsStr, pi_host: &Path, file: &Path) -> Result<(), String> {
-    let quote = |p: &Path| -> Result<String, String> {
-        let p = p.to_str().ok_or("a path is not UTF-8")?;
-        // Quoted for sh, zsh, bash and fish alike.
-        if p.contains(['\'', '\\']) {
-            return Err(format!("cannot pass {p} to a shell"));
-        }
-        Ok(format!("'{p}'"))
-    };
-    let mut cmd = Command::new(shell);
-    cmd.args(["-i", "-l", "-c"])
-        .arg(format!("{} print-env {}", quote(pi_host)?, quote(file)?))
-        .env(RESOLVING, "1")
-        .stderr(Stdio::null());
-    // The exit status says nothing useful: a script may end with an error
-    // after the environment was written.
-    process::run(&mut cmd, SHELL_WAIT).map(|_| ())
-}
-
-/// `pi-host print-env FILE`: writes this process's environment and umask as
-/// JSON.
-pub fn print_env(file: &Path) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)?;
-    // There is no other way to read it. The file is open already.
-    let mode = umask(Mode::empty());
-    let shell = Shell {
-        env: own_env(),
-        umask: format!("{:o}", mode.bits()),
-    };
-    f.write_all(serde_json::to_string(&shell)?.as_bytes())
 }
 
 /// Pi's version, from `pi --version`.
 pub fn pi_version(pi: &Path, env: &Env) -> Result<String, String> {
-    let mut cmd = Command::new(pi);
+    let mut cmd = pi_command(pi);
     cmd.arg("--version").env_clear().envs(env);
     let out = process::run(&mut cmd, VERSION_WAIT)?;
     if out.code != Some(0) || out.stdout.is_empty() {
@@ -150,6 +84,52 @@ fn dotted(v: [u64; 3]) -> String {
     v.map(|n| n.to_string()).join(".")
 }
 
+/// What Pi's program can be called. npm makes a script for Windows, and beside
+/// it one without an ending, for Git Bash, which Windows cannot run.
+const PI: &[&str] = if cfg!(windows) {
+    &["pi.exe", "pi.cmd"]
+} else {
+    &["pi"]
+};
+
+/// How to run this Pi. On Windows, npm's script would run a second program,
+/// the command prompt, which also reads some characters in another way. So
+/// this runs what the script would.
+pub fn pi_command(pi: &Path) -> Command {
+    if cfg!(windows)
+        && let Some((node, code)) = behind_script(pi)
+    {
+        let mut cmd = Command::new(node);
+        cmd.arg(code);
+        return cmd;
+    }
+    Command::new(pi)
+}
+
+/// The Node and the JavaScript file that a script of npm's starts, as
+/// `"%_prog%"  "%dp0%\node_modules\…\cli.js" %*`.
+fn behind_script(script: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !script.extension()?.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let (dir, text) = (script.parent()?, std::fs::read_to_string(script).ok()?);
+    let line = text.lines().find(|l| l.trim_end().ends_with("%*"))?;
+    let code = line.split('"').find_map(|part| {
+        let part = part.strip_prefix("%dp0%").or(part.strip_prefix("%~dp0"))?;
+        let is_code = [".js", ".mjs", ".cjs"]
+            .iter()
+            .any(|end| part.ends_with(end));
+        is_code.then(|| {
+            part.trim_start_matches('\\')
+                .replace('\\', std::path::MAIN_SEPARATOR_STR)
+        })
+    });
+    let code = dir.join(code?);
+    let node = Some(dir.join("node.exe")).filter(|node| node.is_file());
+    code.is_file()
+        .then(|| (node.unwrap_or("node".into()), code))
+}
+
 /// Finds `pi`: the `PI_BIN` variable, then `pi` on the `PATH`, then the
 /// official installer's launcher.
 pub fn find_pi(env: &Env) -> Result<PathBuf, String> {
@@ -157,8 +137,9 @@ pub fn find_pi(env: &Env) -> Result<PathBuf, String> {
     let on_path = set("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(path))
-        .map(|dir| dir.join("pi"));
-    let installed = set("HOME").map(|home| Path::new(home).join(".pi/agent/bin/pi"));
+        .flat_map(|dir| PI.iter().map(move |pi| dir.join(pi)));
+    let installed = set(HOME).map(|home| Path::new(home).join(".pi/agent/bin"));
+    let installed = installed.map(|dir| dir.join(program("pi")));
     set("PI_BIN")
         .map(PathBuf::from)
         .into_iter()
@@ -169,9 +150,14 @@ pub fn find_pi(env: &Env) -> Result<PathBuf, String> {
 }
 
 pub fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    path.is_file()
 }
 
 /// The Pi that would run, and the environment it gets.
@@ -184,7 +170,7 @@ pub struct Found {
     /// Or why it did not say.
     pub version: Result<String, String>,
     /// Changes when Pi is updated.
-    file: Option<(u64, i64, i64)>,
+    file: Option<FileId>,
 }
 
 impl Found {
@@ -233,11 +219,25 @@ impl Found {
     }
 }
 
-fn file_id(path: &Path) -> Option<(u64, i64, i64)> {
+type FileId = (u64, i64, i64);
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let m = path.metadata().ok()?;
     // npm gives its files an old modification time, so use the change time.
     Some((m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::fs::MetadataExt;
+    // npm writes its script anew, but it is the same for every version. The
+    // code is not.
+    let code = behind_script(path).map(|(_, code)| code);
+    let m = code.as_deref().unwrap_or(path).metadata().ok()?;
+    let times = (m.creation_time() as i64, m.last_write_time() as i64);
+    Some((m.file_size(), times.0, times.1))
 }
 
 /// Finds Pi, and remembers the result: a login shell and `pi --version` can
@@ -275,13 +275,27 @@ impl PiFinder {
 }
 
 /// The environment Pi gets.
+#[cfg(windows)]
+fn environment(login: bool) -> (Env, Option<Mode>) {
+    let mut env = own_env();
+    if login {
+        match process::users_env() {
+            // What only this process has stays, such as `PI_BIN`.
+            Ok(now) => env.extend(text_only(now)),
+            Err(e) => pi_session_wire::log!("pi-host: could not read your environment: {e}"),
+        }
+    }
+    (env, None)
+}
+
+/// The environment Pi gets.
+#[cfg(unix)]
 fn environment(login: bool) -> (Env, Option<Mode>) {
     if login {
         let me = std::env::current_exe().map_err(|e| e.to_string());
-        match me.and_then(|me| shell_env(&me)) {
+        match me.and_then(|me| shell::shell_env(&me)) {
             Ok(shell) => {
-                let mode = u16::from_str_radix(&shell.umask, 8).ok();
-                let mode = mode.map(|m| Mode::from_bits_truncate(m.into()));
+                let mode = shell.umask();
                 return (shell.env, mode);
             }
             Err(e) => {
@@ -386,5 +400,33 @@ mod tests {
         ] {
             assert!(!is_supported(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn what_a_script_of_npms_runs() {
+        let dir = std::env::temp_dir().join(format!("pi-npm-{}", std::process::id()));
+        let code = dir.join("node_modules/pi/dist/cli.js");
+        std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+        std::fs::write(&code, "").unwrap();
+        // As npm 11 and pnpm 10 write them.
+        let npm = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\n\
+            SETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n\
+            ) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & \
+            goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \
+            \"%dp0%\\node_modules\\pi\\dist\\cli.js\" %*\r\n";
+        let pnpm = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \
+            \"%~dp0\\node_modules\\pi\\dist\\cli.js\" %*\r\n) ELSE (\r\n)\r\n";
+        let script = dir.join("pi.cmd");
+        for text in [npm, pnpm] {
+            std::fs::write(&script, text).unwrap();
+            assert_eq!(behind_script(&script), Some(("node".into(), code.clone())));
+        }
+        std::fs::write(dir.join("node.exe"), "").unwrap();
+        let own = Some((dir.join("node.exe"), code));
+        assert_eq!(behind_script(&script), own);
+        // One that somebody wrote.
+        std::fs::write(&script, "@wsl pi %*\r\n").unwrap();
+        assert_eq!(behind_script(&script), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
