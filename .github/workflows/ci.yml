@@ -179,6 +179,13 @@ jobs:
         run: cd protocol/recorder && npm ci
       # The app itself and its updates do not run on Windows yet.
       - run: cargo clippy --workspace --exclude pi-desktop --exclude pi-update --all-targets -- -D warnings
+      - name: TEMPORARY, look for a rare failure
+        if: always()
+        shell: bash
+        run: |
+          for i in $(seq 25); do
+            cargo test -q -p pi-host --test mcp -- a_change_in one_thing a_server_with what_others > out.txt 2>&1 || { echo "== $i"; grep -v "^$" out.txt | tail -40; }
+          done
       - run: cargo test --workspace --exclude pi-desktop --exclude pi-update --no-fail-fast
       # Such a program would also hold up the cache of the build.
       - name: The tests leave no program behind
@@ -186,7 +193,7 @@ jobs:
         shell: powershell
         run: |
           Start-Sleep 5
-          $left = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$PWD\target\*" }
+          $left = Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.CommandLine)" -like "*$PWD\target\*" -or $_.Name -in "fake-pi.exe", "pi-host.exe" }
           foreach ($p in $left) {
             $threads = (Get-Process -Id $p.ProcessId).Threads | ForEach-Object { "$($_.ThreadState)/$($_.WaitReason)" }
             "$($p.ProcessId) of $($p.ParentProcessId), $($p.CreationDate.ToUniversalTime().ToString("HH:mm:ss.fff")), $($threads -join " "): $($p.CommandLine)"

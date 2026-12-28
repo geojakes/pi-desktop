@@ -174,7 +174,10 @@ impl Drop for Desk {
         }
         let _ = self.others.kill();
         let _ = self.others.wait();
-        if !std::thread::panicking() {
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.starter.home.join("pi-host.log"));
+            println!("pi-host.log:\n{}", log.unwrap_or_default());
+        } else {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
