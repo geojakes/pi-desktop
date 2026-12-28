@@ -195,31 +195,18 @@ jobs:
       - name: Install Pi
         shell: powershell
         run: |
-          $before = [Environment]::GetEnvironmentVariable("Path", "User")
+          # As on a PC without Node: the installer then brings its own.
+          $env:Path = ($env:Path -split ";" | Where-Object { $_ -and -not (Test-Path (Join-Path $_ "node.exe")) }) -join ";"
           irm https://pi.dev/install.ps1 | iex
           $after = [Environment]::GetEnvironmentVariable("Path", "User")
-          "PATH of the user before: $before"
-          "PATH of the user after: $after"
           $places = @($after -split ";") + @("$env:USERPROFILE\.pi\agent\bin")
           $pi = $places | Where-Object { $_ } | ForEach-Object { Join-Path $_ "pi.cmd" } |
             Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $pi) { throw "there is no pi.cmd" }
           "--- $pi"
           Get-Content $pi
-          $folder = Split-Path $pi
-          "--- the launcher"
-          Get-Content (Join-Path $folder "pi-launcher.js")
-          "--- what is there"
-          Get-ChildItem (Split-Path $folder) -Recurse -Depth 3 | Where-Object { $_.FullName -notmatch "node_modules" } | ForEach-Object { $_.FullName }
-          foreach ($i in 1..3) { (Measure-Command { & $pi --version | Out-Default }).TotalSeconds }
-          "with an empty input:"
-          (Measure-Command { "" | & $pi --version | Out-Default }).TotalSeconds
           "INSTALLED_PI=$pi" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - run: cargo build -p pi-host
-      - run: cargo run -q -p pi-host -- check
-        continue-on-error: true
-      - run: cargo run -q -p pi-host -- check --login-env
-        continue-on-error: true
+      - run: cargo run -p pi-host -- check --login-env
       - run: cargo test -p pi-host --test windows -- --ignored --nocapture
 
   typescript:

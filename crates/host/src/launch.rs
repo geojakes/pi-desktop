@@ -26,8 +26,9 @@ pub const PI_SUPPORTED: ([u64; 3], [u64; 3]) = ([1, 10, 0], [2, 0, 0]);
 const GUARD: &str = include_str!("../assets/guard.ts");
 const PROVIDERS: &str = include_str!("../assets/providers.ts");
 
-/// How long `pi --version` gets.
-const VERSION_WAIT: Duration = Duration::from_secs(10);
+/// How long `pi --version` gets. On Windows, a virus scanner looks at every
+/// file of a Pi that was just installed: that took more than 10 seconds once.
+const VERSION_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 10 });
 
 pub type Env = BTreeMap<String, String>;
 
@@ -242,8 +243,12 @@ fn file_id(path: &Path) -> Option<FileId> {
 fn file_id(path: &Path) -> Option<FileId> {
     use std::os::windows::fs::MetadataExt;
     // npm writes its script anew, but it is the same for every version. The
-    // code is not.
-    let code = behind_script(path).map(|(_, code)| code);
+    // code is not. That of Pi's own installer looks here for the version.
+    let code = behind_script(path).map(|(_, code)| {
+        let version = path.join("../../install/current-version");
+        let is_launcher = code.ends_with("pi-launcher.js") && version.is_file();
+        if is_launcher { version } else { code }
+    });
     let m = code.as_deref().unwrap_or(path).metadata().ok()?;
     let times = (m.creation_time() as i64, m.last_write_time() as i64);
     Some((m.file_size(), times.0, times.1))
