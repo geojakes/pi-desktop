@@ -197,7 +197,9 @@ jobs:
         run: |
           # As on a PC without Node: the installer then brings its own.
           $env:Path = ($env:Path -split ";" | Where-Object { $_ -and -not (Test-Path (Join-Path $_ "node.exe")) }) -join ";"
-          irm https://pi.dev/install.ps1 | iex
+          $script = irm https://pi.dev/install.ps1
+          $script
+          $script | iex
           $after = [Environment]::GetEnvironmentVariable("Path", "User")
           $places = @($after -split ";") + @("$env:USERPROFILE\.pi\agent\bin")
           $pi = $places | Where-Object { $_ } | ForEach-Object { Join-Path $_ "pi.cmd" } |
