@@ -992,7 +992,19 @@ mod tests {
         fs::create_dir(&lock).unwrap();
         assert!(PiLock::take(&file).is_err(), "somebody holds it");
         let old = SystemTime::now() - LOCK_LEFT - Duration::from_secs(1);
-        fs::File::open(&lock).unwrap().set_modified(old).unwrap();
+        let mut folder = fs::OpenOptions::new();
+        #[cfg(unix)]
+        folder.read(true);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            // What it takes to open a folder.
+            std::os::windows::fs::OpenOptionsExt::custom_flags(
+                folder.write(true),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            );
+        }
+        folder.open(&lock).unwrap().set_modified(old).unwrap();
         drop(PiLock::take(&file).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }

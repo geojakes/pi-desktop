@@ -391,13 +391,20 @@ mod tests {
     fn unusual_names() {
         let dir = folder("names");
         // Decomposed, as some programs on a Mac write it.
-        for name in ["A\u{308}pfel", "a\nb", "a \"b\"", "a\"b", "c d"] {
+        let mut names = vec!["A\u{308}pfel", "c d"];
+        // Windows has no files with such names.
+        if !cfg!(windows) {
+            names.extend(["a\nb", "a \"b\"", "a\"b"]);
+        }
+        for name in &names {
             put(&dir, name, "");
         }
         assert_eq!(find(&dir, "\u{e4}pf"), ["A\u{308}pfel"]);
         let mut all = find(&dir, "");
         all.sort();
-        assert_eq!(all, ["A\u{308}pfel", "a\"b", "c d"]);
+        names.retain(|name| !name.contains('\n') && !name.contains(" \""));
+        names.sort();
+        assert_eq!(all, names);
         fs::remove_dir_all(dir).unwrap();
     }
 }

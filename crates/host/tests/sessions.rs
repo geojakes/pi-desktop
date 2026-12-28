@@ -357,8 +357,9 @@ fn quitting_the_app_leaves_the_session_running() {
     assert_eq!(desk.pis("app").len(), 1, "the same Pi all along");
     // No terminal session: Pi's file is in the app's own folder.
     let args = &desk.pis("app")[0];
-    let own = format!("sessions/{}/pi", *session.id);
-    assert!(args.contains("--session-dir") && args.contains(&own));
+    let own = Path::new("sessions").join(&*session.id).join("pi");
+    let own = own.to_str().unwrap();
+    assert!(args.contains("--session-dir") && args.contains(own));
 }
 
 #[test]
@@ -771,7 +772,7 @@ fn a_folder_with_its_own_settings_needs_the_users_trust() {
         panic!()
     };
     assert_eq!(asks.code, "trustNeeded");
-    let file = desk.dir.join("yes/.pi/settings.json");
+    let file = desk.dir.join("yes").join(".pi").join("settings.json");
     assert_eq!(asks.resources, [file.display().to_string()]);
     assert_eq!(host.sessions().unwrap().len(), 1, "nothing was made");
 
@@ -1615,13 +1616,21 @@ fn the_sidebar_hears_of_every_change() {
     list_until(&lists, "rest", |l| l.sessions[0].status == Status::Idle);
 
     // The latest prompt is first. Making a session counts too.
-    desk.create(&host, "other");
+    let other = desk.create(&host, "other");
     let titles = |l: &SessionList| -> Vec<Option<String>> {
         l.sessions.iter().map(|s| s.title.clone()).collect()
     };
     let list = list_until(&lists, "two sessions", |l| l.sessions.len() == 2);
     assert_eq!(titles(&list), [None, Some("list the files here".into())]);
 
+    if cfg!(windows) {
+        // A folder cannot be renamed there while a program works in it.
+        host.stop(&other.id).unwrap();
+        list_until(&lists, "Pi has stopped", |l| {
+            let other = l.sessions.iter().find(|s| s.id == other.id);
+            other.unwrap().status == Status::Stopped
+        });
+    }
     std::fs::rename(desk.dir.join("other"), desk.dir.join("moved")).unwrap();
     list_until(&lists, "the folder is missing", |l| l.folders[1].missing);
     host.change(&app.id, &rename("Files")).unwrap();
@@ -1815,6 +1824,8 @@ fn a_stop_is_also_for_prompts_that_wait() {
     w.ask("Say hello");
 }
 
+// Windows lets nobody move a folder while a program works in it.
+#[cfg(unix)]
 #[test]
 fn a_turn_can_be_stopped_when_the_folder_is_gone() {
     let desk = Desk::new(&[("app", "abort 1")]);
@@ -1879,7 +1890,7 @@ fn sessions_from_before_titles_get_theirs() {
 #[test]
 fn folders_in_the_sidebar() {
     let desk = Desk::new(&[("app", "chat 0"), ("empty", "chat 0")]);
-    let settings = desk.dir.join("app/.pi/settings.json");
+    let settings = desk.dir.join("app").join(".pi").join("settings.json");
     std::fs::create_dir(desk.dir.join("app/.pi")).unwrap();
     std::fs::write(&settings, "{}").unwrap();
     let host = desk.host();
@@ -2075,6 +2086,13 @@ fn an_answer_is_kept_but_never_typed_text() {
     files(&desk.starter.home, &mut found);
     assert!(found.iter().any(|f| f.ends_with("journal.db")));
     for file in found {
+        // Windows lets nobody read these: the lock is empty, and the other one
+        // holds the numbers of pages.
+        if cfg!(windows)
+            && (file.ends_with("host.lock") || file.extension() == Some("db-shm".as_ref()))
+        {
+            continue;
+        }
         let bytes = std::fs::read(&file).unwrap();
         let hit = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
         assert!(!hit, "{} has the typed text", file.display());

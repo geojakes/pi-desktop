@@ -95,7 +95,12 @@ impl Desk {
 /// Everything under a folder but Pi's own files.
 fn everything_written(dir: &Path) -> String {
     let mut all = String::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
+    let entries = match std::fs::read_dir(dir) {
+        // One of Pi's locks, which has just gone.
+        Err(_) if !dir.exists() => return all,
+        entries => entries.unwrap(),
+    };
+    for entry in entries {
         let path = entry.unwrap().path();
         if path.is_dir() {
             all += &everything_written(&path);

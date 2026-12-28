@@ -1023,11 +1023,8 @@ fn invalid_answer(dialog: &OpenDialog, answer: &proto::Answer) -> Option<String>
 
 /// A random journal id: 128 bits from the system's random source.
 fn new_journal_id() -> String {
-    use std::io::Read;
     let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .expect("read /dev/urandom");
+    pi_platform::random(&mut bytes).expect("random bytes");
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("j-{hex}")
 }

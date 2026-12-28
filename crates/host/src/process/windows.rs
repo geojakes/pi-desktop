@@ -523,12 +523,12 @@ mod tests {
         };
         std::fs::remove_file(file).unwrap();
         let leader = pid_of(&child);
-        assert_eq!(
-            members(&jobs().as_ref().unwrap()[&leader.0]).unwrap().len(),
-            2
-        );
+        // Windows adds a program for the console that nobody sees.
+        let both = |found: &[Pid]| found.contains(&leader) && found.contains(&grandchild);
+        let of_job = members(&jobs().as_ref().unwrap()[&leader.0]).unwrap();
+        assert!(both(&of_job), "{of_job:?}");
         // As a later host finds them, which has no job.
-        assert_eq!(tree(leader), [leader, grandchild]);
+        assert!(both(&tree(leader)), "{:?}", tree(leader));
 
         assert!(!kill_unless(leader, &|| true));
         assert!(started(leader).is_some() && started(grandchild).is_some());

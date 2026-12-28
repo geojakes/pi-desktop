@@ -95,6 +95,39 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes a folder with all that is in it. On Windows a file cannot go while
+/// anybody has it open, so this waits a moment for those who are about to
+/// close it, and for a virus scanner.
+pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION,
+        };
+        const IN_USE: [u32; 3] = [
+            ERROR_ACCESS_DENIED,
+            ERROR_DIR_NOT_EMPTY,
+            ERROR_SHARING_VIOLATION,
+        ];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::remove_dir_all(path) {
+                Err(e)
+                    if e.raw_os_error()
+                        .is_some_and(|c| IN_USE.contains(&(c as u32)))
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::remove_dir_all(path)
+}
+
 /// Opens a file to read, but not what may have taken its place: a link is not
 /// followed, and a pipe not waited for. What was opened may then not be a file.
 pub fn open_itself(path: &Path) -> io::Result<File> {
@@ -136,6 +169,27 @@ pub fn is_socket(meta: &Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_goes_once_its_files_are_closed() {
+        let dir = std::env::temp_dir().join(format!("pp-gone-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        // SQLite does not let others delete its files, nor does this.
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        let options = options.write(true).create(true);
+        let file = options.open(dir.join("a/b")).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(file);
+        });
+        remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+        reader.join().unwrap();
+        let missing = remove_dir_all(&dir).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn a_path_loses_the_prefix_of_windows_only_if_it_means_the_same() {

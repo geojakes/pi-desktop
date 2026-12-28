@@ -246,6 +246,8 @@ pub fn ago(then_ms: u64, now_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use serde_json::json;
 
@@ -332,7 +334,10 @@ mod tests {
     fn folders_with_the_same_name_can_be_told_apart() {
         let all = ["/a/api", "/b/api", "/x/b/api", "/a/web", "/"];
         let names: Vec<_> = all.iter().map(|f| name(f, &all)).collect();
-        assert_eq!(names, ["a/api", "/b/api", "x/b/api", "web", "/"]);
+        let expected = ["a/api", "/b/api", "x/b/api", "web", "/"];
+        for (name, expected) in names.iter().zip(expected) {
+            assert_eq!(Path::new(name), Path::new(expected));
+        }
     }
 
     #[test]

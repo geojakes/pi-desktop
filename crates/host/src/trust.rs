@@ -131,7 +131,8 @@ mod tests {
         let trust = |dir: &Path, value: &str| {
             fs::write(
                 agent.join("trust.json"),
-                format!("{{\"{}\": {value}}}", dir.display()),
+                // With the backslashes of Windows written as JSON has them.
+                format!("{{{:?}: {value}}}", dir.to_str().unwrap()),
             )
             .unwrap()
         };

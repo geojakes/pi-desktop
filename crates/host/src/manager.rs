@@ -643,7 +643,7 @@ impl Manager {
     }
 
     fn remove_files(&self, id: &str) -> Result<(), Problem> {
-        match std::fs::remove_dir_all(self.dir(id)) {
+        match pi_platform::files::remove_dir_all(&self.dir(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }

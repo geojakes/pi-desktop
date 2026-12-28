@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+getrandom = "0.4"
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", features = ["socket", "user"] }
 

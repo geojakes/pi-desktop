@@ -31,3 +31,8 @@ pub const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 pub fn program(name: &str) -> PathBuf {
     format!("{name}{}", std::env::consts::EXE_SUFFIX).into()
 }
+
+/// Fills `bytes` from the system's source of randomness.
+pub fn random(bytes: &mut [u8]) -> std::io::Result<()> {
+    getrandom::fill(bytes).map_err(std::io::Error::other)
+}

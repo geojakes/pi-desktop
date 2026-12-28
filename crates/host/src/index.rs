@@ -652,6 +652,7 @@ mod tests {
         let about = "SELECT count(*), (SELECT user_version FROM pragma_user_version) FROM sessions";
         let about = copy.query_row(about, [], |r| Ok((r.get(0)?, r.get(1)?)));
         assert_eq!(about.unwrap(), (2, 1));
+        drop(copy);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
