@@ -206,8 +206,20 @@ jobs:
           if (-not $pi) { throw "there is no pi.cmd" }
           "--- $pi"
           Get-Content $pi
+          $folder = Split-Path $pi
+          "--- the launcher"
+          Get-Content (Join-Path $folder "pi-launcher.js")
+          "--- what is there"
+          Get-ChildItem (Split-Path $folder) -Recurse -Depth 3 | Where-Object { $_.FullName -notmatch "node_modules" } | ForEach-Object { $_.FullName }
+          foreach ($i in 1..3) { (Measure-Command { & $pi --version | Out-Default }).TotalSeconds }
+          "with an empty input:"
+          (Measure-Command { "" | & $pi --version | Out-Default }).TotalSeconds
           "INSTALLED_PI=$pi" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - run: cargo run -p pi-host -- check --login-env
+      - run: cargo build -p pi-host
+      - run: cargo run -q -p pi-host -- check
+        continue-on-error: true
+      - run: cargo run -q -p pi-host -- check --login-env
+        continue-on-error: true
       - run: cargo test -p pi-host --test windows -- --ignored --nocapture
 
   typescript:

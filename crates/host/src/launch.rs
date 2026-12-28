@@ -107,7 +107,8 @@ pub fn pi_command(pi: &Path) -> Command {
 }
 
 /// The Node and the JavaScript file that a script of npm's starts, as
-/// `"%_prog%"  "%dp0%\node_modules\…\cli.js" %*`.
+/// `"%_prog%"  "%dp0%\node_modules\…\cli.js" %*`, or one of Pi's own
+/// installer, as `"%node%" "%~dp0pi-launcher.js" %*`.
 fn behind_script(script: &Path) -> Option<(PathBuf, PathBuf)> {
     if !script.extension()?.eq_ignore_ascii_case("cmd") {
         return None;
@@ -125,7 +126,13 @@ fn behind_script(script: &Path) -> Option<(PathBuf, PathBuf)> {
         })
     });
     let code = dir.join(code?);
-    let node = Some(dir.join("node.exe")).filter(|node| node.is_file());
+    // The installer names the one that it has put there itself.
+    let set = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("SET \"node="));
+    let set = set.and_then(|l| l.strip_suffix('"')).map(PathBuf::from);
+    let node = set.into_iter().chain([dir.join("node.exe")]);
+    let node = { node }.find(|node| node.is_absolute() && node.is_file());
     code.is_file()
         .then(|| (node.unwrap_or("node".into()), code))
 }
@@ -426,6 +433,24 @@ mod tests {
         std::fs::write(dir.join("node.exe"), "").unwrap();
         let own = Some((dir.join("node.exe"), code));
         assert_eq!(behind_script(&script), own);
+        // As Pi's installer writes it. Then its Node is not on the `PATH`.
+        let launcher = dir.join("pi-launcher.js");
+        std::fs::write(&launcher, "").unwrap();
+        let managed = |node: &Path| {
+            let node = node.display();
+            let text = format!(
+                "@ECHO off\r\nSETLOCAL\r\nSET \"node={node}\"\r\n\
+                 \"%node%\" \"%~dp0pi-launcher.js\" %*\r\nSET \"pi_exit_code=%ERRORLEVEL%\"\r\n\
+                 EXIT /B %pi_exit_code%\r\n"
+            );
+            std::fs::write(&script, text).unwrap();
+            behind_script(&script)
+        };
+        let theirs = dir.join("their node.exe");
+        std::fs::write(&theirs, "").unwrap();
+        assert_eq!(managed(&theirs), Some((theirs, launcher.clone())));
+        std::fs::remove_file(dir.join("node.exe")).unwrap();
+        assert_eq!(managed(Path::new("node")), Some(("node".into(), launcher)));
         // One that somebody wrote.
         std::fs::write(&script, "@wsl pi %*\r\n").unwrap();
         assert_eq!(behind_script(&script), None);
