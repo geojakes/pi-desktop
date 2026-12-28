@@ -422,10 +422,15 @@ impl Pi {
         cmd.args(["list", "--json"]).stderr(Stdio::null());
         // Not successful if any server is not.
         let needless = || outdated.load(Ordering::SeqCst);
-        let out =
-            process::run_unless(&mut cmd, "", LIST_LIMIT, needless, self.is_renewing())?.stdout;
-        let report: Value = serde_json::from_str(&out)
-            .map_err(|_| "Pi did not say how the MCP servers are.".to_owned())?;
+        let out = process::run_unless(&mut cmd, "", LIST_LIMIT, needless, self.is_renewing())?;
+        let report: Value = serde_json::from_str(&out.stdout).map_err(|e| {
+            // Without the text, which can have a key in it.
+            let (code, size) = (out.code, out.stdout.len());
+            pi_session_wire::log!(
+                "pi-host: pi mcp list ended with {code:?} after {size} bytes: {e}"
+            );
+            "Pi did not say how the MCP servers are.".to_owned()
+        })?;
         let strings = |list: &Value| -> Vec<String> {
             let list = list.as_array().into_iter().flatten();
             list.filter_map(Value::as_str).map(str::to_owned).collect()
