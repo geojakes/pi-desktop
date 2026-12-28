@@ -918,6 +918,7 @@ fn pi_has_the_login_shells_umask() {
 }
 
 /// A Pi that takes a minute to exit is still there when the next host starts.
+/// Not on Windows, which ends it with its host.
 #[test]
 fn a_new_host_stops_the_pis_that_the_last_one_left() {
     let desk = Desk::new(&[
@@ -948,8 +949,13 @@ fn a_new_host_stops_the_pis_that_the_last_one_left() {
     )
     .unwrap();
     drop(db);
-    assert!(alive(&unloaded_pi));
-    assert!(alive(&pi) && alive(&gone_pi) && files.exists());
+    assert!(files.exists());
+    let pis = [&unloaded_pi, &pi, &gone_pi];
+    if cfg!(windows) {
+        wait_until("Windows has ended them", || !pis.iter().any(|pi| alive(pi)));
+    } else {
+        assert!(pis.iter().all(|pi| alive(pi)));
+    }
 
     let host = desk.host();
     host.delete(&unloaded.id).unwrap();
