@@ -180,6 +180,19 @@ jobs:
       # The app itself and its updates do not run on Windows yet.
       - run: cargo clippy --workspace --exclude pi-desktop --exclude pi-update --all-targets -- -D warnings
       - run: cargo test --workspace --exclude pi-desktop --exclude pi-update --no-fail-fast
+      # Such a program would also hold up the cache of the build.
+      - name: The tests leave no program behind
+        if: always()
+        shell: powershell
+        run: |
+          Start-Sleep 5
+          $left = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$PWD\target\*" }
+          foreach ($p in $left) {
+            $threads = (Get-Process -Id $p.ProcessId).Threads | ForEach-Object { "$($_.ThreadState)/$($_.WaitReason)" }
+            "$($p.ProcessId) of $($p.ParentProcessId), $($p.CreationDate.ToUniversalTime().ToString("HH:mm:ss.fff")), $($threads -join " "): $($p.CommandLine)"
+          }
+          $left | ForEach-Object { Stop-Process -Force -Id $_.ProcessId }
+          if ($left) { exit 1 }
 
   # The other way to install Pi there, which npm knows nothing about.
   pi-installer-windows:
