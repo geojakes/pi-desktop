@@ -418,19 +418,29 @@ impl Pi {
     /// Has Pi connect to all servers, until this is `outdated`. Returns also
     /// what is wrong with the file.
     fn look(&self, outdated: &AtomicBool) -> Result<(Vec<McpServer>, Vec<String>), String> {
-        let mut cmd = self.command();
-        cmd.args(["list", "--json"]).stderr(Stdio::null());
         // Not successful if any server is not.
         let needless = || outdated.load(Ordering::SeqCst);
-        let out = process::run_unless(&mut cmd, "", LIST_LIMIT, needless, self.is_renewing())?;
-        let report: Value = serde_json::from_str(&out.stdout).map_err(|e| {
-            // Without the text, which can have a key in it.
-            let (code, size) = (out.code, out.stdout.len());
-            pi_session_wire::log!(
-                "pi-host: pi mcp list ended with {code:?} after {size} bytes: {e}"
-            );
-            "Pi did not say how the MCP servers are.".to_owned()
-        })?;
+        let ask = || -> Result<Option<Value>, String> {
+            let mut cmd = self.command();
+            cmd.args(["list", "--json"]).stderr(Stdio::null());
+            let out = process::run_unless(&mut cmd, "", LIST_LIMIT, needless, self.is_renewing())?;
+            let report = serde_json::from_str(&out.stdout);
+            Ok(report
+                .inspect_err(|e| {
+                    // Without the text, which can have a key in it.
+                    let (code, size) = (out.code, out.stdout.len());
+                    pi_session_wire::log!(
+                        "pi-host: pi mcp list ended with {code:?} after {size} bytes: {e}"
+                    );
+                })
+                .ok())
+        };
+        // Once in a while Pi says nothing at all, and nobody would ask again.
+        let report = match ask()? {
+            None => ask()?,
+            report => report,
+        };
+        let report = report.ok_or("Pi did not say how the MCP servers are.")?;
         let strings = |list: &Value| -> Vec<String> {
             let list = list.as_array().into_iter().flatten();
             list.filter_map(Value::as_str).map(str::to_owned).collect()

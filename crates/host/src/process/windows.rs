@@ -333,7 +333,9 @@ pub fn spawn_leader(cmd: &mut Command) -> io::Result<Child> {
     // SAFETY: it was just made, and nobody else closes it.
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
     ends_with_us(&job, true)?;
-    // It starts nothing before it is in the job.
+    // It starts nothing before it is in the job. If this process is killed
+    // right now, the other one stays as it is, asleep: std can't yet start a
+    // program in a job (rust-lang/rust#114854).
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let mut child = cmd.spawn()?;
     // SAFETY: both are open.

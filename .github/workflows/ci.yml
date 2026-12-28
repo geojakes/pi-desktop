@@ -179,13 +179,6 @@ jobs:
         run: cd protocol/recorder && npm ci
       # The app itself and its updates do not run on Windows yet.
       - run: cargo clippy --workspace --exclude pi-desktop --exclude pi-update --all-targets -- -D warnings
-      - name: TEMPORARY, look for a rare failure
-        if: always()
-        shell: bash
-        run: |
-          for i in $(seq 25); do
-            cargo test -q -p pi-host --test mcp -- a_change_in one_thing a_server_with what_others > out.txt 2>&1 || { echo "== $i"; grep -v "^$" out.txt | tail -40; }
-          done
       - run: cargo test --workspace --exclude pi-desktop --exclude pi-update --no-fail-fast
       # Such a program would also hold up the cache of the build.
       - name: The tests leave no program behind
@@ -194,12 +187,15 @@ jobs:
         run: |
           Start-Sleep 5
           $left = Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath) $($_.CommandLine)" -like "*$PWD\target\*" -or $_.Name -in "fake-pi.exe", "pi-host.exe" }
+          $bad = $false
           foreach ($p in $left) {
-            $threads = (Get-Process -Id $p.ProcessId).Threads | ForEach-Object { "$($_.ThreadState)/$($_.WaitReason)" }
+            $threads = @((Get-Process -Id $p.ProcessId).Threads | ForEach-Object { "$($_.ThreadState)/$($_.WaitReason)" })
             "$($p.ProcessId) of $($p.ParentProcessId), $($p.CreationDate.ToUniversalTime().ToString("HH:mm:ss.fff")), $($threads -join " "): $($p.CommandLine)"
+            # Its host was killed while it started this one, see spawn_leader.
+            if (($threads -join " ") -ne "Wait/Suspended") { $bad = $true }
+            Stop-Process -Force -Id $p.ProcessId
           }
-          $left | ForEach-Object { Stop-Process -Force -Id $_.ProcessId }
-          if ($left) { exit 1 }
+          if ($bad) { exit 1 }
 
   # The other way to install Pi there, which npm knows nothing about.
   pi-installer-windows:
