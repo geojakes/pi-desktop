@@ -28,6 +28,32 @@ pub fn kill(pid: &str) {
     let _ = cmd.arg(pid.trim()).output();
 }
 
+/// Ends a host of one session: with a signal, or, on Windows, at once.
+pub fn end(pid: u32) {
+    if cfg!(windows) {
+        kill(&pid.to_string());
+    } else {
+        interrupt(pid);
+    }
+}
+
+/// Asks a program to end, with a signal or with Ctrl+Break. On Windows, it has
+/// to lead a process group.
+pub fn interrupt(pid: u32) {
+    #[cfg(unix)]
+    {
+        let mut kill = std::process::Command::new("kill");
+        assert!(kill.arg(pid.to_string()).status().unwrap().success());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+        // SAFETY: this only sends it.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
+        assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+    }
+}
+
 /// The process id of the host that serves this folder.
 pub fn host_pid(home: &Path) -> Option<String> {
     // Nobody can read a file that is locked on Windows.

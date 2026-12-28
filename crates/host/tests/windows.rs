@@ -59,16 +59,23 @@ fn a_real_pi_and_its_tool_do_not_outlive_their_host() {
     let desk = Desk::new();
     let host = desk.host();
     let mut talk = Talk::new(&desk, &host);
+    // A program of Windows and two of Git Bash, one of them behind another
+    // Bash. Those leave their parents.
     let code =
-        "require('fs').writeFileSync('tool', String(process.pid)); setInterval(() => {}, 1e6)";
-    let args = serde_json::json!({ "command": format!("node -e \"{code}\"") });
+        "require('fs').writeFileSync('tools', process.pid + '\\n'); setInterval(() => {}, 1e6)";
+    let command = format!(
+        "node -e \"{code}\" & until [ -s tools ]; do sleep 0.1; done; \
+         sleep 600 & cat /proc/$!/winpid >> tools; \
+         bash -c 'sleep 601 & cat /proc/$!/winpid >> tools; wait'"
+    );
+    let args = serde_json::json!({ "command": command });
     talk.room
         .send(format!("use bash {args}").as_str().into(), When::Soon);
-    let tool = desk.dir.join("project/tool");
-    wait_until("the tool runs", || {
-        std::fs::read_to_string(&tool).is_ok_and(|t| !t.is_empty())
-    });
-    let tool = std::fs::read_to_string(tool).unwrap();
+    let tools = desk.dir.join("project/tools");
+    let tools = || std::fs::read_to_string(&tools).unwrap_or_default();
+    wait_until("the tools run", || tools().lines().count() == 3);
+    let tools = tools();
+    assert!(tools.lines().all(os::alive), "{tools}");
     let pis = std::fs::read_to_string(desk.dir.join("pis.log")).unwrap();
     let pi = pis.lines().find(|l| l.contains("--mode rpc")).unwrap();
     let pi = pi.split(' ').next().unwrap();
@@ -80,5 +87,54 @@ fn a_real_pi_and_its_tool_do_not_outlive_their_host() {
     let mut talk = Talk::open(&host, &session);
     talk.says("hi", "Nothing to do.");
     assert!(!os::alive(pi), "two Pis would write to one conversation");
-    wait_until("the tool is gone", || !os::alive(&tool));
+    assert!(!tools.lines().any(os::alive), "a tool goes on: {tools}");
+}
+
+/// What a tool leaves when all ends well goes on: it can be a server that the
+/// user wanted.
+#[test]
+fn what_a_tool_leaves_goes_on_after_a_stop() {
+    let desk = Desk::new();
+    let host = desk.host();
+    let mut talk = Talk::new(&desk, &host);
+    let command = "(sleep 600 & cat /proc/$!/winpid > left) > /dev/null 2>&1; echo done";
+    let args = serde_json::json!({ "command": command });
+    talk.says(&format!("use bash {args}"), "done");
+    let left = std::fs::read_to_string(desk.dir.join("project/left")).unwrap();
+    host.stop(&talk.room.id).unwrap();
+    talk.until("Pi has stopped", |r| {
+        r.chat.status == pi_session_protocol::Status::Stopped
+    });
+    let lives = os::alive(&left);
+    os::kill(&left);
+    assert!(lives);
+}
+
+/// Pi as its own installer for Windows puts it there, with no other Node to be
+/// found. CI installs it, and names its `pi.cmd` in `INSTALLED_PI`.
+#[test]
+#[ignore = "needs a Pi of that installer"]
+fn a_pi_of_its_own_installer_works() {
+    let pi = std::env::var("INSTALLED_PI").unwrap();
+    let mut desk = Desk::new();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::split_paths(&path).filter(|dir| !dir.join("node.exe").exists());
+    let path = std::env::join_paths(path).unwrap().into_string().unwrap();
+    let user = desk.dir.join("user").display().to_string();
+    let agent = desk.dir.join("agent").display().to_string();
+    let env = [
+        ("PATH", path),
+        ("USERPROFILE", user.clone()),
+        ("HOME", user),
+        ("PI_OFFLINE", "1".into()),
+        ("PI_CODING_AGENT_DIR", agent),
+    ];
+    let program = env!("CARGO_BIN_EXE_pi-host");
+    desk.starter.pi_host = os::with_env(&desk.dir, "pi-host-alone", program, &env);
+    desk.starter.serve_args = vec!["--pi-bin".into(), pi];
+    let host = desk.host();
+    let check = host.pi(true).unwrap();
+    assert!(check.ok, "{check:?}");
+    let mut talk = Talk::new(&desk, &host);
+    talk.says("hi", "Nothing to do.");
 }

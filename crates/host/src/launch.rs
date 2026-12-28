@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pi_platform::{HOME, program};
+use pi_platform::HOME;
 use pi_session_protocol::{PiCheck, PiVersions};
 
 use crate::journal::{Journal, JournalError};
@@ -139,7 +139,9 @@ pub fn find_pi(env: &Env) -> Result<PathBuf, String> {
         .flat_map(|path| std::env::split_paths(path))
         .flat_map(|dir| PI.iter().map(move |pi| dir.join(pi)));
     let installed = set(HOME).map(|home| Path::new(home).join(".pi/agent/bin"));
-    let installed = installed.map(|dir| dir.join(program("pi")));
+    let installed = installed
+        .into_iter()
+        .flat_map(|dir| PI.iter().map(move |pi| dir.join(pi)));
     set("PI_BIN")
         .map(PathBuf::from)
         .into_iter()

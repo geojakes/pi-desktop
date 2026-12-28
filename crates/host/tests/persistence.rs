@@ -209,7 +209,6 @@ fn a_live_client_that_reads_slowly_still_gets_every_delta() {
 
 /// Kills the host and puts its journal back to an earlier copy, as a restored
 /// backup or a lost disk would.
-#[cfg(unix)]
 #[test]
 fn an_epoch_missing_from_a_restored_journal_is_not_reused() {
     let h = harness(&[]);
@@ -217,7 +216,7 @@ fn an_epoch_missing_from_a_restored_journal_is_not_reused() {
     let mut host = h.start(&launch);
     let (mut a, _) = join_idle(&host, "a");
     run(&mut a, "k-1");
-    // A clean stop leaves everything in the main file and its -wal.
+    // Everything is in the main file and its -wal.
     let files = ["journal.db", "journal.db-wal"];
     let copy = |from: &Path, to: &Path| {
         for f in files {
@@ -228,8 +227,7 @@ fn an_epoch_missing_from_a_restored_journal_is_not_reused() {
         }
         let _ = std::fs::remove_file(to.join("journal.db-shm"));
     };
-    let pid = host.pid().to_string();
-    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    os::end(host.pid());
     host.wait();
     let backup = host_conformance::scratch_dir();
     copy(&host.dir, &backup);
@@ -369,10 +367,18 @@ fn a_pi_that_stops_reading_is_restarted() {
     wait_until("the tool of the killed Pi is gone", || !alive(tool.trim()));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_pi_that_hangs_on_its_version_does_not_hold_up_a_stop() {
     let dir = host_conformance::scratch_dir();
+    #[cfg(windows)]
+    let pi = os::npm_program(
+        &dir,
+        "pi",
+        "import { renameSync, writeFileSync } from 'node:fs';\n\
+         writeFileSync('pid.new', String(process.pid)); renameSync('pid.new', 'pid');\n\
+         setInterval(() => {}, 1e6);\n",
+    );
+    #[cfg(unix)]
     let pi = script(
         &dir,
         "pi",
@@ -381,7 +387,14 @@ fn a_pi_that_hangs_on_its_version_does_not_hold_up_a_stop() {
             dir.display()
         ),
     );
-    let mut host = Command::new(env!("CARGO_BIN_EXE_pi-host"))
+    let mut host = Command::new(env!("CARGO_BIN_EXE_pi-host"));
+    #[cfg(windows)]
+    {
+        // Then Ctrl+Break is for this one alone.
+        use std::os::windows::process::CommandExt;
+        host.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut host = host
         .args([
             "session",
             "--journal",
@@ -395,14 +408,7 @@ fn a_pi_that_hangs_on_its_version_does_not_hold_up_a_stop() {
         .spawn()
         .unwrap();
     let version = read_written(&dir.join("pid"));
-    let host_pid = host.id().to_string();
-    assert!(
-        Command::new("kill")
-            .arg(host_pid)
-            .status()
-            .unwrap()
-            .success()
-    );
+    os::interrupt(host.id());
     wait_until("the host stops", || host.try_wait().unwrap().is_some());
     wait_until("the helper is gone", || !alive(version.trim()));
     std::fs::remove_dir_all(dir).unwrap();

@@ -34,8 +34,10 @@ pub fn gated(folder: &Path, env: &Env) -> Vec<PathBuf> {
         .filter(|p| p.exists())
         .collect();
     // The user's own skills, not a project's.
-    let own = env
-        .get(HOME)
+    // Pi asks for `HOME` first, on Windows too.
+    let set = |name: &str| env.get(name).filter(|v| !v.is_empty());
+    let own = set("HOME")
+        .or_else(|| set(HOME))
         .and_then(|home| canonical(Path::new(home)).ok())
         .map(|home| home.join(".agents/skills"));
     found.extend(

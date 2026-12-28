@@ -2,7 +2,7 @@
 //! that a program starts is in it too.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
@@ -15,28 +15,27 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_TIMEOUT,
+    ERROR_MORE_DATA, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
-    QueryInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
 
 // Not documented, but there since Windows XP. Debuggers and Process Explorer
 // use them, and Windows has no other way to do this to a whole process.
@@ -126,56 +125,80 @@ fn jobs() -> MutexGuard<'static, Option<HashMap<i32, OwnedHandle>>> {
     JOBS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Kills a leader and everything that it has started.
+/// Kills a leader and everything that it has started, but not the user's
+/// browser: a page that a program opens is in its job if no browser ran yet.
 pub fn kill_tree(leader: Pid) {
-    if let Some(job) = jobs().as_ref().and_then(|jobs| jobs.get(&leader.0)) {
+    let jobs = jobs();
+    let Some(job) = jobs.as_ref().and_then(|jobs| jobs.get(&leader.0)) else {
+        // From an earlier pi-host, whose end was the end of all the others.
+        kill(leader);
+        return;
+    };
+    let browser = browser();
+    let mut known = HashSet::new();
+    let mut spared = false;
+    // Until none has started another one in the meantime.
+    while let Ok(members) = members(job) {
+        let new: Vec<_> = members.into_iter().filter(|p| known.insert(p.0)).collect();
+        if new.is_empty() {
+            break;
+        }
+        for pid in new {
+            if is_program(pid, browser.as_deref()) {
+                spared = true;
+            } else {
+                kill(pid);
+            }
+        }
+    }
+    if !spared {
         // SAFETY: the job is open.
         unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-        return;
-    }
-    // Started by an earlier pi-host, whose jobs have no name.
-    for pid in tree(leader) {
-        if let Some(process) = open(pid, PROCESS_TERMINATE) {
-            // SAFETY: the process is open.
-            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-        }
     }
 }
 
-/// A process and all that it has started, as far as those in between are
-/// still there.
-fn tree(leader: Pid) -> Vec<Pid> {
-    // (pid, parent) of every process.
-    let mut all = Vec::new();
-    // SAFETY: the entry says its own size, and is read only after a success.
-    unsafe {
-        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if list != INVALID_HANDLE_VALUE {
-            let list = OwnedHandle::from_raw_handle(list);
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            let mut more = Process32FirstW(list.as_raw_handle(), &mut entry);
-            while more != 0 {
-                all.push((entry.th32ProcessID as i32, entry.th32ParentProcessID as i32));
-                more = Process32NextW(list.as_raw_handle(), &mut entry);
-            }
-        }
+fn kill(pid: Pid) {
+    if let Some(process) = open(pid, PROCESS_TERMINATE) {
+        // SAFETY: the process is open.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
     }
-    let mut tree = vec![leader];
-    let mut known = HashSet::from([leader.0]);
-    let mut next = 0;
-    while let Some(parent) = tree.get(next).copied() {
-        next += 1;
-        let since = started(parent);
-        for (pid, of) in &all {
-            // The id of a parent that is gone can be another process's now.
-            let is_child = *of == parent.0 && started(Pid(*pid)) >= since;
-            if is_child && known.insert(*pid) {
-                tree.push(Pid(*pid));
-            }
-        }
-    }
-    tree
+}
+
+/// The program that opens web pages for the user.
+fn browser() -> Option<OsString> {
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (kind, how) = (wide("https"), wide("open"));
+    let mut path = [0_u16; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: the texts end with a zero, and the path is as long as it says.
+    let result = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_EXECUTABLE,
+            kind.as_ptr(),
+            how.as_ptr(),
+            path.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    // The length counts the zero at the end.
+    let path = path.get(..(length as usize).checked_sub(1)?)?;
+    (result == 0).then(|| OsString::from_wide(path))
+}
+
+/// Whether a process runs this program.
+fn is_program(pid: Pid, program: Option<&OsStr>) -> bool {
+    let Some((program, process)) = program.zip(open(pid, PROCESS_QUERY_LIMITED_INFORMATION)) else {
+        return false;
+    };
+    let mut path = [0_u16; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: the process is open, and the path is as long as it says.
+    let named = unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+    };
+    let path = OsString::from_wide(&path[..length as usize]);
+    named != 0 && path.eq_ignore_ascii_case(program)
 }
 
 /// What a leader leaves that has exited by itself goes on, as from a
@@ -184,11 +207,36 @@ pub fn end_group(leader: Pid) {
     forget(leader);
 }
 
-/// Called once a leader has been waited for.
+/// Called once a leader has been waited for. What is left of its job goes on.
 pub fn forget(leader: Pid) {
-    if let Some(jobs) = jobs().as_mut() {
-        jobs.remove(&leader.0);
+    let job = jobs().as_mut().and_then(|jobs| jobs.remove(&leader.0));
+    if let Some(job) = job
+        && ends_with_us(&job, false).is_err()
+    {
+        // To close it would kill them now.
+        std::mem::forget(job);
     }
+}
+
+/// Whether Windows kills all that is in the job once this process ends,
+/// however it ends: only this one has the job open. Otherwise a tool could go
+/// on beside the next Pi. Who started what does not tell which those are: the
+/// programs of Git Bash leave their parents.
+fn ends_with_us(job: &OwnedHandle, ends: bool) -> io::Result<()> {
+    // SAFETY: all zeros are no limits.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    if ends {
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    }
+    // SAFETY: the job is open, and the limits are as long as it says.
+    done(unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    })
 }
 
 /// The processes of a job.
@@ -236,6 +284,7 @@ impl Held {
         let Some(job) = jobs.as_ref().and_then(|jobs| jobs.get(&leader.0)) else {
             return held;
         };
+        let browser = browser();
         let mut known = HashSet::new();
         // Until none has started another one in the meantime.
         loop {
@@ -248,13 +297,16 @@ impl Held {
                 return held;
             }
             for pid in new {
-                // Without it, the process has gone.
-                let Some(process) = open(pid, PROCESS_SUSPEND_RESUME) else {
+                if is_program(pid, browser.as_deref()) {
                     continue;
-                };
+                }
                 // SAFETY: the process is open.
-                if unsafe { NtSuspendProcess(process.as_raw_handle()) } >= 0 {
-                    held.processes.push(process);
+                let suspend = |p: &OwnedHandle| unsafe { NtSuspendProcess(p.as_raw_handle()) } >= 0;
+                match open(pid, PROCESS_SUSPEND_RESUME).filter(suspend) {
+                    Some(process) => held.processes.push(process),
+                    None if started(pid).is_none() => {}
+                    // It goes on.
+                    None => return held,
                 }
             }
         }
@@ -280,6 +332,7 @@ pub fn spawn_leader(cmd: &mut Command) -> io::Result<Child> {
     done(i32::from(!job.is_null()))?;
     // SAFETY: it was just made, and nobody else closes it.
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    ends_with_us(&job, true)?;
     // It starts nothing before it is in the job.
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let mut child = cmd.spawn()?;
@@ -527,8 +580,6 @@ mod tests {
         let both = |found: &[Pid]| found.contains(&leader) && found.contains(&grandchild);
         let of_job = members(&jobs().as_ref().unwrap()[&leader.0]).unwrap();
         assert!(both(&of_job), "{of_job:?}");
-        // As a later host finds them, which has no job.
-        assert!(both(&tree(leader)), "{:?}", tree(leader));
 
         assert!(!kill_unless(leader, &|| true));
         assert!(started(leader).is_some() && started(grandchild).is_some());

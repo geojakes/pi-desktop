@@ -75,6 +75,25 @@ fn make_pi(_: &Path) -> PathBuf {
 }
 
 impl Desk {
+    /// Has the next host run a script as Pi, and returns its file, to put
+    /// another one in its place.
+    fn with_script(&mut self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let fake = json!(fake_pi::binary_path().unwrap());
+            let code = format!(
+                "import {{ spawnSync }} from 'node:child_process';\n\
+                 const fake = spawnSync({fake}, process.argv.slice(2), {{ stdio: 'inherit' }});\n\
+                 process.exit(fake.status ?? 1);\n"
+            );
+            let pi = os::npm_program(&self.dir, "pi", &code);
+            self.starter.serve_args = vec!["--pi-bin".into(), pi.display().to_string()];
+            self.dir.join("node_modules/pi/cli.mjs")
+        }
+        #[cfg(unix)]
+        self.dir.join("pi")
+    }
+
     /// `play` is the recording that each project's Pi plays, by the
     /// project's name, with its speed and how slowly Pi exits.
     fn new(play: &[(&str, &str)]) -> Self {
@@ -808,10 +827,10 @@ fn a_folder_with_its_own_settings_needs_the_users_trust() {
     assert_eq!(flags("plain"), ["none"]);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_session_says_why_pi_does_not_run() {
-    let desk = Desk::new(&[("app", "chat 0")]);
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let pi = desk.with_script();
     let host = desk.host();
     let session = desk.create(&host, "app");
     let mut w = Window::open(&host, &session);
@@ -830,9 +849,12 @@ fn a_session_says_why_pi_does_not_run() {
 
     // Pi itself fails, and says something about it.
     std::fs::rename(desk.dir.join("moved"), desk.dir.join("app")).unwrap();
-    let pi = desk.dir.join("pi");
     let good = std::fs::read_to_string(&pi).unwrap();
-    let bad = "#!/bin/sh\necho 'Extension x is broken' >&2\nexit 7\n";
+    let bad = if cfg!(windows) {
+        "console.error('Extension x is broken'); process.exitCode = 7;\n"
+    } else {
+        "#!/bin/sh\necho 'Extension x is broken' >&2\nexit 7\n"
+    };
     std::fs::write(&pi, bad).unwrap();
     w.prompt("Say hello");
     w.until("failed", |c| c.status == Status::Failed && !c.is_working());
@@ -1131,13 +1153,17 @@ fn launchd_does_not_start_the_host_of_a_deleted_app() {
 }
 
 /// What Pi writes can be a part of a prompt or a reply, or a key.
-#[cfg(unix)]
 #[test]
 fn the_log_does_not_quote_pi() {
-    let desk = Desk::new(&[("app", "chat 0")]);
-    let script = "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\n\
-                  echo sk-one; echo sk-two >&2; exit 1\n";
-    write_program(&desk.dir.join("pi"), script);
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let script = if cfg!(windows) {
+        "if (process.argv[2] === '--version') console.log('1.10.0');\n\
+         else { console.log('sk-one'); console.error('sk-two'); process.exitCode = 1; }\n"
+    } else {
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\n\
+         echo sk-one; echo sk-two >&2; exit 1\n"
+    };
+    write_program(&desk.with_script(), script);
     let host = desk.host();
     let mut w = Window::open(&host, &desk.create(&host, "app"));
     w.until("Pi has failed", |c| c.status == Status::Failed);
@@ -1149,9 +1175,12 @@ fn the_log_does_not_quote_pi() {
     assert!(text.contains("Pi stopped unexpectedly"), "{text}");
     assert!(text.contains("(6 bytes)"), "{text}");
     assert!(!text.contains("sk-"), "{text}");
-    use std::os::unix::fs::PermissionsExt;
-    let mode = log.metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    // On Windows, tests/windows.rs looks at that.
+    #[cfg(unix)]
+    {
+        let mode = log.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 /// Earlier builds quoted Pi in a log of another name.

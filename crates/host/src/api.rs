@@ -59,7 +59,9 @@ pub fn serve(api: Arc<Api>, listener: UnixListener) {
             }
         };
         if !is_same_user(&stream) {
-            pi_session_wire::log!("pi-host: refused a connection from another user");
+            pi_session_wire::log!(
+                "pi-host: refused a connection from another user, or from one with other rights"
+            );
             continue;
         }
         let api = api.clone();

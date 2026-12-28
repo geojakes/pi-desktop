@@ -181,6 +181,35 @@ jobs:
       - run: cargo clippy --workspace --exclude pi-desktop --exclude pi-update --all-targets -- -D warnings
       - run: cargo test --workspace --exclude pi-desktop --exclude pi-update --no-fail-fast
 
+  # The other way to install Pi there, which npm knows nothing about.
+  pi-installer-windows:
+    name: Pi's own installer (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cd protocol/recorder && npm ci
+      - name: Install Pi
+        shell: powershell
+        run: |
+          $before = [Environment]::GetEnvironmentVariable("Path", "User")
+          irm https://pi.dev/install.ps1 | iex
+          $after = [Environment]::GetEnvironmentVariable("Path", "User")
+          "PATH of the user before: $before"
+          "PATH of the user after: $after"
+          $places = @($after -split ";") + @("$env:USERPROFILE\.pi\agent\bin")
+          $pi = $places | Where-Object { $_ } | ForEach-Object { Join-Path $_ "pi.cmd" } |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $pi) { throw "there is no pi.cmd" }
+          "--- $pi"
+          Get-Content $pi
+          "INSTALLED_PI=$pi" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - run: cargo run -p pi-host -- check --login-env
+      - run: cargo test -p pi-host --test windows -- --ignored --nocapture
+
   typescript:
     name: TypeScript protocol types
     runs-on: ubuntu-latest
