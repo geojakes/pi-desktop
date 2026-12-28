@@ -2089,14 +2089,13 @@ fn an_answer_is_kept_but_never_typed_text() {
     files(&desk.starter.home, &mut found);
     assert!(found.iter().any(|f| f.ends_with("journal.db")));
     for file in found {
-        // Windows lets nobody read these: the lock is empty, and the other one
-        // holds the numbers of pages.
-        if cfg!(windows)
-            && (file.ends_with("host.lock") || file.extension() == Some("db-shm".as_ref()))
-        {
+        // Windows lets nobody read these: the locks are empty, and the other
+        // one holds the numbers of pages.
+        let kind = file.extension().and_then(|e| e.to_str());
+        if cfg!(windows) && matches!(kind, Some("lock" | "db-shm")) {
             continue;
         }
-        let bytes = std::fs::read(&file).unwrap();
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         let hit = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
         assert!(!hit, "{} has the typed text", file.display());
     }
