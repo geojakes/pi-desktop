@@ -389,7 +389,7 @@ fn a_server_that_never_answers_holds_nothing_up() {
     let host = desk.host();
     let mut screen = Screen::open(&host, None);
     let notes = desk.dir.join("stuck");
-    let code = "require('fs').appendFileSync(process.argv[1], process.pid + '\\n'); setInterval(() => {}, 1e6)";
+    let code = "require('fs').appendFileSync(process.argv[1], process.pid + ':' + Date.now() + '\\n'); setInterval(() => {}, 1e6)";
     let command = format!("node -e \"{code}\" '{}'", notes.display());
     screen.add(plain("stuck", &command));
     wait_until("it runs", || desk.started("stuck").1 == 1);
@@ -409,7 +409,8 @@ fn a_server_that_never_answers_holds_nothing_up() {
     assert!(is_gone(&screen.shown));
     assert!(begun.elapsed() < Duration::from_secs(40));
     assert_eq!(desk.started("stuck").1, 0);
-    assert_eq!(desk.helpers("list"), 0);
+    let pis = std::fs::read_to_string(desk.dir.join("pis.log")).unwrap();
+    assert_eq!(desk.helpers("list"), 0, "{pis}");
 }
 
 #[test]

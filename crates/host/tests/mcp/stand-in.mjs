@@ -33,7 +33,7 @@ function mcp({ id, method, params }, greeting) {
 }
 
 if (mode === "stdio") {
-  appendFileSync(file, `${process.pid}\n`);
+  appendFileSync(file, `${process.pid}:${Date.now()}\n`);
   createInterface({ input: process.stdin })
     .on("line", (line) => {
       const answer = mcp(JSON.parse(line), `Hello from ${words.join("|")}${process.env.NOTES_KEY ? " with the key" : ""}`);

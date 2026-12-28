@@ -7,14 +7,23 @@ use std::path::{Path, PathBuf};
 
 use pi_host::process::{self, Pid};
 
-/// Whether a process still runs.
-pub fn alive(pid: &str) -> bool {
-    let pid: i32 = pid.trim().parse().unwrap();
-    !process::mark(Pid::from_raw(pid)).ends_with(' ')
+/// Whether a process still runs. It can note `id:milliseconds`, with the time
+/// of the note: Windows soon gives an id to another one, which began later.
+pub fn alive(noted: &str) -> bool {
+    let (pid, at) = noted.trim().split_once(':').unwrap_or((noted.trim(), ""));
+    let mark = process::mark(Pid::from_raw(pid.parse().unwrap()));
+    let (_, began) = mark.split_once(' ').unwrap();
+    if cfg!(windows) && !began.is_empty() && !at.is_empty() {
+        // In steps of 100 ns since 1601.
+        let began = began.parse::<u64>().unwrap() / 10_000 - 11_644_473_600_000;
+        return began <= at.parse().unwrap();
+    }
+    !began.is_empty()
 }
 
 /// Kills one process, which gets no chance to do anything about it.
-pub fn kill(pid: &str) {
+pub fn kill(noted: &str) {
+    let pid = noted.split(':').next().unwrap();
     assert!(pid.trim().parse::<i32>().is_ok_and(|p| p > 1), "{pid:?}");
     let mut cmd = if cfg!(windows) {
         let mut cmd = std::process::Command::new("taskkill");
@@ -117,7 +126,7 @@ pub fn npm_program(dir: &Path, name: &str, code: &str) -> PathBuf {
 }
 
 /// The real Pi on Windows, with only these variables and those of Windows. It
-/// notes its process id and its arguments in `pis.log`. `first` is run before
+/// notes its process id, the time and its arguments in `pis.log`. `first` is run before
 /// it.
 pub fn npm_pi(dir: &Path, cli: &Path, env: &[(&str, String)], first: &str) -> PathBuf {
     let env: serde_json::Map<_, _> = env
@@ -127,7 +136,7 @@ pub fn npm_pi(dir: &Path, cli: &Path, env: &[(&str, String)], first: &str) -> Pa
     let code = format!(
         "import {{ appendFileSync, readFileSync }} from 'node:fs';\n\
          import {{ pathToFileURL }} from 'node:url';\n\
-         appendFileSync({log}, `${{process.pid}} ${{process.argv.slice(2).join(' ')}}\\n`);\n\
+         appendFileSync({log}, `${{process.pid}}:${{Date.now()}} ${{process.argv.slice(2).join(' ')}}\\n`);\n\
          const keep = /^(path|pathext|system.*|windir|comspec|temp|tmp|program.*|common.*|os|processor.*|number_of.*)$/i;\n\
          for (const name of Object.keys(process.env)) if (!keep.test(name)) delete process.env[name];\n\
          Object.assign(process.env, {env});\n\
