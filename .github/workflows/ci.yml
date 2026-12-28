@@ -195,11 +195,15 @@ jobs:
       - name: Install Pi
         shell: powershell
         run: |
-          # As on a PC without Node: the installer then brings its own.
+          # As on a PC without Node. The installer then puts its own in this
+          # place, but only after a question that nobody can answer here.
+          $node = Split-Path (Get-Command node).Source
+          $own = "$env:LOCALAPPDATA\pi-node\current"
+          New-Item -ItemType Directory -Force (Split-Path $own) | Out-Null
+          Copy-Item $node $own -Recurse
           $env:Path = ($env:Path -split ";" | Where-Object { $_ -and -not (Test-Path (Join-Path $_ "node.exe")) }) -join ";"
-          $script = irm https://pi.dev/install.ps1
-          $script
-          $script | iex
+          $env:Path = "$own;$env:Path"
+          irm https://pi.dev/install.ps1 | iex
           $after = [Environment]::GetEnvironmentVariable("Path", "User")
           $places = @($after -split ";") + @("$env:USERPROFILE\.pi\agent\bin")
           $pi = $places | Where-Object { $_ } | ForEach-Object { Join-Path $_ "pi.cmd" } |
@@ -207,6 +211,7 @@ jobs:
           if (-not $pi) { throw "there is no pi.cmd" }
           "--- $pi"
           Get-Content $pi
+          if (-not (Select-String -Quiet "pi-node" $pi)) { throw "it does not name its own Node" }
           "INSTALLED_PI=$pi" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - run: cargo run -p pi-host -- check --login-env
       - run: cargo test -p pi-host --test windows -- --ignored --nocapture

@@ -127,11 +127,18 @@ fn behind_script(script: &Path) -> Option<(PathBuf, PathBuf)> {
         })
     });
     let code = dir.join(code?);
-    // The installer names the one that it has put there itself.
-    let set = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("SET \"node="));
-    let set = set.and_then(|l| l.strip_suffix('"')).map(PathBuf::from);
+    // The installer names the one that it has put there itself, as
+    // `IF EXIST "…" SET "node=%LOCALAPPDATA%\pi-node\current\node.exe"`.
+    let set = text.lines().filter_map(|l| l.split_once("SET \"node="));
+    let mut set = set.filter_map(|(_, node)| node.trim_end().strip_suffix('"'));
+    let set = set
+        .next_back()
+        .map(|node| match node.strip_prefix("%LOCALAPPDATA%\\") {
+            Some(rest) => {
+                Path::new(&std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(rest)
+            }
+            None => node.into(),
+        });
     let node = set.into_iter().chain([dir.join("node.exe")]);
     let node = { node }.find(|node| node.is_absolute() && node.is_file());
     code.is_file()
@@ -444,7 +451,8 @@ mod tests {
         let managed = |node: &Path| {
             let node = node.display();
             let text = format!(
-                "@ECHO off\r\nSETLOCAL\r\nSET \"node={node}\"\r\n\
+                "@ECHO off\r\nSETLOCAL\r\nSET \"node=node\"\r\n\
+                 IF EXIST \"{node}\" SET \"node={node}\"\r\n\
                  \"%node%\" \"%~dp0pi-launcher.js\" %*\r\nSET \"pi_exit_code=%ERRORLEVEL%\"\r\n\
                  EXIT /B %pi_exit_code%\r\n"
             );
