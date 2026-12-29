@@ -1,6 +1,6 @@
 # Testing Pi Desktop
 
-The app chats with the Pi installed on your Mac. The automated tests run without Pi or a model.
+The app chats with the Pi installed on your Mac or PC. The automated tests run without Pi or a model.
 
 ## 1. The app on your Mac
 
@@ -20,6 +20,8 @@ cargo build --release -p pi-desktop -p pi-host
 
 With a folder, the app opens the latest session in it, or makes one. Without, it opens the latest session of all, or asks for a folder.
 
+**On Windows,** you also need [Git for Windows](https://git-scm.com/download/win), because Pi runs its commands in Bash. Open [Build the Windows app](https://github.com/geojakes/pi-desktop/actions/workflows/build-windows.yml) and choose **Run workflow**, as above. The installer is on the page of the run as `pi-desktop-windows`, a zip. It is not signed, so Windows says "Windows protected your PC": choose **More info > Run anyway**. Some PCs have Smart App Control, which has no such button and has to be off for this. To build it yourself, run `./scripts/windows-app.sh` in Git Bash, with Rust, Node and [Inno Setup 6](https://jrsoftware.org/isdl.php) installed. Or run it from source as above, with `./target/release/pi-desktop.exe`.
+
 **What to try:**
 
 1. Choose a folder, type `list the files here` and press Enter. Pi's reply streams in, and its tools show as cards. Ask for a change to a file: its card shows the lines that went and came. If an extension asks before an edit, the card shows what Pi means to do.
@@ -28,7 +30,7 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 4. If an extension asks a question, it appears above the prompt box. It waits for you, also while the app is closed, but then for 30 minutes at most. After that it is declined, and the sidebar says that the session needs you. On a Mac, the app's icon in the Dock counts such sessions.
 5. Make a second session with the plus beside a folder, and switch between the two while one works. The sidebar shows which one works and which one needs your answer.
 6. Rename, archive, restore and delete a session with the three dots beside it. Deleting never touches the project.
-7. While Pi works, type a message and press Enter: Pi reads it after the current tool. With Option+Enter it waits until Pi is done. Both show above the prompt box, and the cross takes one back.
+7. While Pi works, type a message and press Enter: Pi reads it after the current tool. With Option+Enter (Alt+Enter on Windows) it waits until Pi is done. Both show above the prompt box, and the cross takes one back.
 8. Press Esc, or Stop. Pi stops, and what it had not read is in the box again, as you wrote it.
 9. Paste a screenshot, or drop files on the window. Pictures go along with the message. Of other files, the path goes into the text.
 10. Type `/` for your skills, prompt templates and extension commands, and `@` for the files of the folder. Choose the model and the thinking level below the box.
@@ -38,11 +40,11 @@ With a folder, the app opens the latest session in it, or makes one. Without, it
 13. Choose "MCP servers" at the bottom left and add one, by its address or by the command that starts it. The app shows the command and asks before Pi runs it. If the server needs a sign-in, the browser opens. Then ask Pi for something that needs the server's tool. `pi mcp list` in a terminal shows the same servers.
 14. `pi -r` in a terminal does not list the app's sessions.
 
-If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up, then at `~/.pi/agent/bin/pi`.
+If Pi is missing, too old, or has no model, the app says so. It looks for Pi at `PI_BIN`, then for `pi` on the `PATH` that your login shell sets up (on Windows, the one of new terminals), then at `~/.pi/agent/bin/pi`.
 
-**The background process.** On macOS, `pi-host` is the launch agent `dev.pi-desktop.host`, and stays when you quit the app. If you delete the app, it ends within two minutes, once no session works, and does not come back.
+**The background process.** On macOS, `pi-host` is the launch agent `dev.pi-desktop.host`, and stays when you quit the app. On Windows, it also stays when you quit the app, until you sign out. That interrupts what still works. If you delete the app, it ends within two minutes, once no session works, and does not come back.
 
-**The logs** are `app.log` and `pi-host.log` in `~/Library/Application Support/Pi Desktop`. They hold no prompts, replies or keys: Pi's own words are left out, and so are the messages of crashes that could quote something. Nothing is sent anywhere. After a crash, the next start offers to show the log. "Copy Diagnostics" in the Help menu puts versions and recent errors on the clipboard.
+**The logs** are `app.log` and `pi-host.log` in `~/Library/Application Support/Pi Desktop`, on Windows in `%LOCALAPPDATA%\Pi Desktop`. They hold no prompts, replies or keys: Pi's own words are left out, and so are the messages of crashes that could quote something. Nothing is sent anywhere. After a crash, the next start offers to show the log. "Copy Diagnostics" in the Help menu puts versions and recent errors on the clipboard.
 
 **Questions from macOS.** If a project is in Documents, Desktop or Downloads, macOS asks once whether `pi-host` may read that folder, because it is a program of its own. macOS cannot tell that two ad hoc signed versions are the same program, so it may ask again after each update ([Apple's explanation](https://developer.apple.com/forums/thread/678819)). A signed release will fix that. This follows from Apple's description and has not been tried on a Mac.
 
@@ -115,7 +117,7 @@ And one has a real launch agent of its own for a moment, to see that the host do
 
 `scripts/test-previous-host.sh` builds the pi-host of the release before, and has this version of the app use it while a session works, and replace it afterwards.
 
-`scripts/app-smoke.sh` starts the real app with Fake Pi, has a prompt answered, quits it and starts it again, and checks that its session and pi-host outlive it, and that a crash is noted. CI runs it on Linux and with the bundled app on macOS, and keeps a picture of the Mac window as the `app-on-macos` artifact.
+`scripts/app-smoke.sh` starts the real app with Fake Pi, has a prompt answered, quits it and starts it again, and checks that its session and pi-host outlive it, and that a crash is noted. CI runs it on Linux, with the bundled app on macOS, and with the installed app on Windows (`scripts/windows-install-smoke.sh`), and keeps pictures of the windows as the `app-on-macos` and `app-on-windows` artifacts.
 
 `cargo test -p <crate>` works on its own too: a test that needs Fake Pi builds it when it is missing.
 

@@ -177,9 +177,8 @@ jobs:
           node-version: 24
       - name: Real Pi, for the tests of the model providers
         run: cd protocol/recorder && npm ci
-      # The app itself and its updates do not run on Windows yet.
-      - run: cargo clippy --workspace --exclude pi-desktop --exclude pi-update --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude pi-desktop --exclude pi-update --no-fail-fast
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --no-fail-fast
       # Such a program would also hold up the cache of the build.
       - name: The tests leave no program behind
         if: always()
@@ -196,6 +195,39 @@ jobs:
             Stop-Process -Force -Id $p.ProcessId
           }
           if ($bad) { exit 1 }
+
+  windows-app:
+    name: Windows app
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the installer
+        run: ./scripts/windows-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-desktop-windows
+          path: target/windows/*.exe
+          if-no-files-found: error
+      - name: Install the app, start it and remove it
+        run: |
+          cargo build -p fake-pi
+          cargo build -p pi-session --example say
+          ./scripts/windows-install-smoke.sh target/windows/*-setup.exe "$PWD/target/debug/fake-pi" "$PWD/app-on-windows.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-on-windows
+          path: app-on-windows*.png
+          if-no-files-found: ignore
+      # `base64 -d` makes the pictures of it, where only the log can be read.
+      - name: The pictures as text
+        if: always()
+        run: |
+          for file in app-on-windows*.png; do [ ! -f "$file" ] || { echo "== $file"; base64 -w 200 "$file"; }; done
 
   # The other way to install Pi there, which npm knows nothing about.
   pi-installer-windows:

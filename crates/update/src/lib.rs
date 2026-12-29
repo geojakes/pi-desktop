@@ -11,8 +11,9 @@
 //!
 //! `curl` and `tar` do the work: macOS has both. A request says nothing but
 //! what an ordinary download does.
-
-#![cfg(unix)]
+//!
+//! On Windows this compiles, but there is no feed and no app that it could
+//! replace, so it does nothing.
 
 mod bundle;
 mod choices;

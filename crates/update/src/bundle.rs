@@ -1,7 +1,9 @@
 //! The app on disk.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -94,6 +96,12 @@ pub fn place(app: &Path) -> Place {
     }
 }
 
+#[cfg(windows)]
+fn may_write(_: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn may_write(path: &Path) -> bool {
     let path = CString::new(path.as_os_str().as_bytes());
     // SAFETY: a C string that lives until the end of the call.
@@ -219,6 +227,12 @@ pub fn copy_app(app: &Path, to: &Path) -> Result<(), String> {
     done
 }
 
+#[cfg(windows)]
+fn swap(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
 fn swap(one: &Path, other: &Path) -> std::io::Result<()> {
     let [one, other] = [one, other].map(|p| CString::new(p.as_os_str().as_bytes()));
     let (one, other) = (one?, other?);

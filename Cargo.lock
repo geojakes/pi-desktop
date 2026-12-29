@@ -5690,12 +5690,14 @@ name = "pi-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "image",
  "nix",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "pi-platform",
  "pi-session",
  "pi-session-protocol",
  "pi-session-wire",
@@ -5703,6 +5705,7 @@ dependencies = [
  "semver",
  "serde_json",
  "two-face",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

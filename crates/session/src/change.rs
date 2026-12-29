@@ -130,8 +130,13 @@ impl FileChange {
             }
             patch += line;
         }
-        patch
+        ends(&patch)
     }
+}
+
+/// The patch without the `\r` of Windows' ends of lines, which would be drawn.
+pub(crate) fn ends(patch: &str) -> String {
+    patch.replace("\r\n", "\n")
 }
 
 /// A name that can be in a patch as it is.
@@ -206,6 +211,14 @@ mod tests {
         assert_eq!(plan.len(), 4);
         assert_eq!(FileChange::planned("bash", &json!({"command": "ls"})), None);
         assert_eq!(FileChange::planned("edit", &json!({"path": "a"})), None);
+    }
+
+    #[test]
+    fn the_ends_of_lines_of_windows_are_not_drawn() {
+        let args = json!({"path": "a", "content": "one\r\ntwo\r\n"});
+        let plan = FileChange::planned("write", &args).unwrap();
+        assert!(plan.patch(None).ends_with("+one\n+two\n"));
+        assert!(ends("@@ -0,0 +1 @@\n+one\r\n").ends_with("+one\n"));
     }
 
     #[test]

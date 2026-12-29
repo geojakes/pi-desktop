@@ -8,7 +8,7 @@ use pi_session_protocol::{
     ChangedFile, ChangedFileStatus as Status, ChangesSince as Since, NotShown, SessionChanges,
 };
 
-use crate::change::{ChangeKind, FileChange, writable};
+use crate::change::{ChangeKind, FileChange, ends, writable};
 use crate::transcript::{Transcript, TranscriptItem};
 
 /// The changed files of one session, and whether they are being looked at.
@@ -107,7 +107,8 @@ pub fn review(
 
     let mut files: Vec<ReviewedFile> = Vec::new();
     for file in &told.files {
-        let full = folder.join(&file.path);
+        // With the separators of the system: Git always has `/`.
+        let full: PathBuf = folder.join(&file.path).components().collect();
         let by_session = mine.contains(full.as_path());
         files.push(compared(file, full, by_session, &mut keys));
     }
@@ -299,7 +300,7 @@ fn patch(key: &str, hunks: &str, status: Status) -> String {
         Status::Deleted => (format!("a/{key}"), "/dev/null".into()),
         _ => (format!("a/{key}"), format!("b/{key}")),
     };
-    format!("--- {old}\n+++ {new}\n{hunks}")
+    format!("--- {old}\n+++ {new}\n{}", ends(hunks))
 }
 
 /// Where the file is that a tool call names, as Pi reads it.
@@ -411,6 +412,15 @@ mod tests {
             .collect();
         let (yes, no) = ((true, true), (true, false));
         assert_eq!(can, [yes, yes, (false, false), yes, no, yes, yes]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_where_windows_says() {
+        let told =
+            told(json!({"since": "start", "files": [{"path": "a/b.rs", "status": "added"}]}));
+        let review = super::review(&told, &[], Path::new(r"C:\x"), None);
+        assert_eq!(review.files[0].full.to_str(), Some(r"C:\x\a\b.rs"));
     }
 
     #[test]

@@ -1,0 +1,29 @@
+# Builds the Windows app from main when somebody wants it: Actions > Build the
+# Windows app > Run workflow. The installer is at the end of the run's page,
+# under Artifacts.
+#
+# It is not signed. Nothing is published.
+name: Build the Windows app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Unsigned app from main
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the installer
+        shell: bash
+        run: ./scripts/windows-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-desktop-windows
+          path: target/windows/*.exe
+          if-no-files-found: error

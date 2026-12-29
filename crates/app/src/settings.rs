@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{Notices, Wanted};
 use pi_update::Updates;
@@ -12,8 +13,13 @@ use pi_update::Updates;
 use crate::one_window;
 use crate::view::AppView;
 
-const WHEN: &str = "Only while another app is in front. macOS asks once whether Pi Desktop may \
-     show notifications. If none come, look in System Settings under Notifications.";
+const WHEN: &str = if cfg!(windows) {
+    "Only while another app is in front. If none come, look in the Settings of Windows, under \
+     System > Notifications."
+} else {
+    "Only while another app is in front. macOS asks once whether Pi Desktop may \
+     show notifications. If none come, look in System Settings under Notifications."
+};
 
 const WHAT_IS_SENT: &str = "When it starts, and then once a day, or after an hour if that failed, Pi Desktop downloads a small file from its releases on \
      GitHub, which names the newest version. The request says nothing about you, your Mac or \
@@ -32,13 +38,16 @@ pub fn show(view: WeakEntity<AppView>, cx: &mut App) {
     let Ok((updates, notices)) = both else {
         return;
     };
-    one_window::show("Settings", size(px(460.), px(330.)), cx, |_| {
-        SettingsWindow {
+    one_window::show(
+        "Settings",
+        size(px(460.), px(if cfg!(windows) { 170. } else { 330. })),
+        cx,
+        |_| SettingsWindow {
             updates,
             notices,
             problem: None,
-        }
-    });
+        },
+    );
 }
 
 impl Render for SettingsWindow {
@@ -84,9 +93,12 @@ impl Render for SettingsWindow {
                 &mut w.done
             }))
             .child(explained(WHEN))
-            .child(div().my_2().border_t_1().border_color(border))
-            .child(updates)
-            .child(explained(WHAT_IS_SENT))
+            // The app does not update itself on Windows yet.
+            .when(!cfg!(windows), |all| {
+                all.child(div().my_2().border_t_1().border_color(border))
+                    .child(updates)
+                    .child(explained(WHAT_IS_SENT))
+            })
             .children(self.problem.clone())
     }
 }
