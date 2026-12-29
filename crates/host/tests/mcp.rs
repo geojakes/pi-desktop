@@ -563,6 +563,23 @@ fn a_change_in_the_terminal_reaches_a_session_that_rests() {
 }
 
 #[test]
+fn a_lock_that_another_pi_left_only_delays_the_list() {
+    let desk = Desk::new();
+    let notes = desk.dir.join("started").display().to_string();
+    desk.in_terminal(&["add", "notes", "--", "node", &stand_in(), "stdio", &notes]);
+    let host = desk.host();
+    // With it, Pi ends at once and says nothing.
+    let lock = desk.dir.join("agent/trust.json.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        std::fs::remove_dir(&lock).unwrap();
+    });
+    Screen::open(&host, None).state("notes", State::Connected);
+    later.join().unwrap();
+}
+
+#[test]
 fn one_thing_is_done_at_a_time() {
     let desk = Desk::new();
     let host = desk.host();

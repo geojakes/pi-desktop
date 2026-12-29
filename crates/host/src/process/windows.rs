@@ -127,6 +127,7 @@ fn jobs() -> MutexGuard<'static, Option<HashMap<i32, OwnedHandle>>> {
 
 /// Kills a leader and everything that it has started, but not the user's
 /// browser: a page that a program opens is in its job if no browser ran yet.
+/// One that a tool drives by itself can't be told from it, and goes on too.
 pub fn kill_tree(leader: Pid) {
     let jobs = jobs();
     let Some(job) = jobs.as_ref().and_then(|jobs| jobs.get(&leader.0)) else {
@@ -334,8 +335,9 @@ pub fn spawn_leader(cmd: &mut Command) -> io::Result<Child> {
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
     ends_with_us(&job, true)?;
     // It starts nothing before it is in the job. If this process is killed
-    // right now, the other one stays as it is, asleep: std can't yet start a
-    // program in a job (rust-lang/rust#114854).
+    // right now, the other one stays as it is, asleep, and nobody can move or
+    // delete the folder that it is in. std can't yet start a program in a job
+    // (rust-lang/rust#114854).
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let mut child = cmd.spawn()?;
     // SAFETY: both are open.

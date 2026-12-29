@@ -219,9 +219,7 @@ pub fn run_until(
         ));
     };
     let mut stdout = Vec::new();
-    // Until all have closed it. What a shell leaves behind may never do so, and
-    // on a busy computer the reader can take a moment to be woken.
-    while let Ok(bytes) = output.recv_timeout(Duration::from_secs(1)) {
+    while let Ok(bytes) = output.recv_timeout(Duration::from_millis(100)) {
         stdout.extend(bytes);
     }
     Ok((status.code(), stdout))

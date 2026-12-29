@@ -40,6 +40,9 @@ const LISTS: usize = 3;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// A lock this old was left behind by a Pi that died.
 const LOCK_LEFT: Duration = Duration::from_secs(30);
+/// The same for the locks of `trust.json` and `settings.json`: from then on, the
+/// next Pi takes them over.
+const SHORT_LOCK_LEFT: Duration = Duration::from_secs(10);
 
 pub struct Mcp {
     /// An empty folder, so that no project's servers are started.
@@ -435,9 +438,17 @@ impl Pi {
                 })
                 .ok())
         };
-        // Once in a while Pi says nothing at all, and nobody would ask again.
+        // Pi says nothing if it can't look up at once which folders are trusted.
+        // One that was killed can have left that lock, and nobody would ask
+        // again.
+        let lock = lock_of(&self.agent.join("trust.json"));
         let report = match ask()? {
-            None => ask()?,
+            None => {
+                while is_held(&lock, SHORT_LOCK_LEFT) && !needless() {
+                    thread::sleep(TICK);
+                }
+                ask()?
+            }
             report => report,
         };
         let report = report.ok_or("Pi did not say how the MCP servers are.")?;
@@ -475,29 +486,27 @@ impl Pi {
     /// old one back when they give a new one, so who kills Pi then signs the user
     /// out. Pi holds a lock from reading the old one to saving the new one:
     /// `withRefreshLock` for a server's own, that of `auth.json` for a model
-    /// provider's.
+    /// provider's. One that is killed with the lock of `trust.json` keeps the
+    /// next ones from starting.
     fn is_renewing(&self) -> process::Busy {
         let agent = self.agent.clone();
         let files = [self.sign_ins(), agent.join("auth.json")];
+        let short = ["trust.json", "settings.json"].map(|f| lock_of(&agent.join(f)));
         Arc::new(move || {
-            let is_held = |lock: &Path| {
-                let taken = lock.metadata().and_then(|m| m.modified()).ok();
-                // Pi can give it a time that is still to come.
-                taken.is_some_and(|t| t.elapsed().unwrap_or_default() < LOCK_LEFT)
-            };
             let of_file = |file: &PathBuf| {
                 let file = file.canonicalize().unwrap_or_else(|_| file.clone());
-                is_held(&lock_of(&file))
+                is_held(&lock_of(&file), LOCK_LEFT)
             };
             let others = std::fs::read_dir(&agent).into_iter().flatten().flatten();
             files.iter().any(of_file)
+                || short.iter().any(|lock| is_held(lock, SHORT_LOCK_LEFT))
                 || others
                     .filter(|f| {
                         let name = f.file_name();
                         let name = name.to_string_lossy();
                         name.starts_with("mcp-auth-refresh-") && name.ends_with(".lock")
                     })
-                    .any(|f| is_held(&f.path()))
+                    .any(|f| is_held(&f.path(), LOCK_LEFT))
         })
     }
 
@@ -617,6 +626,13 @@ fn lock_of(file: &Path) -> PathBuf {
     let mut lock = file.as_os_str().to_owned();
     lock.push(".lock");
     lock.into()
+}
+
+/// Whether a Pi has this lock. One that is older was left behind.
+fn is_held(lock: &Path, left: Duration) -> bool {
+    let taken = lock.metadata().and_then(|m| m.modified()).ok();
+    // Pi can give it a time that is still to come.
+    taken.is_some_and(|t| t.elapsed().unwrap_or_default() < left)
 }
 
 /// The lock that Pi takes before it changes one of its files: a folder beside
