@@ -7,8 +7,6 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use nix::unistd::Pid;
+use pi_platform::files::Private;
 use pi_session_protocol::{
     self as proto, McpClientMessage, McpHostMessage, McpServer, McpServerState, NewMcpServer,
 };
@@ -26,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::keychain::{Deleted, Keychain};
-use crate::launch::Found;
+use crate::launch::{Found, pi_command};
 use crate::{process, trust};
 
 /// Pi gives each server a minute for an answer, and tries three times.
@@ -42,6 +40,9 @@ const LISTS: usize = 3;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// A lock this old was left behind by a Pi that died.
 const LOCK_LEFT: Duration = Duration::from_secs(30);
+/// The same for the locks of `trust.json` and `settings.json`: from then on, the
+/// next Pi takes them over.
+const SHORT_LOCK_LEFT: Duration = Duration::from_secs(10);
 
 pub struct Mcp {
     /// An empty folder, so that no project's servers are started.
@@ -399,7 +400,7 @@ impl Pi {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.bin);
+        let mut cmd = pi_command(&self.bin);
         cmd.arg("mcp")
             .current_dir(&self.folder)
             .env_clear()
@@ -420,14 +421,37 @@ impl Pi {
     /// Has Pi connect to all servers, until this is `outdated`. Returns also
     /// what is wrong with the file.
     fn look(&self, outdated: &AtomicBool) -> Result<(Vec<McpServer>, Vec<String>), String> {
-        let mut cmd = self.command();
-        cmd.args(["list", "--json"]).stderr(Stdio::null());
         // Not successful if any server is not.
         let needless = || outdated.load(Ordering::SeqCst);
-        let out =
-            process::run_unless(&mut cmd, "", LIST_LIMIT, needless, self.is_renewing())?.stdout;
-        let report: Value = serde_json::from_str(&out)
-            .map_err(|_| "Pi did not say how the MCP servers are.".to_owned())?;
+        let ask = || -> Result<Option<Value>, String> {
+            let mut cmd = self.command();
+            cmd.args(["list", "--json"]).stderr(Stdio::null());
+            let out = process::run_unless(&mut cmd, "", LIST_LIMIT, needless, self.is_renewing())?;
+            let report = serde_json::from_str(&out.stdout);
+            Ok(report
+                .inspect_err(|e| {
+                    // Without the text, which can have a key in it.
+                    let (code, size) = (out.code, out.stdout.len());
+                    pi_session_wire::log!(
+                        "pi-host: pi mcp list ended with {code:?} after {size} bytes: {e}"
+                    );
+                })
+                .ok())
+        };
+        // Pi says nothing if it can't look up at once which folders are trusted.
+        // One that was killed can have left that lock, and nobody would ask
+        // again.
+        let lock = lock_of(&self.agent.join("trust.json"));
+        let report = match ask()? {
+            None => {
+                while is_held(&lock, SHORT_LOCK_LEFT) && !needless() {
+                    thread::sleep(TICK);
+                }
+                ask()?
+            }
+            report => report,
+        };
+        let report = report.ok_or("Pi did not say how the MCP servers are.")?;
         let strings = |list: &Value| -> Vec<String> {
             let list = list.as_array().into_iter().flatten();
             list.filter_map(Value::as_str).map(str::to_owned).collect()
@@ -462,29 +486,27 @@ impl Pi {
     /// old one back when they give a new one, so who kills Pi then signs the user
     /// out. Pi holds a lock from reading the old one to saving the new one:
     /// `withRefreshLock` for a server's own, that of `auth.json` for a model
-    /// provider's.
+    /// provider's. One that is killed with the lock of `trust.json` keeps the
+    /// next ones from starting.
     fn is_renewing(&self) -> process::Busy {
         let agent = self.agent.clone();
         let files = [self.sign_ins(), agent.join("auth.json")];
+        let short = ["trust.json", "settings.json"].map(|f| lock_of(&agent.join(f)));
         Arc::new(move || {
-            let is_held = |lock: &Path| {
-                let taken = lock.metadata().and_then(|m| m.modified()).ok();
-                // Pi can give it a time that is still to come.
-                taken.is_some_and(|t| t.elapsed().unwrap_or_default() < LOCK_LEFT)
-            };
             let of_file = |file: &PathBuf| {
                 let file = file.canonicalize().unwrap_or_else(|_| file.clone());
-                is_held(&lock_of(&file))
+                is_held(&lock_of(&file), LOCK_LEFT)
             };
             let others = std::fs::read_dir(&agent).into_iter().flatten().flatten();
             files.iter().any(of_file)
+                || short.iter().any(|lock| is_held(lock, SHORT_LOCK_LEFT))
                 || others
                     .filter(|f| {
                         let name = f.file_name();
                         let name = name.to_string_lossy();
                         name.starts_with("mcp-auth-refresh-") && name.ends_with(".lock")
                     })
-                    .any(|f| is_held(&f.path()))
+                    .any(|f| is_held(&f.path(), LOCK_LEFT))
         })
     }
 
@@ -547,8 +569,7 @@ impl Pi {
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
         process::prepare(&mut cmd, self.found.umask);
         let busy = self.is_renewing();
         let (mut child, _listed) = process::start(&mut cmd, busy.clone())
@@ -563,7 +584,7 @@ impl Pi {
                 String::from_utf8_lossy(&text).trim().to_owned()
             });
             let ended = &ended;
-            let pid = Pid::from_raw(child.id() as i32);
+            let pid = process::pid_of(&child);
             scope.spawn(move || {
                 while !ended.load(Ordering::SeqCst) {
                     if stop.load(Ordering::SeqCst) && process::kill_unless(pid, &*busy) {
@@ -607,6 +628,13 @@ fn lock_of(file: &Path) -> PathBuf {
     lock.into()
 }
 
+/// Whether a Pi has this lock. One that is older was left behind.
+fn is_held(lock: &Path, left: Duration) -> bool {
+    let taken = lock.metadata().and_then(|m| m.modified()).ok();
+    // Pi can give it a time that is still to come.
+    taken.is_some_and(|t| t.elapsed().unwrap_or_default() < left)
+}
+
 /// The lock that Pi takes before it changes one of its files: a folder beside
 /// it.
 struct PiLock(PathBuf);
@@ -618,6 +646,12 @@ impl PiLock {
         loop {
             match std::fs::create_dir(&lock) {
                 Ok(()) => return Ok(Self(lock)),
+                // Windows says so while the last lock is being removed.
+                Err(e) if cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => {
+                    if Instant::now() > deadline {
+                        return Err(e);
+                    }
+                }
                 Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
                 Err(e) if Instant::now() > deadline => return Err(e),
                 Err(_) => {}
@@ -879,11 +913,7 @@ fn replace(path: &Path, text: &[u8], is_private: bool) -> std::io::Result<()> {
     let write = || {
         // Only for the user, because a command can contain a key.
         let mut options = std::fs::OpenOptions::new();
-        let mut file = options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&new)?;
+        let mut file = options.write(true).create_new(true).private().open(&new)?;
         if let Ok(old) = path.metadata()
             && !is_private
         {
@@ -911,7 +941,6 @@ fn indentation(text: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pi-host-mcp-{name}-{}", std::process::id()));
@@ -929,8 +958,10 @@ mod tests {
         add(config, new, &keychain, &AtomicBool::new(false))
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_edit_leaves_the_rest_of_the_file_as_it_is() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = folder("edit");
         let (kept, config) = (dir.join("kept.json"), dir.join("mcp.json"));
         let before = "{\n\t\"zeta\": 1,\n\t\"mcpServers\": {\n\t\t\"b\": {\n\t\t\t\"command\": \"x\",\n\t\t\t\
@@ -998,7 +1029,19 @@ mod tests {
         fs::create_dir(&lock).unwrap();
         assert!(PiLock::take(&file).is_err(), "somebody holds it");
         let old = SystemTime::now() - LOCK_LEFT - Duration::from_secs(1);
-        fs::File::open(&lock).unwrap().set_modified(old).unwrap();
+        let mut folder = fs::OpenOptions::new();
+        #[cfg(unix)]
+        folder.read(true);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            // What it takes to open a folder.
+            std::os::windows::fs::OpenOptionsExt::custom_flags(
+                folder.write(true),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            );
+        }
+        folder.open(&lock).unwrap().set_modified(old).unwrap();
         drop(PiLock::take(&file).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }

@@ -643,7 +643,7 @@ impl Manager {
     }
 
     fn remove_files(&self, id: &str) -> Result<(), Problem> {
-        match std::fs::remove_dir_all(self.dir(id)) {
+        match pi_platform::files::remove_dir_all(&self.dir(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
@@ -706,9 +706,8 @@ fn canonical(folder: &str) -> Result<String, Problem> {
     if !asked.is_absolute() {
         return Err(invalid(format!("{folder} is not a full path")));
     }
-    let path = asked
-        .canonicalize()
-        .map_err(|e| invalid(format!("{folder}: {e}")))?;
+    let path =
+        pi_platform::files::canonical(asked).map_err(|e| invalid(format!("{folder}: {e}")))?;
     if !path.is_dir() {
         return Err(invalid(format!("{} is not a folder", path.display())));
     }

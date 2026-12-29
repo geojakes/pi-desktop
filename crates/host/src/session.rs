@@ -10,25 +10,20 @@
 //! conformance suite.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsFd;
-use std::os::unix::process::CommandExt;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::signal::{Signal, killpg};
-use nix::sys::stat::Mode;
-use nix::unistd::Pid;
 use pi_session_protocol::{self as proto, Answer, PiCommand, Status};
 use serde_json::{Value, json};
 
 use crate::journal::{Change, Journal, JournalError};
+use crate::launch::pi_command;
 use crate::presence::{Presence, Present};
-use crate::process;
+use crate::process::{self, Input, Mode, Pid};
 
 pub const HOST_NAME: &str = concat!("pi-host ", env!("CARGO_PKG_VERSION"));
 
@@ -147,7 +142,7 @@ struct RunningPi {
     /// Pi leads its own process group.
     group: Pid,
     /// `None` once the host has asked Pi to stop.
-    stdin: Option<ChildStdin>,
+    stdin: Option<Input>,
 }
 
 /// Where a client is in the journal.
@@ -573,7 +568,7 @@ impl Session {
     /// Starts Pi and reads its output until it has exited. Returns how it
     /// ended.
     fn run_pi(self: &Arc<Self>, launch: &PiLaunch) -> std::io::Result<String> {
-        let mut cmd = Command::new(&launch.program);
+        let mut cmd = pi_command(&launch.program);
         cmd.args(["--mode", "rpc"]).args(&launch.args);
         if let Some(cwd) = &launch.cwd {
             cmd.current_dir(cwd);
@@ -583,17 +578,15 @@ impl Session {
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
         process::prepare(&mut cmd, launch.umask);
-        let mut child = cmd
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let mut child = process::spawn_leader(&mut cmd)?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        set_nonblocking(&stdin)?;
-        let group = Pid::from_raw(child.id() as i32);
+        let stdin = Input::new(stdin)?;
+        let group = process::pid_of(&child);
         let mark = process::mark(group);
         let epoch;
         {
@@ -664,7 +657,7 @@ impl Session {
             if !matches!(ended, Ok(None)) {
                 if let Some(pi) = st.pi.take() {
                     // Whatever Pi left in its group would hold its stdout.
-                    let _ = killpg(pi.group, Signal::SIGKILL);
+                    process::end_group(pi.group);
                 }
                 return match ended {
                     Ok(Some(status)) => status.to_string(),
@@ -1521,27 +1514,12 @@ impl State {
             return false;
         };
         let line = proto::encode(value);
-        let mut rest = line.as_bytes();
-        let deadline = Instant::now() + WRITE_WAIT;
-        while !rest.is_empty() {
-            match stdin.write(rest) {
-                Ok(0) => break,
-                Ok(n) => rest = &rest[n..],
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        pi_session_wire::log!("pi-host: Pi stopped reading its input; killing it");
-                        process::kill_tree(pi.group);
-                        break;
-                    }
-                    let left = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
-                    let _ = poll(&mut [PollFd::new(stdin.as_fd(), PollFlags::POLLOUT)], left);
-                }
-                Err(_) => break,
-            }
+        let written = stdin.write(line.as_bytes(), WRITE_WAIT);
+        if written.is_stuck {
+            pi_session_wire::log!("pi-host: Pi stopped reading its input; killing it");
+            process::kill_tree(pi.group);
         }
-        rest.len() < line.len()
+        written.bytes > 0
     }
 
     /// Where a replay for a client at `(epoch, seq)` of `journal` starts,
@@ -1641,13 +1619,6 @@ fn next_epoch(last: u64) -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     now.max(last + 1)
-}
-
-fn set_nonblocking(fd: &impl AsFd) -> std::io::Result<()> {
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
-    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-    Ok(())
 }
 
 fn refusal(key: &str, code: &str, why: &str) -> Value {

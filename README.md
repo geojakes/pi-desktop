@@ -1,6 +1,6 @@
 # Pi Desktop
 
-A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first, Windows later. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
+A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust with GPUI. Mac first. The Windows version is being made: `pi-host` runs there, the app does not yet. The design is on the [Pi Desktop design page](https://claude.ai/artifact/WJBAxkScNkQtNd4J3dzQKV).
 
 It is made by its own authors, not by those of Pi. **There is no release yet**: the Mac release (phase L3) is in progress. [TESTING.md](TESTING.md) says how to try it now.
 
@@ -50,6 +50,7 @@ Nothing about you is sent to the makers of the app. The look for updates is an o
 | `protocol/fake-pi/` | `fake-pi`: plays a recording back as `pi --mode rpc`, with crashes, bad lines and a slow exit on request. It checks every dialog answer against the recording and exits with code 3 on a wrong id or answer. |
 | `protocol/reference-host/` | The smallest session host: one Pi, an in-memory journal, any number of clients over a Unix socket. |
 | `protocol/conformance/` | The host conformance suite: drives any host as a black box. |
+| `crates/platform/` | `pi-platform`: what is different on Windows for the crates below: local sockets, private folders, names of paths, and programs without a console window. |
 | `crates/wire/` | `pi-session-wire`: the session API's HTTP and WebSocket over a Unix socket, for both sides. |
 | `crates/host/` | `pi-host`: runs the Pi sessions of this device. Each session is saved in a SQLite journal, so it outlives the app and the host. |
 | `crates/session/` | `pi-session`: the app's side of a session. `Host` is the session API, `ListClient` the list of sessions, `SessionClient` a connection that mends itself, `Chat` what a window shows. No UI code. |

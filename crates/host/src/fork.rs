@@ -6,9 +6,9 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use pi_platform::files::{Private, sync_dir};
 use pi_session_protocol::Position;
 use serde_json::Value;
 
@@ -38,7 +38,7 @@ pub fn fill(from: &Path, to: &Path, before: Option<&Position>) -> Result<Positio
         let seed = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .private()
             .open(to.join(SEED))?;
         let found = copy(BufReader::new(file), &seed, copied.sent)?;
         seed.sync_all()?;
@@ -52,7 +52,7 @@ pub fn fill(from: &Path, to: &Path, before: Option<&Position>) -> Result<Positio
         return Err(Problem::new(409, "unavailable", why));
     }
     // The new names have to last too.
-    File::open(to)?.sync_all()?;
+    sync_dir(to)?;
     Ok(Position {
         epoch: journal.last_epoch(),
         seq: journal.last_seq(),

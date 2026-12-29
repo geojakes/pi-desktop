@@ -1,0 +1,25 @@
+[package]
+name = "pi-platform"
+version = "0.1.0"
+description = "What is different on Windows: local sockets, private files, paths, and programs without a console window"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["socket", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2.1"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Threading",
+] }

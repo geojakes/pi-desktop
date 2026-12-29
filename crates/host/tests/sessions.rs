@@ -1,16 +1,17 @@
 //! The app's way to its sessions: pi-host started in the background, many
 //! sessions behind the session API, and `SessionClient` on the other end.
 
-#![cfg(unix)]
-
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use host_conformance::{scratch_dir, write_program};
+use pi_platform::files::canonical;
+use pi_platform::program;
+use pi_platform::socket;
 use pi_session::{
     ApiFailure, AssistantBlock, Chat, Connection, Controls, Host, Left, ListClient, ListUpdate,
     Message, Notice, Notices, Picture, Reply, Room, SessionClient, Starter, ToolStatus,
@@ -20,6 +21,11 @@ use pi_session_protocol::{
     ChangeSession, ChangesSince, CreateSession, SessionInfo, SessionList, Status,
 };
 use serde_json::json;
+
+#[path = "common/os.rs"]
+mod os;
+
+use os::{alive, kill};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -39,29 +45,64 @@ struct Desk {
     starter: Starter,
 }
 
+/// A `pi` that plays what the file `recording` of its folder says. It writes
+/// its arguments and process id beside the project.
+#[cfg(unix)]
+fn make_pi(dir: &Path) -> PathBuf {
+    let fake = fake_pi::binary_path().unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         [ \"$1\" = --version ] && {{ echo 1.10.0; exit; }}\n\
+         umask > \"$PWD.umask\"\n\
+         echo \"$$ $*\" >> \"$PWD.log\"\n\
+         read -r FAKE_PI_RECORDING FAKE_PI_SPEED FAKE_PI_EXIT_DELAY_MS < recording\n\
+         export FAKE_PI_RECORDING FAKE_PI_SPEED FAKE_PI_EXIT_DELAY_MS FAKE_PI_LOOP=1\n\
+         exec '{}' \"$@\"\n",
+        fake.display()
+    );
+    let pi = dir.join("pi");
+    write_program(&pi, script);
+    pi
+}
+
+/// The same, which Fake Pi does itself where a script would be a process of
+/// its own.
+#[cfg(windows)]
+fn make_pi(_: &Path) -> PathBuf {
+    // SAFETY: always safe on Windows.
+    unsafe { std::env::set_var("FAKE_PI_OF_FOLDER", "1") };
+    fake_pi::binary_path().unwrap()
+}
+
 impl Desk {
+    /// Has the next host run a script as Pi, and returns its file, to put
+    /// another one in its place.
+    fn with_script(&mut self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let fake = json!(fake_pi::binary_path().unwrap());
+            let code = format!(
+                "import {{ spawnSync }} from 'node:child_process';\n\
+                 const fake = spawnSync({fake}, process.argv.slice(2), {{ stdio: 'inherit' }});\n\
+                 process.exit(fake.status ?? 1);\n"
+            );
+            let pi = os::npm_program(&self.dir, "pi", &code);
+            self.starter.serve_args = vec!["--pi-bin".into(), pi.display().to_string()];
+            self.dir.join("node_modules/pi/cli.mjs")
+        }
+        #[cfg(unix)]
+        self.dir.join("pi")
+    }
+
     /// `play` is the recording that each project's Pi plays, by the
     /// project's name, with its speed and how slowly Pi exits.
     fn new(play: &[(&str, &str)]) -> Self {
-        let dir = scratch_dir().canonicalize().unwrap();
+        let dir = canonical(&scratch_dir()).unwrap();
         for (project, recording) in play {
             std::fs::create_dir(dir.join(project)).unwrap();
             std::fs::write(dir.join(project).join("recording"), recording).unwrap();
         }
-        let fake = fake_pi::binary_path().unwrap();
-        // Writes its arguments and process id beside the project.
-        let script = format!(
-            "#!/bin/sh\n\
-             [ \"$1\" = --version ] && {{ echo 1.10.0; exit; }}\n\
-             umask > \"$PWD.umask\"\n\
-             echo \"$$ $*\" >> \"$PWD.log\"\n\
-             read -r FAKE_PI_RECORDING FAKE_PI_SPEED FAKE_PI_EXIT_DELAY_MS < recording\n\
-             export FAKE_PI_RECORDING FAKE_PI_SPEED FAKE_PI_EXIT_DELAY_MS FAKE_PI_LOOP=1\n\
-             exec '{}' \"$@\"\n",
-            fake.display()
-        );
-        let pi = dir.join("pi");
-        write_program(&pi, script);
+        let pi = make_pi(&dir);
         let starter = Starter {
             pi_host: env!("CARGO_BIN_EXE_pi-host").into(),
             home: dir.join("home"),
@@ -76,17 +117,16 @@ impl Desk {
     }
 
     fn host_pid(&self) -> String {
-        let text = std::fs::read_to_string(self.starter.home.join("host.lock")).unwrap();
-        text.trim().to_owned()
+        os::host_pid(&self.starter.home).unwrap()
     }
 
     fn kill_host(&self) -> String {
         let pid = self.host_pid();
-        kill("-KILL", &pid);
+        kill(&pid);
         // Its main thread can be gone before the others, which keep the socket.
         let socket = self.starter.home.join("host.sock");
         wait_until("the host is gone", || {
-            !alive(&pid) && UnixStream::connect(&socket).is_err()
+            !alive(&pid) && socket::connect(&socket).is_err()
         });
         pid
     }
@@ -132,10 +172,10 @@ impl Desk {
 
 impl Drop for Desk {
     fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(self.starter.home.join("host.lock")) {
-            kill("-TERM", pid.trim());
+        if let Some(pid) = os::host_pid(&self.starter.home) {
+            os::ask_to_stop(&self.starter.home);
             let deadline = Instant::now() + PATIENCE;
-            while alive(pid.trim()) && Instant::now() < deadline {
+            while alive(&pid) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -147,17 +187,9 @@ impl Drop for Desk {
     }
 }
 
-fn kill(signal: &str, pid: &str) {
-    assert!(pid.parse::<i32>().is_ok_and(|p| p > 1), "{pid:?}");
+#[cfg(unix)]
+fn signal(signal: &str, pid: &str) {
     let _ = Command::new("kill").args([signal, pid]).status();
-}
-
-fn alive(pid: &str) -> bool {
-    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
-    let stat = String::from_utf8_lossy(&ps.unwrap().stdout)
-        .trim()
-        .to_owned();
-    !stat.is_empty() && !stat.starts_with('Z')
 }
 
 /// A window on a session, as the app has one.
@@ -344,8 +376,9 @@ fn quitting_the_app_leaves_the_session_running() {
     assert_eq!(desk.pis("app").len(), 1, "the same Pi all along");
     // No terminal session: Pi's file is in the app's own folder.
     let args = &desk.pis("app")[0];
-    let own = format!("sessions/{}/pi", *session.id);
-    assert!(args.contains("--session-dir") && args.contains(&own));
+    let own = Path::new("sessions").join(&*session.id).join("pi");
+    let own = own.to_str().unwrap();
+    assert!(args.contains("--session-dir") && args.contains(own));
 }
 
 #[test]
@@ -446,7 +479,7 @@ fn a_queue_comes_back_when_pi_dies() {
     let session = desk.create(&host, "app");
     let mut w = Window::open(&host, &session);
     w.fill_the_queue();
-    kill("-KILL", &desk.pi_pid("app", 0));
+    kill(&desk.pi_pid("app", 0));
     w.until("Pi is back", |c| {
         c.status == Status::Idle && c.queue.is_empty()
     });
@@ -458,6 +491,7 @@ fn a_queue_comes_back_when_pi_dies() {
 }
 
 /// The user sends something and goes to another session at once.
+#[cfg(unix)]
 #[test]
 fn what_a_left_session_sent_is_not_lost() {
     let desk = Desk::new(&[("app", "chat 0")]);
@@ -468,12 +502,12 @@ fn what_a_left_session_sent_is_not_lost() {
     let mut left = Left::default();
 
     let pid = desk.host_pid();
-    kill("-STOP", &pid);
+    signal("-STOP", &pid);
     w.prompt("Say hello");
     let draft = |w: &Window| w.room.draft("and then".into()).text;
     assert_eq!(draft(&w), "Say hello\n\nand then", "if the app dies now");
     left.add(w);
-    kill("-CONT", &pid);
+    signal("-CONT", &pid);
     let w = left.get_mut(&app.id).expect("kept until it has arrived");
     w.until("Pi is done", |c| !c.is_working());
     assert_eq!((draft(w), w.prompts()), ("and then".into(), 1));
@@ -757,7 +791,7 @@ fn a_folder_with_its_own_settings_needs_the_users_trust() {
         panic!()
     };
     assert_eq!(asks.code, "trustNeeded");
-    let file = desk.dir.join("yes/.pi/settings.json");
+    let file = desk.dir.join("yes").join(".pi").join("settings.json");
     assert_eq!(asks.resources, [file.display().to_string()]);
     assert_eq!(host.sessions().unwrap().len(), 1, "nothing was made");
 
@@ -795,7 +829,8 @@ fn a_folder_with_its_own_settings_needs_the_users_trust() {
 
 #[test]
 fn a_session_says_why_pi_does_not_run() {
-    let desk = Desk::new(&[("app", "chat 0")]);
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let pi = desk.with_script();
     let host = desk.host();
     let session = desk.create(&host, "app");
     let mut w = Window::open(&host, &session);
@@ -814,9 +849,12 @@ fn a_session_says_why_pi_does_not_run() {
 
     // Pi itself fails, and says something about it.
     std::fs::rename(desk.dir.join("moved"), desk.dir.join("app")).unwrap();
-    let pi = desk.dir.join("pi");
     let good = std::fs::read_to_string(&pi).unwrap();
-    let bad = "#!/bin/sh\necho 'Extension x is broken' >&2\nexit 7\n";
+    let bad = if cfg!(windows) {
+        "console.error('Extension x is broken'); process.exitCode = 7;\n"
+    } else {
+        "#!/bin/sh\necho 'Extension x is broken' >&2\nexit 7\n"
+    };
     std::fs::write(&pi, bad).unwrap();
     w.prompt("Say hello");
     w.until("failed", |c| c.status == Status::Failed && !c.is_working());
@@ -834,6 +872,7 @@ fn a_session_says_why_pi_does_not_run() {
 }
 
 /// The home folder is private, but what Pi makes in a project is not.
+#[cfg(unix)]
 #[test]
 fn pi_has_the_users_umask() {
     let desk = Desk::new(&[("app", "chat 0")]);
@@ -850,6 +889,7 @@ fn pi_has_the_users_umask() {
     assert_eq!(mode, 0o700);
 }
 
+#[cfg(unix)]
 #[test]
 fn pi_has_the_login_shells_umask() {
     let mut desk = Desk::new(&[("app", "chat 0")]);
@@ -878,6 +918,7 @@ fn pi_has_the_login_shells_umask() {
 }
 
 /// A Pi that takes a minute to exit is still there when the next host starts.
+/// Not on Windows, which ends it with its host.
 #[test]
 fn a_new_host_stops_the_pis_that_the_last_one_left() {
     let desk = Desk::new(&[
@@ -908,8 +949,13 @@ fn a_new_host_stops_the_pis_that_the_last_one_left() {
     )
     .unwrap();
     drop(db);
-    assert!(alive(&unloaded_pi));
-    assert!(alive(&pi) && alive(&gone_pi) && files.exists());
+    assert!(files.exists());
+    let pis = [&unloaded_pi, &pi, &gone_pi];
+    if cfg!(windows) {
+        wait_until("Windows has ended them", || !pis.iter().any(|pi| alive(pi)));
+    } else {
+        assert!(pis.iter().all(|pi| alive(pi)));
+    }
 
     let host = desk.host();
     host.delete(&unloaded.id).unwrap();
@@ -943,8 +989,7 @@ fn a_host_retires_also_when_the_asker_has_gone() {
     // that.
     let host = desk.host();
     let pid = desk.host_pid();
-    let mut asker =
-        std::os::unix::net::UnixStream::connect(desk.starter.home.join("host.sock")).unwrap();
+    let mut asker = socket::connect(&desk.starter.home.join("host.sock")).unwrap();
     asker
         .write_all(b"POST /host/retire HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
         .unwrap();
@@ -956,12 +1001,12 @@ fn a_host_retires_also_when_the_asker_has_gone() {
 
 /// Another build of pi-host: the same program with other bytes.
 fn other_build(dir: &Path) -> PathBuf {
-    let path = dir.join("other-pi-host");
-    let mut program = std::fs::read(env!("CARGO_BIN_EXE_pi-host")).unwrap();
+    let path = dir.join(program("other-pi-host"));
+    let mut code = std::fs::read(env!("CARGO_BIN_EXE_pi-host")).unwrap();
     if !cfg!(target_os = "macos") {
-        program.extend(b"other");
+        code.extend(b"other");
     }
-    write_program(&path, program);
+    write_program(&path, code);
     if cfg!(target_os = "macos") {
         let sign = ["--force", "--sign", "-", "--identifier", "other"];
         let done = Command::new("codesign").args(sign).arg(&path).status();
@@ -1033,7 +1078,7 @@ fn an_update_replaces_an_idle_host_and_leaves_a_busy_one() {
 #[test]
 fn the_host_ends_once_the_app_is_deleted() {
     let mut desk = Desk::new(&[("app", "dialog 0")]);
-    let app = desk.dir.join("app-of-the-user");
+    let app = desk.dir.join(program("app-of-the-user"));
     std::fs::copy(env!("CARGO_BIN_EXE_pi-host"), &app).unwrap();
     desk.starter.pi_host = app.clone();
     let look = ["--look-for-app-ms", "50"].map(String::from);
@@ -1073,7 +1118,7 @@ fn the_host_ends_once_the_app_is_deleted() {
 #[ignore = "adds a launch agent for a moment"]
 fn launchd_does_not_start_the_host_of_a_deleted_app() {
     let mut desk = Desk::new(&[("app", "chat 0")]);
-    let app = desk.dir.join("app-of-the-user");
+    let app = desk.dir.join(program("app-of-the-user"));
     std::fs::copy(env!("CARGO_BIN_EXE_pi-host"), &app).unwrap();
     desk.starter.pi_host = app.clone();
     let label = format!("dev.pi-desktop.test-{}", std::process::id());
@@ -1097,7 +1142,7 @@ fn launchd_does_not_start_the_host_of_a_deleted_app() {
     assert!(file.exists());
     assert!(job().contains(&format!("pid = {pid}\n")), "{}", job());
     // launchd starts a host again that did not end by itself.
-    kill("-KILL", &pid);
+    kill(&pid);
     wait_until("launchd has started it again", || desk.host_pid() != pid);
     let pid = desk.host_pid();
 
@@ -1116,10 +1161,15 @@ fn launchd_does_not_start_the_host_of_a_deleted_app() {
 /// What Pi writes can be a part of a prompt or a reply, or a key.
 #[test]
 fn the_log_does_not_quote_pi() {
-    let desk = Desk::new(&[("app", "chat 0")]);
-    let script = "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\n\
-                  echo sk-one; echo sk-two >&2; exit 1\n";
-    write_program(&desk.dir.join("pi"), script);
+    let mut desk = Desk::new(&[("app", "chat 0")]);
+    let script = if cfg!(windows) {
+        "if (process.argv[2] === '--version') console.log('1.10.0');\n\
+         else { console.log('sk-one'); console.error('sk-two'); process.exitCode = 1; }\n"
+    } else {
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.10.0; exit; }\n\
+         echo sk-one; echo sk-two >&2; exit 1\n"
+    };
+    write_program(&desk.with_script(), script);
     let host = desk.host();
     let mut w = Window::open(&host, &desk.create(&host, "app"));
     w.until("Pi has failed", |c| c.status == Status::Failed);
@@ -1131,9 +1181,12 @@ fn the_log_does_not_quote_pi() {
     assert!(text.contains("Pi stopped unexpectedly"), "{text}");
     assert!(text.contains("(6 bytes)"), "{text}");
     assert!(!text.contains("sk-"), "{text}");
-    use std::os::unix::fs::PermissionsExt;
-    let mode = log.metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    // On Windows, tests/windows.rs looks at that.
+    #[cfg(unix)]
+    {
+        let mode = log.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 /// Earlier builds quoted Pi in a log of another name.
@@ -1302,26 +1355,30 @@ fn two_apps_starting_together_get_one_host() {
     for h in hosts {
         assert!(h.join().unwrap().sessions().unwrap().is_empty());
     }
-    let ps = Command::new("ps")
-        .args(["-axo", "args="])
-        .output()
-        .unwrap()
-        .stdout;
-    let home = desk.starter.home.display().to_string();
-    let serving = String::from_utf8_lossy(&ps)
-        .lines()
-        .filter(|l| l.contains(&home) && l.contains(" serve "))
-        .count();
-    assert_eq!(serving, 1);
-    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&desk.starter.home), 0o700);
-    assert_eq!(mode(&desk.starter.home.join("host.sock")), 0o600);
-    assert_eq!(mode(&desk.starter.home.join("host.db")), 0o600);
+    #[cfg(unix)]
+    {
+        let ps = Command::new("ps")
+            .args(["-axo", "args="])
+            .output()
+            .unwrap()
+            .stdout;
+        let home = desk.starter.home.display().to_string();
+        let serving = String::from_utf8_lossy(&ps)
+            .lines()
+            .filter(|l| l.contains(&home) && l.contains(" serve "))
+            .count();
+        assert_eq!(serving, 1);
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&desk.starter.home), 0o700);
+        assert_eq!(mode(&desk.starter.home.join("host.sock")), 0o600);
+        assert_eq!(mode(&desk.starter.home.join("host.db")), 0o600);
+    }
 }
 
 /// The app waits for the output of `pi-host start` to end. On macOS, that
 /// program can get a pipe that another thread of the app is making, and the
 /// host that it leaves must not keep it.
+#[cfg(unix)]
 #[test]
 fn the_host_keeps_no_pipe_of_the_app_open() {
     use std::io::Read;
@@ -1385,7 +1442,7 @@ fn the_launch_agent() {
     let mut w = Window::open(&host, &session);
     w.ask("Say hello");
 
-    kill("-KILL", &first);
+    kill(&first);
     // Nobody asks for it here: launchd brings it back.
     wait_until("launchd starts it again", || {
         let pid = desk.host_pid();
@@ -1549,7 +1606,7 @@ fn work_is_done_only_if_nothing_cut_it_short() {
     assert_eq!(told(&bad), cut_short);
     drop(w);
     let w = begin(&good);
-    kill("-KILL", &desk.pi_pid("good", desk.pis("good").len() - 1));
+    kill(&desk.pi_pid("good", desk.pis("good").len() - 1));
     assert_eq!(told(&good), cut_short);
     drop(w);
     let w = begin(&good);
@@ -1594,13 +1651,21 @@ fn the_sidebar_hears_of_every_change() {
     list_until(&lists, "rest", |l| l.sessions[0].status == Status::Idle);
 
     // The latest prompt is first. Making a session counts too.
-    desk.create(&host, "other");
+    let other = desk.create(&host, "other");
     let titles = |l: &SessionList| -> Vec<Option<String>> {
         l.sessions.iter().map(|s| s.title.clone()).collect()
     };
     let list = list_until(&lists, "two sessions", |l| l.sessions.len() == 2);
     assert_eq!(titles(&list), [None, Some("list the files here".into())]);
 
+    if cfg!(windows) {
+        // A folder cannot be renamed there while a program works in it.
+        host.stop(&other.id).unwrap();
+        list_until(&lists, "Pi has stopped", |l| {
+            let other = l.sessions.iter().find(|s| s.id == other.id);
+            other.unwrap().status == Status::Stopped
+        });
+    }
     std::fs::rename(desk.dir.join("other"), desk.dir.join("moved")).unwrap();
     list_until(&lists, "the folder is missing", |l| l.folders[1].missing);
     host.change(&app.id, &rename("Files")).unwrap();
@@ -1794,6 +1859,8 @@ fn a_stop_is_also_for_prompts_that_wait() {
     w.ask("Say hello");
 }
 
+// Windows lets nobody move a folder while a program works in it.
+#[cfg(unix)]
 #[test]
 fn a_turn_can_be_stopped_when_the_folder_is_gone() {
     let desk = Desk::new(&[("app", "abort 1")]);
@@ -1858,7 +1925,7 @@ fn sessions_from_before_titles_get_theirs() {
 #[test]
 fn folders_in_the_sidebar() {
     let desk = Desk::new(&[("app", "chat 0"), ("empty", "chat 0")]);
-    let settings = desk.dir.join("app/.pi/settings.json");
+    let settings = desk.dir.join("app").join(".pi").join("settings.json");
     std::fs::create_dir(desk.dir.join("app/.pi")).unwrap();
     std::fs::write(&settings, "{}").unwrap();
     let host = desk.host();
@@ -2040,12 +2107,15 @@ fn an_answer_is_kept_but_never_typed_text() {
     assert_eq!(outcomes.collect::<Vec<_>>(), expected);
 
     // Nor is it anywhere else in pi-host's folder.
+    fn is_socket(path: &Path) -> bool {
+        pi_platform::files::is_socket(&path.symlink_metadata().unwrap())
+    }
     fn files(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 files(&path, found);
-            } else if path.is_file() {
+            } else if path.is_file() && !is_socket(&path) {
                 found.push(path);
             }
         }
@@ -2054,7 +2124,13 @@ fn an_answer_is_kept_but_never_typed_text() {
     files(&desk.starter.home, &mut found);
     assert!(found.iter().any(|f| f.ends_with("journal.db")));
     for file in found {
-        let bytes = std::fs::read(&file).unwrap();
+        // Windows lets nobody read these: the locks are empty, and the other
+        // one holds the numbers of pages.
+        let kind = file.extension().and_then(|e| e.to_str());
+        if cfg!(windows) && matches!(kind, Some("lock" | "db-shm")) {
+            continue;
+        }
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         let hit = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
         assert!(!hit, "{} has the typed text", file.display());
     }

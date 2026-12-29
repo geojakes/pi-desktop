@@ -21,6 +21,11 @@
 //!   --exit-code N           exit code for a crash (default 1)       [FAKE_PI_EXIT_CODE]
 //!   --bad-line-after N      write one line that is not JSON after N records [FAKE_PI_BAD_LINE_AFTER]
 //!   --exit-delay-ms N       wait N ms after stdin closes before exiting, like a slow Pi [FAKE_PI_EXIT_DELAY_MS]
+//!
+//! With FAKE_PI_OF_FOLDER=1, the file `recording` of the folder that it runs in
+//! says the recording, the speed and the exit delay, and it notes its process
+//! id and arguments in a file beside the folder, with the ending `.log`.
+//!
 //!   --version               print the recording's Pi version and exit
 //!
 //! Answering a dialog: the answer must have the id of an open dialog request
@@ -61,6 +66,30 @@ struct Options {
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Does what FAKE_PI_OF_FOLDER asks for.
+fn obey_folder() -> std::io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version") {
+        return Ok(());
+    }
+    let folder = std::env::current_dir()?;
+    let mut log = folder.clone().into_os_string();
+    log.push(".log");
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(log)?;
+    log.write_all(format!("{} {}\n", std::process::id(), args.join(" ")).as_bytes())?;
+    let said = std::fs::read_to_string(folder.join("recording"))?;
+    let names = ["RECORDING", "SPEED", "EXIT_DELAY_MS"];
+    let values = names.into_iter().zip(said.split_whitespace());
+    for (name, value) in values.chain([("LOOP", "1")]) {
+        // SAFETY: there is no other thread yet.
+        unsafe { std::env::set_var(format!("FAKE_PI_{name}"), value) };
+    }
+    Ok(())
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -317,6 +346,12 @@ impl Player {
 }
 
 fn main() {
+    if env("FAKE_PI_OF_FOLDER").is_some()
+        && let Err(e) = obey_folder()
+    {
+        eprintln!("fake-pi: FAKE_PI_OF_FOLDER: {e}");
+        std::process::exit(2);
+    }
     let options = match parse_options() {
         Ok(o) => o,
         Err(e) => {
@@ -410,6 +445,18 @@ fn play_deaf(file: &std::path::Path) -> ! {
         // SAFETY: closes this process's own stdin, which nothing else uses.
         unsafe {
             close(0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: closes this process's own stdin, which nothing else uses.
+        unsafe {
+            CloseHandle(GetStdHandle(-10_i32 as u32));
         }
     }
     eprintln!("fake-pi: not reading stdin, as asked");

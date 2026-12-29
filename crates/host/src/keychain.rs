@@ -4,7 +4,7 @@
 //! the model providers.
 
 use std::collections::HashSet;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -302,7 +302,7 @@ fn is_name(account: &str) -> bool {
 
 fn random() -> std::io::Result<String> {
     let mut bytes = [0; 6];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    pi_platform::random(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -368,6 +368,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_changes_while_the_user_is_asked_counts() {
         let dir = host_conformance::scratch_dir();

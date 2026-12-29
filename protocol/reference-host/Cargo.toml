@@ -11,6 +11,7 @@ name = "reference-host"
 path = "src/main.rs"
 
 [dependencies]
+pi-platform = { path = "../../crates/platform" }
 pi-session-protocol = { path = "../rust" }
 serde_json.workspace = true
 

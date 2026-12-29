@@ -11,6 +11,7 @@ name = "host-conformance"
 path = "src/main.rs"
 
 [dependencies]
+pi-platform = { path = "../../crates/platform" }
 fake-pi = { path = "../fake-pi" }
 pi-session-protocol = { path = "../rust" }
 pi-session-wire = { path = "../../crates/wire" }

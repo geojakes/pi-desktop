@@ -7,10 +7,10 @@
 //! command keys, and which dialogs are open.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use pi_platform::files::Private;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -114,7 +114,7 @@ impl Journal {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .mode(0o600)
+                .private()
                 .open(p)
         };
         let mut lock_path = path.as_os_str().to_owned();
@@ -571,8 +571,9 @@ mod tests {
         assert_eq!(j.ack("other", "k", ttl).unwrap(), None);
         assert_eq!(j.ack("mac", "k", Duration::ZERO).unwrap(), None, "expired");
         assert_eq!(j.next_number("n").unwrap(), 2);
-        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            use std::os::unix::fs::PermissionsExt;
             let mode = f.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{:?}", f.path());
         }

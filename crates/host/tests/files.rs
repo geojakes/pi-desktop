@@ -1,7 +1,5 @@
 //! What Pi's tools do to files, as the app shows it, with the real Pi.
 
-#![cfg(unix)]
-
 #[path = "common/desk.rs"]
 mod desk;
 
@@ -225,6 +223,7 @@ fn a_write_of_another_extension_is_not_taken_for_pis_own() {
 }
 
 /// To read a pipe can take for ever.
+#[cfg(unix)]
 #[test]
 fn a_write_to_a_pipe_does_not_hang() {
     let desk = Desk::new();

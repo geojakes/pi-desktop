@@ -12,17 +12,31 @@ path = "src/main.rs"
 
 [dependencies]
 ignore = "0.4.35"
-nix = { version = "0.32", features = ["fs", "poll", "process", "resource", "signal", "user"] }
+pi-platform = { path = "../platform" }
 pi-session-protocol = { path = "../../protocol/rust" }
 pi-session-wire = { path = "../wire" }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.3"
-signal-hook = "0.4"
 thiserror.workspace = true
 unicode-normalization = "0.1.26"
 url = "2.5.9"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["fs", "poll", "process", "resource", "signal", "user"] }
+signal-hook = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_Environment",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 fake-pi = { path = "../../protocol/fake-pi" }

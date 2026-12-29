@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+use pi_platform::files::{Private, make_private_dir};
 
 use crate::message::Message;
 
@@ -121,16 +122,13 @@ impl Shared {
                 _ => Ok(()),
             };
         }
-        let mut dir = std::fs::DirBuilder::new();
-        dir.recursive(true).mode(0o700).create(&self.dir)?;
+        if !self.dir.is_dir() {
+            make_private_dir(&self.dir)?;
+        }
         let new = file.with_extension("new");
         let _ = std::fs::remove_file(&new);
         let mut options = std::fs::OpenOptions::new();
-        let mut f = options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&new)?;
+        let mut f = options.write(true).create_new(true).private().open(&new)?;
         f.write_all(&serde_json::to_vec(message)?)?;
         std::fs::rename(new, file)
     }
@@ -139,7 +137,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     fn scratch(name: &str) -> PathBuf {
@@ -160,9 +157,13 @@ mod tests {
         drafts.flush();
         let again = Drafts::new(dir.clone());
         assert_eq!(again.load("s-1").text, "half a thou");
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&dir.join("s-1.json")), 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&dir.join("s-1.json")), 0o600);
+        }
 
         // Sent, or deleted with its session.
         again.save("s-1", Message::default());

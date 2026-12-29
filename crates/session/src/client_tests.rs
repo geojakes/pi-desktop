@@ -1,7 +1,7 @@
 //! `SessionClient` against a host that follows a script, for what a real
 //! host does only in rare moments.
 
-use std::os::unix::net::UnixListener;
+use pi_platform::socket::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};

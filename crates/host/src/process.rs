@@ -1,88 +1,28 @@
 //! Finding, naming and killing processes.
 
-use std::collections::HashSet;
 use std::io::{self, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::libc;
-use nix::sys::resource::{Resource, getrlimit};
-use nix::sys::signal::{Signal, kill, killpg};
-use nix::sys::stat::{Mode, umask};
-use nix::unistd::Pid;
-
 use crate::journal::{Journal, JournalError};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::*;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
 
 /// How long a Pi left by an earlier host gets to exit by itself.
 const LEFTOVER_GRACE: Duration = Duration::from_secs(2);
 /// How long a killed process may take to go.
 const KILL_WAIT: Duration = Duration::from_secs(5);
-/// How long processes may take to hold still.
-const STILL_WAIT: Duration = Duration::from_secs(1);
 /// How long a host that stops waits for a busy helper.
 const BUSY_WAIT: Duration = Duration::from_secs(5);
-
-fn ps(args: &[&str]) -> String {
-    Command::new("ps")
-        .args(args)
-        // Start times print the same in every host, wherever the user is.
-        .envs([("LC_ALL", "C"), ("TZ", "UTC")])
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
-}
-
-/// Identifies a running process across pi-host restarts: its id and start
-/// time, since ids are reused. Only the id if it is gone, also when its
-/// parent has not collected it yet.
-pub fn mark(pid: Pid) -> String {
-    let out = ps(&["-o", "stat=,lstart=", "-p", &pid.to_string()]);
-    let started = match out.trim().split_once(char::is_whitespace) {
-        Some((stat, started)) if !stat.starts_with('Z') => started.trim(),
-        _ => "",
-    };
-    format!("{pid} {started}")
-}
-
-/// Kills a process group and everything its leader started, also what moved
-/// to a group of its own, as the commands of Pi's tools do.
-pub fn kill_tree(leader: Pid) {
-    // (pid, parent, group) of every process.
-    let all: Vec<(i32, i32, i32)> = ps(&["-axo", "pid=,ppid=,pgid="])
-        .lines()
-        .filter_map(|l| {
-            let mut n = l.split_whitespace().map(|n| n.parse().ok());
-            Some((n.next()??, n.next()??, n.next()??))
-        })
-        .collect();
-    let mut tree = HashSet::from([leader.as_raw()]);
-    loop {
-        let before = tree.len();
-        tree.extend(
-            all.iter()
-                .filter(|p| tree.contains(&p.1))
-                .map(|p| p.0)
-                .collect::<Vec<_>>(),
-        );
-        if tree.len() == before {
-            break;
-        }
-    }
-    let _ = killpg(leader, Signal::SIGKILL);
-    for (pid, _, group) in all {
-        if pid == leader.as_raw() || !tree.contains(&pid) {
-            continue;
-        }
-        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-        if tree.contains(&group) && group != leader.as_raw() {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-    }
-}
 
 /// Kills the group of `leader` and all that it has started, unless it is
 /// `busy` with something that must not be cut off. It is held still while that
@@ -91,24 +31,9 @@ pub fn kill_unless(leader: Pid, busy: &dyn Fn() -> bool) -> bool {
     if busy() {
         return false;
     }
-    let _ = killpg(leader, Signal::SIGSTOP);
-    let deadline = Instant::now() + STILL_WAIT;
-    let is_still = loop {
-        let all = ps(&["-axo", "pgid=,stat="]);
-        let mut group = all.lines().filter_map(|l| {
-            let (group, stat) = l.trim().split_once(char::is_whitespace)?;
-            (group.parse() == Ok(leader.as_raw())).then(|| stat.trim())
-        });
-        if group.all(|stat| stat.starts_with(['T', 'Z'])) {
-            break true;
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        thread::sleep(Duration::from_millis(2));
-    };
-    if !is_still || busy() {
-        let _ = killpg(leader, Signal::SIGCONT);
+    let held = Held::hold(leader);
+    if !held.is_still() || busy() {
+        held.let_go();
         return false;
     }
     kill_tree(leader);
@@ -143,57 +68,6 @@ pub fn stop_leftover_pi(journal: &mut Journal) -> Result<(), JournalError> {
     Ok(())
 }
 
-/// The umask that this process was started with, once it has another.
-static USERS_UMASK: OnceLock<Mode> = OnceLock::new();
-
-/// From now on, only this user can read the files that this process makes.
-/// What it starts for the user keeps the umask it would have had: see
-/// [`prepare`].
-pub fn make_private_files() {
-    let old = umask(Mode::from_bits_truncate(0o077));
-    let _ = USERS_UMASK.set(old);
-}
-
-/// More files than pi-host ever has open.
-const MOST_FILES: u64 = 10240;
-
-/// From now on, what this process starts inherits only its input and output.
-/// macOS can't make a pipe or a socket that is not inherited: it has to be
-/// marked just after, and a program that another thread starts in between
-/// gets it too. It would then hold it open for as long as it runs, and whoever
-/// waits for its end waits for ever.
-///
-/// Async-signal-safe, for use between fork and exec.
-pub fn keep_files() {
-    let most = getrlimit(Resource::RLIMIT_NOFILE).map_or(MOST_FILES, |(soft, _)| soft);
-    for file in 3..most.min(MOST_FILES) as i32 {
-        // SAFETY: this only marks a file. If there is none, it fails.
-        unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-}
-
-/// Prepares `cmd`, which may run for long: it inherits no files (see
-/// [`keep_files`]), and gets this umask, or else the one that this process
-/// was started with.
-pub fn prepare(cmd: &mut Command, mode: Option<Mode>) {
-    // SAFETY: keep_files is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            keep_files();
-            Ok(())
-        });
-    }
-    if let Some(mode) = mode.or(USERS_UMASK.get().copied()) {
-        // SAFETY: umask is async-signal-safe.
-        unsafe {
-            cmd.pre_exec(move || {
-                umask(mode);
-                Ok(())
-            });
-        }
-    }
-}
-
 /// Tells that a helper must not be killed now.
 pub type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -217,18 +91,31 @@ impl Drop for Listed {
     fn drop(&mut self) {
         let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
         helpers.running.retain(|(pid, _)| *pid != self.0);
+        forget(self.0);
     }
+}
+
+pub fn pid_of(child: &Child) -> Pid {
+    Pid::from_raw(child.id() as i32)
 }
 
 /// Starts a helper that leads a process group of its own. A host that stops
 /// kills it, but not while it is `busy`.
 pub fn start(cmd: &mut Command, busy: Busy) -> io::Result<(Child, Listed)> {
+    start_with(cmd, busy, spawn_leader)
+}
+
+fn start_with(
+    cmd: &mut Command,
+    busy: Busy,
+    spawn: fn(&mut Command) -> io::Result<Child>,
+) -> io::Result<(Child, Listed)> {
     let mut helpers = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
     if helpers.is_over {
         return Err(io::Error::other("pi-host is stopping"));
     }
-    let child = cmd.spawn()?;
-    let pid = Pid::from_raw(child.id() as i32);
+    let child = spawn(cmd)?;
+    let pid = pid_of(&child);
     helpers.running.push((pid, busy));
     Ok((child, Listed(pid)))
 }
@@ -283,18 +170,12 @@ pub fn run_until(
     busy: Busy,
 ) -> Result<(Option<i32>, Vec<u8>), String> {
     let name = cmd.get_program().to_string_lossy().into_owned();
-    // SAFETY: setsid is async-signal-safe. Without a session of its own, an
-    // interactive shell would fight over the terminal pi-host runs in.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()?;
-            Ok(())
-        });
-    }
     prepare(cmd, None);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let (mut child, listed) = start(cmd, busy.clone()).map_err(|e| format!("{name}: {e}"))?;
-    let pid = Pid::from_raw(child.id() as i32);
+    // An interactive shell would fight over the terminal pi-host runs in.
+    let (mut child, listed) =
+        start_with(cmd, busy.clone(), spawn_apart).map_err(|e| format!("{name}: {e}"))?;
+    let pid = pid_of(&child);
 
     // This fits into the pipe, so it does not wait.
     let _ = child
@@ -357,9 +238,11 @@ pub fn stop_helpers() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use nix::libc;
+    use std::os::unix::process::CommandExt;
 
     #[test]
     fn a_process_that_has_exited_has_no_start_time() {

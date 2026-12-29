@@ -6,16 +6,17 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pi_platform::files::open_itself as open;
+use pi_platform::program;
 use pi_session_protocol::{ChangedFile, ChangedFileStatus as Status, NotShown};
 use sha2::{Digest, Sha256};
 
@@ -168,7 +169,7 @@ impl Git {
     }
 
     fn empty_tree(&self) -> Result<String, String> {
-        match self.ask(&["hash-object", "-t", "tree", "/dev/null"])? {
+        match self.ask(&["hash-object", "-t", "tree", "--stdin"])? {
             (Some(0), tree) => Ok(tree),
             _ => Err(refused()),
         }
@@ -261,8 +262,7 @@ impl Git {
             let old = String::from_utf8_lossy(entry.old_id);
             let args = ["diff", "--unified=3", "--no-ext-diff", "--no-textconv"];
             let mut cmd = self.command(&settings, &args);
-            cmd.args(["--no-color", &old, "--"])
-                .arg(OsStr::from_bytes(entry.new));
+            cmd.args(["--no-color", &old, "--"]).arg(named(entry.new));
             let most = (limits.one + NAMES) as u64;
             let (code, out) = process::read_from(&mut cmd, self.patience(), most)?;
             if code == Some(0) && !out.is_empty() {
@@ -294,7 +294,7 @@ impl Git {
     }
 
     fn full(&self, path: &[u8]) -> PathBuf {
-        self.folder.join(OsStr::from_bytes(path))
+        self.folder.join(named(path))
     }
 
     /// After `git rm --cached`, a file is still there but Git calls it both
@@ -361,9 +361,18 @@ impl Git {
         }
         let targets = self.small_blobs(links.iter().map(|e| e.old_id))?;
         for link in links {
-            let target = self.full(link.new).read_link();
-            let target = target.map(|t| t.into_os_string().into_vec());
-            if target.is_ok_and(|t| targets.get(link.old_id) == Some(&t)) {
+            let path = self.full(link.new);
+            let target = match path.read_link() {
+                Ok(target) => Some(as_git_writes(target.into_os_string())),
+                // With `core.symlinks` off, as often on Windows, it is a file
+                // that says where the link would go.
+                Err(_) => path
+                    .symlink_metadata()
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= GIT_LOOKS_AT as u64)
+                    .and_then(|_| std::fs::read(&path).ok()),
+            };
+            if target.is_some_and(|t| targets.get(link.old_id) == Some(&t)) {
                 same.insert(link.new);
             }
         }
@@ -383,7 +392,7 @@ impl Git {
         let mut parts: Vec<&[&[u8]]> = in_parts(paths, NAMED_AT_ONCE);
         while let Some(part) = parts.pop() {
             let mut cmd = self.command(settings, args);
-            cmd.args(part.iter().map(|p| OsStr::from_bytes(p)));
+            cmd.args(part.iter().map(|p| named(p)));
             cmd.stderr(Stdio::null());
             let (code, out) = process::read_from(&mut cmd, self.patience(), u64::MAX)?;
             if code == Some(0) {
@@ -461,7 +470,7 @@ impl Git {
         let mut filtered: HashSet<Vec<u8>> = HashSet::new();
         for part in in_parts(&names, NAMED_AT_ONCE) {
             let mut cmd = self.command(settings, &["check-attr", "-z", "filter", "--"]);
-            cmd.args(part.iter().map(|p| OsStr::from_bytes(p)));
+            cmd.args(part.iter().map(|p| named(p)));
             let (code, out) = process::read_from(&mut cmd, self.patience(), u64::MAX)?;
             if code != Some(0) {
                 return Err(refused());
@@ -509,7 +518,7 @@ impl Git {
         let path = self.full(path);
         let meta = path.symlink_metadata().ok()?;
         let text = if meta.is_symlink() {
-            path.read_link().ok()?.into_os_string().into_vec()
+            as_git_writes(path.read_link().ok()?.into_os_string())
         } else if meta.len() > LARGE_FILE {
             return Some(told(None, Some(NotShown::Large)));
         } else {
@@ -564,13 +573,22 @@ const GIT_LOOKS_AT: usize = 8000;
 /// The mode of a link in Git.
 const LINK: &[u8] = b"120000";
 
-/// Opens a file, but not what may have taken its place: that must not be
-/// followed or waited for.
-fn open(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
+/// A name as Git gives it. On Windows that is UTF-8.
+#[cfg(unix)]
+fn named(name: &[u8]) -> &OsStr {
+    std::os::unix::ffi::OsStrExt::from_bytes(name)
+}
+#[cfg(windows)]
+fn named(name: &[u8]) -> OsString {
+    String::from_utf8_lossy(name).into_owned().into()
+}
+
+/// The other way around.
+fn as_git_writes(name: OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::into_vec(name);
+    #[cfg(windows)]
+    name.to_string_lossy().replace('\\', "/").into_bytes()
 }
 
 /// Splits a list so that the text of no part is longer than `most`, unless it
@@ -655,7 +673,7 @@ fn find(env: &Env) -> Option<PathBuf> {
     let path = env.get("PATH")?;
     // Others would be looked for in the session's folder.
     let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
-    let mut all = dirs.map(|dir| dir.join("git"));
+    let mut all = dirs.map(|dir| dir.join(program("git")));
     all.find(|git| is_executable(git) && !is_only_an_offer(git))
 }
 
@@ -865,7 +883,12 @@ fn quoted(name: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::fs::File;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use pi_platform::files::canonical;
+    use pi_platform::program;
 
     use super::*;
 
@@ -877,17 +900,20 @@ mod tests {
             let dir = std::env::temp_dir().join(name);
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
-            let repo = Self(dir.canonicalize().unwrap());
+            let repo = Self(canonical(&dir).unwrap());
             repo.git(&["init", "-q", "-b", "main"]);
             repo.git(&["config", "user.name", "Test"]);
+            // Git for Windows sets it for everybody.
+            repo.git(&["config", "core.autocrlf", "false"]);
             repo.git(&["config", "user.email", "test@example.com"]);
             repo
         }
 
-        fn git(&self, args: &[&str]) {
+        fn git(&self, args: &[&str]) -> String {
             let done = Command::new("git").args(args).current_dir(&self.0).output();
             let done = done.unwrap();
             assert!(done.status.success(), "git {args:?}: {done:?}");
+            String::from_utf8(done.stdout).unwrap().trim().to_owned()
         }
 
         fn put(&self, file: &str, text: impl AsRef<[u8]>) {
@@ -910,6 +936,11 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A path as the shell and Git's settings take it.
+    fn plain(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
     }
 
     /// One line for each file: its status, path, old path, and either its
@@ -964,30 +995,39 @@ mod tests {
         repo.commit();
         repo.put("staged", "s\nt\n");
         repo.git(&["add", "staged"]);
-        repo.git(&["mv", "old name", "new \"näme\"\t"]);
+        // Windows has no such names, links or modes.
+        let new_name = if cfg!(windows) {
+            "new näme"
+        } else {
+            "new \"näme\"\t"
+        };
+        repo.git(&["mv", "old name", new_name]);
         repo.put("edited", "1\n3");
         repo.put("binary", b"\0\x02");
         repo.put("only touched", "t\n");
         repo.put("grows", "long line\n".repeat(200_000));
         repo.put("ignored", "i\n");
         fs::remove_file(repo.0.join("gone")).unwrap();
-        fs::remove_file(repo.0.join("becomes a link")).unwrap();
-        symlink("edited", repo.0.join("becomes a link")).unwrap();
-        let program = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(repo.0.join("tool.sh"), program).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(repo.0.join("becomes a link")).unwrap();
+            symlink("edited", repo.0.join("becomes a link")).unwrap();
+            let program = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(repo.0.join("tool.sh"), program).unwrap();
+            symlink("/nowhere", repo.0.join("new-link")).unwrap();
+        }
         repo.put("new/file", "n\nm");
         repo.put("new/empty", "");
         repo.put("new/binary", b"x\0");
         repo.put("new/large", vec![b'x'; LARGE_FILE as usize + 1]);
-        symlink("/nowhere", repo.0.join("new/link")).unwrap();
         fs::create_dir(repo.0.join("another")).unwrap();
         repo.git(&["init", "-q", "another"]);
 
         let compared = git.compare(&start).unwrap();
         assert!(!compared.partial);
-        let expected = [
+        let renamed = format!("renamed {new_name} from old name");
+        let mut expected = vec![
             "added another/ (kind)",
-            "modified becomes a link (kind)",
             "modified binary (binary)",
             "added committed +c",
             "modified edited -2 +3",
@@ -997,12 +1037,17 @@ mod tests {
             "added new/empty",
             "added new/file +n +m",
             "added new/large (large)",
-            "added new/link +/nowhere",
-            "renamed new \"näme\"\t from old name",
+            &renamed,
             "modified staged +t",
-            "modified tool.sh",
         ];
-        let mut expected = expected.map(str::to_owned);
+        if cfg!(unix) {
+            expected.extend([
+                "modified becomes a link (kind)",
+                "added new-link +/nowhere",
+                "modified tool.sh",
+            ]);
+        }
+        let mut expected: Vec<_> = expected.into_iter().map(str::to_owned).collect();
         expected.sort_by_key(|l| l.split_once(' ').unwrap().1.to_owned());
         let mut lines = told(&compared);
         lines.sort_by_key(|l| l.split_once(' ').unwrap().1.to_owned());
@@ -1031,11 +1076,11 @@ mod tests {
 
         let ran = repo.0.with_extension("ran");
         let _ = fs::remove_file(&ran);
-        let trap = format!("sh -c 'echo ran >> {}; cat'", ran.display());
+        let trap = format!("sh -c 'echo ran >> {}; cat'", plain(&ran));
         let hooks = repo.0.join(".git/hooks");
         fs::create_dir_all(&hooks).unwrap();
         for hook in ["post-index-change", "fsmonitor"] {
-            let text = format!("#!/bin/sh\necho {hook} >> {}\n", ran.display());
+            let text = format!("#!/bin/sh\necho {hook} >> {}\n", plain(&ran));
             host_conformance::write_program(&hooks.join(hook), text);
         }
         // Before the settings are there: this writes the index.
@@ -1216,7 +1261,7 @@ mod tests {
         let user = repo.0.with_extension("user");
         let _ = fs::remove_dir_all(&user);
         fs::create_dir_all(&user).unwrap();
-        let trap = |what: &str| format!("echo {what} >> {}", ran.display());
+        let trap = |what: &str| format!("echo {what} >> {}", plain(&ran));
         // What Git LFS commits for a file. Not by its name: a computer can have
         // it set up for everybody.
         let clean = "f=$(mktemp); cat > $f; s=$(wc -c < $f | tr -d ' '); \
@@ -1227,8 +1272,8 @@ mod tests {
         host_conformance::write_program(&program, text);
         let settings = format!(
             "[user]\nname = T\nemail = t@example.com\n\
-             [filter \"big\"]\nclean = {}\nrequired = true\n",
-            program.display()
+             [core]\nautocrlf = false\n[filter \"big\"]\nclean = sh {}\nrequired = true\n",
+            plain(&program)
         );
         fs::write(user.join(".gitconfig"), settings).unwrap();
         let mut env = crate::launch::own_env();
@@ -1256,8 +1301,8 @@ mod tests {
         file.unwrap().set_modified(later).unwrap();
         // As long as before.
         repo.put("edited.bin", "content of edixed\n");
-        let program = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(repo.0.join("run.bin"), program).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(repo.0.join("run.bin"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_file(repo.0.join("gone.bin")).unwrap();
         repo.put("new.bin", "n\n");
         repo.put("staged.bin", "s\n");
@@ -1272,12 +1317,15 @@ mod tests {
         assert!(before == after, "something was written");
         let gone = lines.iter().position(|l| l.starts_with("deleted gone.bin"));
         lines.remove(gone.unwrap());
-        let expected = [
+        let mut expected = vec![
             "modified edited.bin (filter)",
             "added new.bin +n",
             "modified run.bin",
             "added staged.bin +s",
         ];
+        if cfg!(windows) {
+            expected.remove(2);
+        }
         assert_eq!(lines, expected);
         let _ = fs::remove_dir_all(&user);
     }
@@ -1285,18 +1333,22 @@ mod tests {
     #[test]
     fn a_file_that_git_was_told_to_forget_is_there_once() {
         let repo = Repo::new("forgotten");
-        for name in ["kept", ":edited", "gone"] {
+        // Git gives such a name a meaning. Windows has none.
+        let edited = if cfg!(windows) { "edited" } else { ":edited" };
+        for name in ["kept", edited, "gone"] {
             repo.put(name, "1\n");
         }
+        #[cfg(unix)]
         symlink("kept", repo.0.join("link")).unwrap();
         repo.commit();
         let git = repo.ask();
         let start = git.head().unwrap();
         repo.git(&["rm", "-q", "--cached", "-r", "."]);
-        repo.put(":edited", "1\n2\n");
+        repo.put(edited, "1\n2\n");
         fs::remove_file(repo.0.join("gone")).unwrap();
         repo.put("new", "n\n");
-        let expected = ["modified :edited +2", "deleted gone -1", "added new +n"];
+        let modified = format!("modified {edited} +2");
+        let expected = [&*modified, "deleted gone -1", "added new +n"];
         assert_eq!(told(&git.compare(&start).unwrap()), expected);
     }
 
@@ -1305,14 +1357,18 @@ mod tests {
         let repo = Repo::new("untold");
         repo.put("crlf", "1\r\n");
         repo.put("edited", "1\n");
+        #[cfg(unix)]
         symlink("a", repo.0.join("link")).unwrap();
         repo.commit();
         repo.git(&["config", "core.autocrlf", "true"]);
         let git = repo.ask();
         let start = git.head().unwrap();
         // Written again as they were.
-        fs::remove_file(repo.0.join("link")).unwrap();
-        symlink("a", repo.0.join("link")).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(repo.0.join("link")).unwrap();
+            symlink("a", repo.0.join("link")).unwrap();
+        }
         repo.put("crlf", "1\r\n");
         let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let file = File::options().write(true).open(repo.0.join("crlf"));
@@ -1330,12 +1386,55 @@ mod tests {
         assert_eq!(told.not_shown, Some(NotShown::Unknown));
     }
 
+    /// With the settings that Git for Windows has for most.
+    #[test]
+    fn ends_of_lines_and_links_as_on_windows() {
+        let repo = Repo::new("crlf");
+        repo.git(&["config", "core.autocrlf", "true"]);
+        repo.git(&["config", "core.symlinks", "false"]);
+        for name in ["touched", "edited"] {
+            repo.put(name, "1\r\n2\r\n3\r\n");
+        }
+        for name in ["link", "other link"] {
+            repo.put(name, "touched");
+        }
+        repo.git(&["add", "--all"]);
+        for name in ["link", "other link"] {
+            let id = repo.git(&["hash-object", name]);
+            let link = format!("120000,{id},{name}");
+            repo.git(&["update-index", "--cacheinfo", &link]);
+        }
+        repo.git(&["commit", "-qm", "work"]);
+        let git = repo.ask();
+        let start = git.head().unwrap();
+        assert!(git.compare(&start).unwrap().files.is_empty());
+
+        // Written again as they were.
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for name in ["touched", "link"] {
+            let file = File::options().write(true).open(repo.0.join(name));
+            file.unwrap().set_modified(old).unwrap();
+        }
+        assert_eq!(told(&git.compare(&start).unwrap()), Vec::<String>::new());
+
+        repo.put("edited", "1\r\ntwo\r\n3\r\n");
+        repo.put("other link", "edited");
+        repo.put("new", "n\r\n");
+        let compared = git.compare(&start).unwrap();
+        let lines = told(&compared);
+        assert_eq!(lines[0], "modified edited -2 +two");
+        assert_eq!(lines[1], "added new +n");
+        assert!(lines[2].starts_with("modified other link"), "{lines:?}");
+        assert_eq!(lines.len(), 3);
+    }
+
     #[test]
     fn git_is_not_looked_for_in_the_folder() {
         let repo = Repo::new("path");
-        host_conformance::write_program(&repo.0.join("git"), "#!/bin/sh\n");
-        for path in ["", ".", "bin:.:"] {
-            let env = Env::from([("PATH".into(), path.into())]);
+        host_conformance::write_program(&repo.0.join(program("git")), "#!/bin/sh\n");
+        for path in [&[""][..], &["."], &["bin", ".", ""]] {
+            let path = std::env::join_paths(path).unwrap().into_string().unwrap();
+            let env = Env::from([("PATH".into(), path)]);
             assert_eq!(Git::of(&repo.0, &env).err(), Some(NoGit::Missing));
         }
         let env = Env::from([("PATH".into(), repo.0.display().to_string())]);

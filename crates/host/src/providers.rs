@@ -6,7 +6,6 @@
 //! The messages can contain an API key, so none of them is logged.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -14,12 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::unistd::Pid;
 use pi_session_protocol::{self as proto, ProvidersClientMessage, ProvidersHostMessage};
 use pi_session_wire::{Receiver, Sender};
 use serde_json::{Value, json};
 
-use crate::launch::Found;
+use crate::launch::{Found, pi_command};
 use crate::process;
 
 /// The name of the extension's command and status. The same is in
@@ -44,7 +42,7 @@ impl Providers {
         if let Some(problem) = pi.problem() {
             return Err(problem);
         }
-        let mut cmd = Command::new(pi.pi.clone()?);
+        let mut cmd = pi_command(&pi.pi.clone()?);
         // Without extensions, skills and all else that this does not need.
         cmd.args(["--mode", "rpc", "--no-session", "--no-approve"])
             .args(["-ne", "-ns", "-np", "-nc", "-nt", "--no-themes", "--no-mcp"])
@@ -74,10 +72,8 @@ impl Providers {
         let started = self.command(pi).and_then(|mut cmd| {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-                .map_err(|e| format!("Pi could not start: {e}"))
+                .stderr(Stdio::null());
+            process::spawn_leader(&mut cmd).map_err(|e| format!("Pi could not start: {e}"))
         });
         let mut pi = match started {
             Ok(pi) => pi,
@@ -160,16 +156,17 @@ fn message(line: &[u8]) -> Option<ProvidersHostMessage> {
 }
 
 fn wait(pi: &mut Child) {
-    let group = Pid::from_raw(pi.id() as i32);
+    let group = process::pid_of(pi);
     let deadline = Instant::now() + STOP_GRACE;
     while let Ok(None) = pi.try_wait() {
         if Instant::now() >= deadline {
             process::kill_tree(group);
             let _ = pi.wait();
-            return;
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
+    process::forget(group);
 }
 
 #[cfg(test)]

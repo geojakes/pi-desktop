@@ -170,11 +170,14 @@ pub struct Group {
     pub sessions: Vec<SessionInfo>,
 }
 
+/// What is between the parts of a path.
+const SEPARATORS: &[char] = if cfg!(windows) { &['\\', '/'] } else { &['/'] };
+
 /// The last part of the path, with as many of those before it as it takes to
 /// tell it from the `others`.
 fn name(folder: &str, others: &[&str]) -> String {
     let parts = |path: &str| -> Vec<String> {
-        let parts = path.split('/').filter(|p| !p.is_empty()).rev();
+        let parts = path.split(SEPARATORS).filter(|p| !p.is_empty()).rev();
         parts.map(str::to_owned).collect()
     };
     let mine = parts(folder);
@@ -189,7 +192,7 @@ fn name(folder: &str, others: &[&str]) -> String {
     }
     let mut parts = mine[..=shared].to_vec();
     parts.reverse();
-    parts.join("/")
+    parts.join(std::path::MAIN_SEPARATOR_STR)
 }
 
 /// The archived sessions by folder, or the others and every listed folder.
@@ -243,6 +246,8 @@ pub fn ago(then_ms: u64, now_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use serde_json::json;
 
@@ -277,6 +282,7 @@ mod tests {
 
     /// A host from before the live list is asked for the list again and again,
     /// and each time also whether it can be replaced now.
+    #[cfg(unix)]
     #[test]
     fn a_host_that_is_too_old_is_replaced_when_it_can_be() {
         let dir = std::env::temp_dir().join(format!("pi-old-host-{}", std::process::id()));
@@ -328,7 +334,10 @@ mod tests {
     fn folders_with_the_same_name_can_be_told_apart() {
         let all = ["/a/api", "/b/api", "/x/b/api", "/a/web", "/"];
         let names: Vec<_> = all.iter().map(|f| name(f, &all)).collect();
-        assert_eq!(names, ["a/api", "/b/api", "x/b/api", "web", "/"]);
+        let expected = ["a/api", "/b/api", "x/b/api", "web", "/"];
+        for (name, expected) in names.iter().zip(expected) {
+            assert_eq!(Path::new(name), Path::new(expected));
+        }
     }
 
     #[test]

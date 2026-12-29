@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use pi_platform::HOME;
+use pi_platform::files::canonical;
 use serde_json::Value;
 
 use crate::launch::Env;
@@ -32,9 +34,11 @@ pub fn gated(folder: &Path, env: &Env) -> Vec<PathBuf> {
         .filter(|p| p.exists())
         .collect();
     // The user's own skills, not a project's.
-    let own = env
-        .get("HOME")
-        .and_then(|home| Path::new(home).canonicalize().ok())
+    // Pi asks for `HOME` first, on Windows too.
+    let set = |name: &str| env.get(name).filter(|v| !v.is_empty());
+    let own = set("HOME")
+        .or_else(|| set(HOME))
+        .and_then(|home| canonical(Path::new(home)).ok())
         .map(|home| home.join(".agents/skills"));
     found.extend(
         folder
@@ -65,7 +69,15 @@ fn decision(folder: &Path, env: &Env) -> Option<bool> {
     };
     let saved = read("trust.json").and_then(|trust| {
         let mut dirs = folder.ancestors().filter_map(Path::to_str);
-        dirs.find_map(|dir| trust.get(dir)?.as_bool())
+        dirs.find_map(|dir| {
+            if !cfg!(windows) {
+                return trust.get(dir)?.as_bool();
+            }
+            // There, as for Pi, `c:\a` and `C:\A` are one folder.
+            let is_dir = |name: &str| name.to_lowercase() == dir.to_lowercase();
+            let mut all = trust.as_object()?.iter();
+            all.find_map(|(name, trusted)| trusted.as_bool().filter(|_| is_dir(name)))
+        })
     });
     saved.or_else(
         || match read("settings.json")?["defaultProjectTrust"].as_str() {
@@ -78,10 +90,10 @@ fn decision(folder: &Path, env: &Env) -> Option<bool> {
 
 /// Where Pi keeps the user's settings and sign-ins.
 pub fn agent_dir(env: &Env) -> Option<PathBuf> {
-    let home = env.get("HOME").map(PathBuf::from);
+    let home = env.get(HOME).map(PathBuf::from);
     match env.get("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => match dir.strip_prefix('~') {
-            Some(rest) => Some(home?.join(rest.trim_start_matches('/'))),
+            Some(rest) => Some(home?.join(rest.trim_start_matches(std::path::is_separator))),
             None => Some(dir.into()),
         },
         None => Some(home?.join(".pi/agent")),
@@ -99,10 +111,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("home/.agents/skills")).unwrap();
         fs::create_dir_all(root.join("home/code/app/.pi")).unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = canonical(&root).unwrap();
         let home = root.join("home");
         let app = home.join("code/app");
-        let mut env = Env::from([("HOME".to_owned(), home.display().to_string())]);
+        let mut env = Env::from([(HOME.to_owned(), home.display().to_string())]);
 
         // An empty .pi, and the user's own skills.
         assert_eq!(gated(&app, &env), Vec::<PathBuf>::new());
@@ -121,7 +133,8 @@ mod tests {
         let trust = |dir: &Path, value: &str| {
             fs::write(
                 agent.join("trust.json"),
-                format!("{{\"{}\": {value}}}", dir.display()),
+                // With the backslashes of Windows written as JSON has them.
+                format!("{{{:?}: {value}}}", dir.to_str().unwrap()),
             )
             .unwrap()
         };

@@ -1,11 +1,10 @@
 //! Forks of a conversation, with the real Pi.
 
-#![cfg(unix)]
-
 #[path = "common/desk.rs"]
 mod desk;
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 use desk::{Desk, Talk, wait_until};
@@ -200,9 +199,14 @@ fn a_fork_can_be_forked_before_pi_has_its_conversation() {
         talk.says(text, "Nothing to do");
     }
     // Pi does not start.
-    let pi = desk.dir.join("pi");
+    let pi = desk.pis_code();
     let script = std::fs::read(&pi).unwrap();
-    host_conformance::write_program(&pi, "#!/bin/sh\nexit 1\n");
+    let broken = if cfg!(windows) {
+        "process.exit(1);"
+    } else {
+        "#!/bin/sh\nexit 1\n"
+    };
+    host_conformance::write_program(&pi, broken);
     let first = fork(&host, &id, "first", None).unwrap();
     wait_until("the first fork has failed", || {
         let sessions = host.sessions().unwrap();
@@ -242,6 +246,7 @@ fn a_fork_can_be_forked_before_pi_has_its_conversation() {
     assert_eq!(kept, text[..half]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fork_that_was_not_completed_is_made_again() {
     let desk = Desk::new();

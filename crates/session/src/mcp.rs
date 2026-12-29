@@ -311,7 +311,7 @@ pub fn new_server(typed: &Typed) -> Result<NewMcpServer, String> {
         new.headers = more;
         return Ok(new);
     }
-    let mut words = words(target)?.into_iter().peekable();
+    let mut words = words(target, cfg!(windows))?.into_iter().peekable();
     // As in a shell. The values can be keys.
     while let Some((variable, value)) = words.peek().and_then(|w| w.split_once('='))
         && !variable.contains('/')
@@ -347,7 +347,9 @@ fn is_safe(url: &str) -> bool {
 /// Splits a command as a shell does. What only a shell can do is refused,
 /// because Pi does not use one. Pi itself puts the home folder in place of a
 /// `~` at the start of a word.
-fn words(text: &str) -> Result<Vec<String>, String> {
+///
+/// On Windows, a \ is a part of a path and nothing else.
+fn words(text: &str, windows: bool) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;
@@ -360,7 +362,7 @@ fn words(text: &str) -> Result<Vec<String>, String> {
                 quote = Some(c);
                 word.get_or_insert_default();
             }
-            (_, '\\') => {
+            (_, '\\') if !windows => {
                 let next = chars.next().ok_or("The command ends with a \\.")?;
                 let word = word.get_or_insert_default();
                 if quote.is_some() && !matches!(next, '"' | '\\' | '$' | '`') {
@@ -428,7 +430,7 @@ fn written(new: &NewMcpServer) -> String {
         if !w.is_empty() && w.chars().all(plain) {
             w.clone()
         } else {
-            format!("'{}'", w.replace('\'', r"'\''"))
+            format!("'{}'", w.replace('\'', r#"'"'"'"#))
         }
     };
     let all = new.command.iter().chain(&new.args);
@@ -502,10 +504,8 @@ mod tests {
     #[test]
     fn a_command_is_split_as_in_a_shell_or_refused() {
         let parts = |text: &str| {
-            new_server("a", text).map(|new| {
-                let all = new.command.iter().chain(&new.args);
-                all.cloned().collect::<Vec<_>>()
-            })
+            // Nothing here is a variable.
+            words(text, false)
         };
         let is = |text: &str, expected: &[&str]| assert_eq!(parts(text).unwrap(), expected);
         is(
@@ -530,6 +530,17 @@ mod tests {
                 "https://z?a=[1]",
             ],
         );
+        let on_windows = r#"C:\tools\node.exe "C:\My files\x.js" ~\y 'C:\' "C:\""#;
+        assert_eq!(
+            words(on_windows, true).unwrap(),
+            [
+                r"C:\tools\node.exe",
+                r"C:\My files\x.js",
+                r"~\y",
+                r"C:\",
+                r"C:\"
+            ]
+        );
         for text in [
             "a | b",
             "a; b",
@@ -543,10 +554,11 @@ mod tests {
             "a *.md",
             "a 'b",
             "a \\",
-            "",
-            "KEY=x",
         ] {
             assert!(parts(text).is_err(), "{text}");
+        }
+        for text in ["", "KEY=x"] {
+            assert!(new_server("a", text).is_err(), "{text}");
         }
     }
 

@@ -3,15 +3,15 @@
 //! socket, and in [`crate::api`] over a WebSocket.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use pi_platform::files::{is_socket, make_private};
+use pi_platform::socket::{self, UnixListener, UnixStream, is_same_user};
 use pi_session_protocol::{self as proto, ClientMessage};
-use pi_session_wire::{is_same_user, set_timeout};
+use pi_session_wire::set_timeout;
 use serde_json::json;
 
 use crate::session::Session;
@@ -32,7 +32,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         ));
     }
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(m) if is_socket(&m) => std::fs::remove_file(path)?,
         Ok(_) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -43,7 +43,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         Err(e) => return Err(e),
     }
     let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    make_private(path)?;
     Ok(listener)
 }
 
@@ -60,7 +60,9 @@ pub fn serve(session: &Arc<Session>, listener: UnixListener) {
             }
         };
         if !is_same_user(&stream) {
-            pi_session_wire::log!("pi-host: refused a connection from another user");
+            pi_session_wire::log!(
+                "pi-host: refused a connection from another user, or from one with other rights"
+            );
             continue;
         }
         let session = session.clone();
@@ -96,7 +98,7 @@ impl Output for UnixStream {
         self.write_all(lines.concat().as_bytes())
     }
     fn close(self) {
-        let _ = self.shutdown(std::net::Shutdown::Both);
+        socket::end(&self);
     }
 }
 
