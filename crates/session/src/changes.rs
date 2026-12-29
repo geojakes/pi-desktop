@@ -107,7 +107,8 @@ pub fn review(
 
     let mut files: Vec<ReviewedFile> = Vec::new();
     for file in &told.files {
-        let full = folder.join(&file.path);
+        // With the separators of the system: Git always has `/`.
+        let full: PathBuf = folder.join(&file.path).components().collect();
         let by_session = mine.contains(full.as_path());
         files.push(compared(file, full, by_session, &mut keys));
     }
@@ -411,6 +412,15 @@ mod tests {
             .collect();
         let (yes, no) = ((true, true), (true, false));
         assert_eq!(can, [yes, yes, (false, false), yes, no, yes, yes]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_where_windows_says() {
+        let told =
+            told(json!({"since": "start", "files": [{"path": "a/b.rs", "status": "added"}]}));
+        let review = super::review(&told, &[], Path::new(r"C:\x"), None);
+        assert_eq!(review.files[0].full.to_str(), Some(r"C:\x\a\b.rs"));
     }
 
     #[test]

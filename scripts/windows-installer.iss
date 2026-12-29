@@ -8,6 +8,9 @@ AppName=Pi Desktop
 AppVersion={#Version}
 AppVerName=Pi Desktop {#Version}
 AppSupportURL=https://github.com/geojakes/pi-desktop/issues
+; The app has this name while it runs. The installer and the uninstaller then ask
+; the user to close it, because Windows can't replace or delete it.
+AppMutex=dev.pi-desktop.app
 ; For this user alone, so no administrator has to agree.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Pi Desktop

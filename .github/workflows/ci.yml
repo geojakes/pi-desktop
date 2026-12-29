@@ -221,12 +221,13 @@ jobs:
         if: always()
         with:
           name: app-on-windows
-          path: app-on-windows.png
+          path: app-on-windows*.png
           if-no-files-found: ignore
-      # `base64 -d` makes the picture of it, where only the log can be read.
-      - name: The picture as text
+      # `base64 -d` makes the pictures of it, where only the log can be read.
+      - name: The pictures as text
         if: always()
-        run: "[ ! -f app-on-windows.png ] || base64 -w 200 app-on-windows.png"
+        run: |
+          for file in app-on-windows*.png; do [ ! -f "$file" ] || { echo "== $file"; base64 -w 200 "$file"; }; done
 
   # The other way to install Pi there, which npm knows nothing about.
   pi-installer-windows:

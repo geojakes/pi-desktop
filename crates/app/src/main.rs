@@ -7,6 +7,9 @@
 //! Usage: `pi-desktop [FOLDER]`. Opens the latest session, or the latest one
 //! in FOLDER, which gets its first session if it has none.
 //!
+//! On Windows, a second start only shows the window of the first, and its
+//! FOLDER is not opened. A Mac does the same by itself.
+//!
 //! Environment, for tests: `PI_DESKTOP_HOME` keeps the sessions elsewhere,
 //! and starts a separate host for them, without a launch agent.
 //! `PI_DESKTOP_AGREE_TO_UPDATES` installs a new version without a click.
@@ -44,7 +47,8 @@ use pi_platform::files::canonical;
 use pi_platform::{HOME, program};
 use pi_session::{Drafts, Starter};
 
-/// Names the app to Windows, for its notifications and the taskbar.
+/// Names the app to Windows, for its notifications and the taskbar, and to its
+/// installer, which asks the user to close an app that runs.
 const APP_ID: &str = "dev.pi-desktop.app";
 
 const LAUNCH_AGENT: &str = "dev.pi-desktop.host";
@@ -53,6 +57,10 @@ fn main() {
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let folder = folder.map(|f| canonical(&f).unwrap_or(f));
     let starter = starter();
+    #[cfg(windows)]
+    let Some(started_again) = windows::first(&name_of(&starter.home)) else {
+        return;
+    };
     let crashed = crash::watch(&starter.home);
     let drafts = Drafts::new(starter.home.join("drafts"));
 
@@ -71,7 +79,7 @@ fn main() {
             })
             .detach();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1080.), px(720.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, main_size(cx), cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Pi Desktop".into()),
                     ..Default::default()
@@ -93,6 +101,8 @@ fn main() {
                 };
                 cx.update(|cx| {
                     menu::init(window, &view, cx);
+                    #[cfg(windows)]
+                    show_when(started_again, window, cx);
                     // The About window alone is of no use.
                     cx.on_window_closed(move |cx, closed| {
                         if closed == window.window_id() {
@@ -105,6 +115,50 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// How large the main window is at first, without its frame.
+fn main_size(cx: &App) -> Size<Pixels> {
+    let wanted = size(px(1080.), px(720.));
+    match cx.primary_display() {
+        // gpui leaves no room for the title bar and the frame, and puts them
+        // around, half of them above the screen.
+        Some(display) if cfg!(windows) => {
+            let room = display.visible_bounds().size;
+            wanted.min(&size(room.width - px(24.), room.height - px(48.)))
+        }
+        _ => wanted,
+    }
+}
+
+/// What the app of this home folder is called among those that run. Another
+/// one, as in a test, does not count as the user's.
+#[cfg(windows)]
+fn name_of(home: &std::path::Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if home == default_home() {
+        return APP_ID.into();
+    }
+    let mut hash = DefaultHasher::new();
+    let home = std::path::absolute(home).unwrap_or_else(|_| home.into());
+    home.to_string_lossy().to_lowercase().hash(&mut hash);
+    format!("{APP_ID}-{:016x}", hash.finish())
+}
+
+/// Brings the window to the front each time that the user starts the app again.
+#[cfg(windows)]
+fn show_when(started_again: windows::StartedAgain, window: AnyWindowHandle, cx: &App) {
+    use futures::StreamExt;
+    let (tell, mut starts) = futures::channel::mpsc::unbounded();
+    started_again.listen(move || {
+        let _ = tell.unbounded_send(());
+    });
+    cx.spawn(async move |cx| {
+        while starts.next().await.is_some() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+    })
+    .detach();
 }
 
 /// Tells why there is no window, to a user who sees no output.

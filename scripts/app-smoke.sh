@@ -4,7 +4,9 @@
 #   - Pi answers a prompt in it;
 #   - pi-host and the session outlive the app;
 #   - started again, the app opens that session and does not make another;
-#   - a crash is in the app's own log, and the next start knows of it.
+#   - a crash is in the app's own log, and the next start knows of it;
+#   - on Windows, its window is all on the screen, a second start shows it, and
+#     the app also starts without a Pi.
 #
 # Usage: scripts/app-smoke.sh APP_PROGRAM FAKE_PI [SCREENSHOT.png]
 # FAKE_PI has `examples/say` of crates/session beside it, as cargo puts it.
@@ -109,6 +111,14 @@ start
 wait_for "the app to open the session again" connected 2
 one_session || { echo "the app made another session"; exit 1; }
 [ "$HOST" = "$(host_pid)" ] || { echo "the app replaced its own host"; exit 1; }
+if [ $SYSTEM = Windows ]; then
+  WINDOW=$(cat "/proc/$PID/winpid")
+  powershell_script inside "$WINDOW"
+  # As from the Start menu, where a click starts the program again.
+  powershell_script minimize "$WINDOW"
+  timeout 30 "$APP" || { echo "the second app does not end by itself"; exit 1; }
+  powershell_script shown "$WINDOW"
+fi
 if [ -n "$SHOT" ]; then
   sleep 2
   picture || echo "no screenshot"
@@ -133,4 +143,20 @@ start
 wait_for "the app to open the session" connected 4
 [ ! -e "$PI_DESKTOP_HOME/app.crashed" ] || { echo "the mark of the crash stays"; exit 1; }
 stop
+
+# What a new user sees who has no Pi yet.
+no_pi() { curl -sS --unix-socket "$PI_DESKTOP_HOME/host.sock" http://pi-host/host/pi 2>/dev/null | grep -q '"ok":false'; }
+if [ $SYSTEM = Windows ]; then
+  end_host
+  unset PI_BIN
+  export PI_DESKTOP_HOME="$DIR/new"
+  start
+  wait_for "pi-host to say that there is no Pi" no_pi
+  if [ -n "$SHOT" ]; then
+    sleep 3
+    SHOT="${SHOT%.png}-without-pi.png"
+    picture || echo "no screenshot"
+  fi
+  stop
+fi
 echo "The app works with its host."

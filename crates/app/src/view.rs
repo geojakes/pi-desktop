@@ -1261,7 +1261,7 @@ fn ask(program: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&out).trim().to_owned()
 }
 
-/// Such as `15.6`, on macOS.
+/// Such as `10.0.26100.1742`.
 #[cfg(windows)]
 pub fn system_version() -> String {
     crate::windows::version()
