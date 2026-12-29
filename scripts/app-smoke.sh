@@ -153,6 +153,8 @@ if [ $SYSTEM = Windows ]; then
   start
   wait_for "pi-host to say that there is no Pi" no_pi
   if [ -n "$SHOT" ]; then
+    # To the front.
+    timeout 30 "$APP" || true
     sleep 3
     SHOT="${SHOT%.png}-without-pi.png"
     picture || echo "no screenshot"
