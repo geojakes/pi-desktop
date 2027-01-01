@@ -112,7 +112,11 @@ impl Sidebar {
 }
 
 impl AppView {
-    pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn render_sidebar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (border, bg, muted) = (theme.border, theme.sidebar, theme.muted_foreground);
         let mono = theme.mono_font_family.clone();
@@ -145,7 +149,7 @@ impl AppView {
             .bg(bg)
             .border_r_1()
             .border_color(border)
-            .pt(look::WINDOW_BUTTONS)
+            .pt(look::window_buttons(window))
             .child(
                 h_flex()
                     .gap_2()

@@ -910,7 +910,7 @@ impl AppView {
             HostState::Ready(_) => {}
         }
         match &self.session {
-            Some(session) => session.room.status_text(),
+            Some(session) => session.room.doing().unwrap_or_default(),
             None => "No session yet".into(),
         }
     }
@@ -940,8 +940,8 @@ impl AppView {
         });
         // What the session does stands above its prompt box.
         let line = match &folder {
-            Some(folder) => folder.display().to_string(),
-            None => self.status_text(),
+            Some(folder) if !self.making => folder.display().to_string(),
+            _ => self.status_text(),
         };
         look::bar()
             .child(
@@ -957,7 +957,10 @@ impl AppView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    // The name of the folder is at its end.
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
                     .font_family(mono)
                     .text_xs()
                     .text_color(muted)
@@ -1161,10 +1164,7 @@ impl AppView {
 
     /// What Pi does, where that is not plain to see.
     fn doing(&self, session: &OpenSession, cx: &App) -> Option<Div> {
-        let text = session.room.status_text();
-        if text == "Ready" {
-            return None;
-        }
+        let text = session.room.doing()?;
         let theme = cx.theme();
         let chat = &session.room.chat;
         let asks = !chat.questions.is_empty();
@@ -1197,7 +1197,7 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(session) = &mut self.session {
             let chat = &mut session.room.chat;
             let sending = chat.sending().count();
@@ -1222,18 +1222,15 @@ impl Render for AppView {
             Some(screen) => main
                 .child(self.banners(cx))
                 .child(self.render_providers(screen, cx))
-                .children(trust)
-                .children(asking),
+                .child(v_flex().flex_none().px_4().children(trust).children(asking)),
             None if self.mcp.is_some() => main
                 .child(self.banners(cx))
                 .children(self.mcp.as_ref().map(|screen| self.render_mcp(screen, cx)))
-                .children(trust)
-                .children(asking),
+                .child(v_flex().flex_none().px_4().children(trust).children(asking)),
             None if self.review.is_some() => main
                 .child(self.banners(cx))
                 .children(self.review.as_ref().and_then(|s| self.render_review(s, cx)))
-                .children(trust)
-                .children(asking),
+                .child(v_flex().flex_none().px_4().children(trust).children(asking)),
             None => main
                 .child(self.header(cx))
                 .child(self.banners(cx))
@@ -1258,7 +1255,7 @@ impl Render for AppView {
                         })),
                 ),
         };
-        let sidebar = self.render_sidebar(cx);
+        let sidebar = self.render_sidebar(window, cx);
         let theme = cx.theme();
         let menu_bar = self.menu_bar.clone().map(|bar| {
             div()

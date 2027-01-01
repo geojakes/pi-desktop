@@ -4,7 +4,7 @@
 //! `look.json` has the colours for the parts of gpui-component. They are those
 //! of `light.json` and `dark.json` in `@earendil-works/pi-coding-agent` 1.12,
 //! which are written in OKHSL there. The greys between them are of the same
-//! hues, and three light ones are a little darker, so that small text can be
+//! hues, and some light ones are a little darker, so that small text can be
 //! read on the sidebar too. What only Pi has, such as the colour of a level of thinking, is here.
 
 use std::rc::Rc;
@@ -21,7 +21,10 @@ pub const COLUMN: Pixels = px(760.);
 const BAR: Pixels = px(48.);
 /// The sidebar leaves this to the buttons of the window, which are in it on a
 /// Mac.
-pub const WINDOW_BUTTONS: Pixels = px(if cfg!(target_os = "macos") { 40. } else { 8. });
+pub fn window_buttons(window: &Window) -> Pixels {
+    let there = cfg!(target_os = "macos") && !window.is_fullscreen();
+    px(if there { 40. } else { 8. })
+}
 
 /// Call once, before a window opens.
 pub fn init(cx: &mut App) {
@@ -208,7 +211,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn text_can_be_read_on_all_that_it_stands_on(cx: &mut TestAppContext) {
+    fn the_apps_own_text_can_be_read_where_it_stands(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::component::init(cx);
             init(cx);
@@ -239,7 +242,18 @@ mod tests {
                     on(what, color, &plain, 4.5);
                 }
                 on("button", t.primary_foreground, &[t.primary], 4.5);
-                on("button", t.danger_foreground, &[t.danger], 4.5);
+                let danger = [t.button_danger, t.button_danger_hover];
+                on("danger button", t.button_danger_foreground, &danger, 4.5);
+                // What a row of the sidebar says, when it is the chosen one.
+                for (what, color) in [
+                    ("title", t.foreground),
+                    ("time", t.muted_foreground),
+                    ("working", t.primary),
+                    ("needs you", t.warning),
+                    ("does not run", t.danger),
+                ] {
+                    on(what, color, &[t.sidebar_accent], 4.5);
+                }
             }
         });
     }

@@ -163,15 +163,16 @@ impl Room {
         draft
     }
 
-    pub fn status_text(&self) -> String {
+    /// What the user should know of the session now. `None`: it is ready.
+    pub fn doing(&self) -> Option<String> {
         match &self.chat.connection {
-            Connection::Connecting => return "Opening…".into(),
-            Connection::Lost(why) => return format!("Connecting again… ({why})"),
-            Connection::Gone(why) => return format!("This session cannot be opened: {why}"),
-            Connection::Live if !self.chat.loaded => return "Opening…".into(),
+            Connection::Connecting => return Some("Opening…".into()),
+            Connection::Lost(why) => return Some(format!("Connecting again… ({why})")),
+            Connection::Gone(why) => return Some(format!("This session cannot be opened: {why}")),
+            Connection::Live if !self.chat.loaded => return Some("Opening…".into()),
             Connection::Live => {}
         }
-        match self.chat.status {
+        let doing = match self.chat.status {
             _ if !self.chat.questions.is_empty() => "Pi needs your answer",
             _ if self.chat.is_compacting() => {
                 "Pi is compacting the conversation. It takes messages again after that."
@@ -180,9 +181,9 @@ impl Room {
             Status::Starting | Status::Restarting => "Starting Pi…",
             Status::Failed => "Pi does not run",
             // A stopped Pi starts by itself with the next message.
-            _ => "Ready",
-        }
-        .into()
+            _ => return None,
+        };
+        Some(doing.into())
     }
 }
 

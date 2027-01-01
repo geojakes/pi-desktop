@@ -34,7 +34,7 @@
         "sidebar.background": "#f3f2f2",
         "sidebar.foreground": "#3b3f41",
         "sidebar.border": "#e4e2e2",
-        "sidebar.accent.background": "#e4e2e2",
+        "sidebar.accent.background": "#ecebeb",
         "sidebar.accent.foreground": "#3b3f41",
         "sidebar.primary.background": "#7459b4",
         "sidebar.primary.foreground": "#ffffff",
@@ -45,18 +45,22 @@
         "caret": "#7459b4",
         "ring": "#7459b4",
         "selection.background": "#7459b44d",
-        "link": "#2f7899",
-        "link.hover": "#2f7899",
-        "link.active": "#2f7899",
+        "link": "#296a87",
+        "link.hover": "#296a87",
+        "link.active": "#296a87",
         "drag.border": "#7459b4",
         "drop_target.background": "#7459b433",
         "danger.background": "#c8253d",
         "danger.foreground": "#ffffff",
+        "button.danger.background": "#c8253d",
+        "button.danger.foreground": "#ffffff",
+        "button.danger.hover.background": "#b01f35",
+        "button.danger.active.background": "#b01f35",
         "success.background": "#2f7551",
         "success.foreground": "#ffffff",
         "warning.background": "#876202",
         "warning.foreground": "#ffffff",
-        "info.background": "#2f7899",
+        "info.background": "#296a87",
         "info.foreground": "#ffffff",
         "list.background": "#fbfbfb",
         "list.hover.background": "#eae8e8",
@@ -79,7 +83,7 @@
         "overlay": "#0000000d",
         "base.red": "#c8253d",
         "base.green": "#2f7551",
-        "base.blue": "#2f7899",
+        "base.blue": "#296a87",
         "base.yellow": "#876202",
         "base.magenta": "#7459b4",
         "base.cyan": "#287a81"
@@ -104,7 +108,7 @@
             "color": "#5f696e"
           },
           "keyword": {
-            "color": "#2f7899"
+            "color": "#296a87"
           },
           "function": {
             "color": "#876202"
@@ -149,7 +153,7 @@
             "color": "#7459b4"
           },
           "tag": {
-            "color": "#2f7899"
+            "color": "#296a87"
           },
           "operator": {
             "color": "#5f696e"
@@ -179,7 +183,7 @@
             "font_weight": 700
           },
           "link_text": {
-            "color": "#2f7899",
+            "color": "#296a87",
             "font_style": "normal"
           },
           "link_uri": {
@@ -249,6 +253,10 @@
         "drop_target.background": "#a798d733",
         "danger.background": "#ea7f81",
         "danger.foreground": "#121417",
+        "button.danger.background": "#ea7f81",
+        "button.danger.foreground": "#121417",
+        "button.danger.hover.background": "#f09a9b",
+        "button.danger.active.background": "#f09a9b",
         "success.background": "#68b78d",
         "success.foreground": "#121417",
         "warning.background": "#cd9a22",
