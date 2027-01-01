@@ -25,6 +25,7 @@ use crate::about;
 use crate::card::{self, QuestionCard};
 use crate::crash;
 use crate::dock;
+use crate::look;
 use crate::mcp::McpScreen;
 use crate::open::OpenSession;
 use crate::prompt::{self, PromptBox, StopPi};
@@ -80,6 +81,8 @@ pub struct AppView {
     pub review: Option<ReviewScreen>,
     pub sign_ins: SignIns,
     pub rows: Rows,
+    /// Turns while Pi works.
+    spinner: Option<Entity<look::Spinner>>,
     /// Where the system has none for all apps.
     pub menu_bar: Option<Entity<AppMenuBar>>,
 }
@@ -146,6 +149,7 @@ impl AppView {
             review: None,
             sign_ins: SignIns::default(),
             rows: Rows::new(),
+            spinner: None,
             menu_bar: None,
         };
         view.start_host(window, cx);
@@ -698,19 +702,13 @@ impl AppView {
     fn trouble_strip(&self, session: &OpenSession, cx: &mut Context<Self>) -> Option<Div> {
         let chat = &session.room.chat;
         let trouble = chat.trouble.as_ref().filter(|_| !chat.is_working())?;
-        let row = h_flex()
-            .gap_3()
-            .p_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_sm();
-        let text = |text: String| div().flex_1().min_w_0().child(text);
+        let strip = |text: String| look::strip(text, cx);
         if self.sign_ins.have_mended(trouble) {
             let name = provider_name(&trouble.provider);
             return Some(
-                row.child(text(format!(
+                strip(format!(
                     "{name} is connected again. Pi had stopped before it was done."
-                )))
+                ))
                 .child(
                     Button::new("carry-on")
                         .label("Continue")
@@ -727,7 +725,7 @@ impl AppView {
         }
         let trouble = trouble.clone();
         Some(
-            row.child(text(trouble.text())).child(
+            strip(trouble.text()).child(
                 Button::new("mend")
                     .label(self.sign_ins.remedy(&trouble))
                     .primary()
@@ -789,8 +787,8 @@ impl AppView {
         let chat = &session.room.chat;
         let info = self.sidebar.session(&session.room.id);
         let can_fork = info.is_some_and(|info| !info.archived);
-        let row = div().w_full().pb_3();
-        match chat.transcript.items.get(i) {
+        let row = div().w_full().pb_4().text_size(px(15.));
+        let row = match chat.transcript.items.get(i) {
             Some(item) if is_shown(item) => row.child(render_item(
                 i,
                 item,
@@ -807,7 +805,8 @@ impl AppView {
                     .children(message.map(|m| render_message(m, None, session, cx.theme())))
             }
         }
-        .into_any_element()
+        .into_any_element();
+        look::column(row).into_any_element()
     }
 
     /// Stops Pi, and then sends what is in the box to a new one.
@@ -917,7 +916,8 @@ impl AppView {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let folder = self.session.as_ref().map(|s| s.folder.clone());
         let info = self.current_session();
         let info = info.and_then(|id| self.sidebar.session(id));
@@ -938,32 +938,30 @@ impl AppView {
                     this.open(original.clone(), window, cx);
                 }))
         });
-        let mut line = self.status_text();
-        if let Some(folder) = &folder {
-            line = format!("{line} · {}", folder.display());
-        }
-        h_flex()
-            .gap_3()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
+        // What the session does stands above its prompt box.
+        let line = match &folder {
+            Some(folder) => folder.display().to_string(),
+            None => self.status_text(),
+        };
+        look::bar()
             .child(
-                v_flex()
+                div()
+                    .flex_none()
+                    .max_w(relative(0.5))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(line),
-                    ),
+                    .truncate()
+                    .font_family(mono)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(line),
             )
             .children(original)
             .children(self.changes_button(cx))
@@ -1062,7 +1060,7 @@ impl AppView {
                     .max_h(px(160.))
                     .overflow_y_scroll()
                     .text_sm()
-                    .font_family("monospace")
+                    .font_family(cx.theme().mono_font_family.clone())
                     .children(question.resources.iter().cloned()),
             )
             .child(
@@ -1092,27 +1090,49 @@ impl AppView {
             .id(SharedString::from(format!("transcript-{id}")))
             .flex_1()
             .min_h_0();
-        let hint = |text: &'static str| div().text_color(theme.muted_foreground).child(text);
+        // The mark, and what to do first.
+        let start = |area: Stateful<Div>, title: &'static str, hint: String| {
+            area.items_center()
+                .justify_center()
+                .gap_3()
+                .p_4()
+                .child(look::mark(px(50.)))
+                .child(
+                    div()
+                        .pt_2()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xl()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .text_sm()
+                        .text_center()
+                        .text_color(theme.muted_foreground)
+                        .child(hint),
+                )
+        };
         let Some(session) = &self.session else {
             let ready = self.host().is_some() && !self.making && self.trust.is_none();
             return area.when(ready, |area| {
-                area.items_center()
-                    .justify_center()
-                    .child(hint("Choose the folder of a project. Pi works in it."))
-                    .child(
-                        Button::new("choose")
-                            .label("Choose a folder")
-                            .primary()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
-                            ),
-                    )
+                start(
+                    area,
+                    "Where should Pi work?",
+                    "Choose the folder of a project.".into(),
+                )
+                .child(
+                    Button::new("choose")
+                        .label("Choose a folder")
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
+                )
             });
         };
         let chat = &session.room.chat;
         if self.rows.list.item_count() == 0 {
-            let text = "Pi runs in the folder above. Ask it something to start.";
-            return area.when(chat.loaded, |area| area.p_4().child(hint(text)));
+            let hint = format!("It works in {}.", session.folder.display());
+            return area.when(chat.loaded, |area| start(area, "What should Pi do?", hint));
         }
         let row = cx.processor(|this, i, window, cx| this.row(i, window, cx));
         area.child(self.rows.draw(row))
@@ -1120,15 +1140,7 @@ impl AppView {
 
     /// Why the session can only be read now, and what may help.
     fn read_only(&self, session: &OpenSession, cx: &mut Context<Self>) -> Option<Div> {
-        let row = |text: String| {
-            h_flex()
-                .gap_3()
-                .p_3()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .text_sm()
-                .child(div().flex_1().min_w_0().child(text))
-        };
+        let row = |text: String| look::strip(text, cx);
         let info = self.sidebar.session(&session.room.id)?;
         let folder = info.workspace.folder.as_str();
         if info.archived {
@@ -1147,6 +1159,34 @@ impl AppView {
         })
     }
 
+    /// What Pi does, where that is not plain to see.
+    fn doing(&self, session: &OpenSession, cx: &App) -> Option<Div> {
+        let text = session.room.status_text();
+        if text == "Ready" {
+            return None;
+        }
+        let theme = cx.theme();
+        let chat = &session.room.chat;
+        let asks = !chat.questions.is_empty();
+        let color = match chat.status {
+            _ if asks => theme.warning,
+            Status::Failed => theme.danger,
+            _ => theme.muted_foreground,
+        };
+        let spinner = self.spinner.clone().filter(|_| !asks);
+        Some(
+            h_flex()
+                .gap_2()
+                .px_1()
+                .pb_2()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(13.))
+                .text_color(color)
+                .children(spinner)
+                .child(div().flex_1().min_w_0().child(text)),
+        )
+    }
+
     fn footer(&self, session: &OpenSession, cx: &mut Context<Self>) -> Div {
         let working = session.room.chat.is_working();
         if let Some(why) = self.read_only(session, cx).filter(|_| !working) {
@@ -1162,6 +1202,10 @@ impl Render for AppView {
             let chat = &mut session.room.chat;
             let sending = chat.sending().count();
             self.rows.update(&mut chat.transcript, sending, cx);
+            let turns = chat.is_working();
+            if turns != self.spinner.is_some() {
+                self.spinner = turns.then(|| cx.new(look::Spinner::new));
+            }
         }
         let session = self.session.as_ref();
         let question = session.and_then(|s| {
@@ -1194,11 +1238,25 @@ impl Render for AppView {
                 .child(self.header(cx))
                 .child(self.banners(cx))
                 .child(self.transcript(cx))
-                .children(trust)
-                .children(asking)
-                .children(question)
-                .children(session.and_then(|s| self.trouble_strip(s, cx)))
-                .children(session.map(|s| self.footer(s, cx))),
+                .child(
+                    v_flex()
+                        .flex_none()
+                        .px_4()
+                        .pt_2()
+                        .children(trust)
+                        .children(asking)
+                        .children(question)
+                        .children(session.map(|s| {
+                            let trouble = self.trouble_strip(s, cx);
+                            look::column(
+                                v_flex()
+                                    .pb_4()
+                                    .children(self.doing(s, cx))
+                                    .children(trouble.map(|t| t.mb_2()))
+                                    .child(self.footer(s, cx)),
+                            )
+                        })),
+                ),
         };
         let sidebar = self.render_sidebar(cx);
         let theme = cx.theme();
@@ -1208,6 +1266,7 @@ impl Render for AppView {
                 .w_full()
                 .h(px(32.))
                 .px_1()
+                .bg(theme.title_bar)
                 .border_b_1()
                 .border_color(theme.border)
                 .child(bar)

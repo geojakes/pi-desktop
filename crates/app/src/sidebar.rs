@@ -6,13 +6,14 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{Group, Message, Purpose, ago, groups};
 use pi_session_protocol::{Position, SessionInfo, SessionList, Status};
 
 use crate::card;
+use crate::look;
 use crate::view::AppView;
 
 const UNTITLED: &str = "New session";
@@ -114,11 +115,29 @@ impl AppView {
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (border, bg, muted) = (theme.border, theme.sidebar, theme.muted_foreground);
+        let mono = theme.mono_font_family.clone();
         let bar = &self.sidebar;
         let groups = groups(&bar.list, bar.archived);
         let archived = bar.list.sessions.iter().filter(|s| s.archived).count();
         let hint = |text: &'static str| div().px_2().text_sm().text_color(muted).child(text);
         let empty = groups.is_empty() && self.host().is_some();
+        let ready = self.host().is_some();
+        // One thing to do or to open, as wide as the sidebar.
+        let entry = |id: &'static str, icon: IconName, label: String| {
+            Button::new(id)
+                .ghost()
+                .w_full()
+                .justify_start()
+                .disabled(!ready)
+                .accessibility_label(label.clone())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(Icon::new(icon).small().text_color(muted))
+                        .child(label),
+                )
+        };
         v_flex()
             .w(px(270.))
             .flex_none()
@@ -126,24 +145,36 @@ impl AppView {
             .bg(bg)
             .border_r_1()
             .border_color(border)
+            .pt(look::WINDOW_BUTTONS)
             .child(
                 h_flex()
-                    .px_3()
+                    .gap_2()
+                    .px_4()
                     .py_2()
-                    .justify_between()
-                    .child(card::title(if bar.archived {
-                        "Archived"
-                    } else {
-                        "Sessions"
-                    }))
+                    .child(look::mark(px(20.)))
                     .child(
-                        Button::new("add-folder")
-                            .label("Add folder")
-                            .small()
-                            .disabled(self.host().is_none())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
-                            ),
+                        div()
+                            .font_family(mono)
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("pi desktop"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .px_2()
+                    .pb_3()
+                    .child(
+                        entry("new-session", IconName::Plus, "New session".into())
+                            .disabled(!ready || self.is_making())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_session_here(window, cx);
+                            })),
+                    )
+                    .child(
+                        entry("add-folder", IconName::Folder, "Add folder".into()).on_click(
+                            cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
+                        ),
                     ),
             )
             .child(
@@ -154,6 +185,9 @@ impl AppView {
                     .overflow_y_scroll()
                     .px_2()
                     .gap_3()
+                    .when(bar.archived, |list| {
+                        list.child(card::title("Archived").flex_none().px_2().text_sm())
+                    })
                     .when(empty, |list| {
                         list.child(hint(if bar.archived {
                             "Nothing is archived."
@@ -163,53 +197,41 @@ impl AppView {
                     })
                     .children(groups.iter().map(|g| self.render_group(g, cx))),
             )
-            .when(archived > 0 || bar.archived, |side| {
-                let label = if bar.archived {
-                    "Back to sessions".to_owned()
-                } else {
-                    format!("Archived ({archived})")
-                };
-                side.child(
-                    div().p_2().border_t_1().border_color(border).child(
-                        Button::new("archived")
-                            .label(label)
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar.archived = !this.sidebar.archived;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
             .child(
-                div()
+                v_flex()
                     .p_2()
                     .border_t_1()
                     .border_color(border)
+                    .when(archived > 0 || bar.archived, |side| {
+                        let (icon, label) = if bar.archived {
+                            (IconName::ArrowLeft, "Back to sessions".to_owned())
+                        } else {
+                            (IconName::Inbox, format!("Archived ({archived})"))
+                        };
+                        side.child(entry("archived", icon, label).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.sidebar.archived = !this.sidebar.archived;
+                                cx.notify();
+                            },
+                        )))
+                    })
                     .child(
-                        Button::new("model-providers")
-                            .label("Model providers")
-                            .ghost()
-                            .small()
-                            .disabled(self.host().is_none())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        entry("model-providers", IconName::Cpu, "Model providers".into()).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.show_providers(Purpose::Browse, window, cx);
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("mcp-servers")
-                            .label("MCP servers")
-                            .ghost()
-                            .small()
-                            .disabled(self.host().is_none())
+                        entry("mcp-servers", IconName::Network, "MCP servers".into())
                             .on_click(cx.listener(|this, _, window, cx| this.show_mcp(window, cx))),
                     ),
             )
     }
 
     fn render_group(&self, group: &Group, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let (heading, mono) = (theme.warning, theme.mono_font_family.clone());
         let folder = group.folder.clone();
         let mut name = group.name.clone();
         if group.missing {
@@ -278,10 +300,11 @@ impl AppView {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(muted)
+                            .font_family(mono)
+                            .text_color(heading)
                             .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
-                            .child(name),
+                            // As Pi heads a list in the terminal.
+                            .child(format!("[{name}]")),
                     )
                     .when(!self.sidebar.archived, |row| row.child(add).child(menu)),
             )
@@ -299,7 +322,7 @@ impl AppView {
         let (state, color) = match session.status {
             _ if session.archived => (ago(session.updated_at, now), theme.muted_foreground),
             _ if session.needs_input => ("Needs you".into(), theme.warning),
-            Status::Working => ("Working…".into(), theme.info),
+            Status::Working => ("Working…".into(), theme.primary),
             Status::Failed => ("Pi does not run".into(), theme.danger),
             _ => (ago(session.updated_at, now), theme.muted_foreground),
         };
@@ -348,24 +371,27 @@ impl AppView {
             .gap_1()
             .px_2()
             .py_1()
-            .rounded_md()
+            .rounded(theme.radius)
             .when(current, |row| row.bg(theme.sidebar_accent))
             .hover(|row| row.bg(theme.sidebar_accent))
             .on_click(cx.listener(move |this, _, window, cx| this.open(open.clone(), window, cx)))
             .child(
-                v_flex()
+                div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_sm().child(title(session)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(color)
-                            .when(session.needs_input && !session.archived, |s| {
-                                s.font_weight(FontWeight::BOLD)
-                            })
-                            .child(state),
-                    ),
+                    .truncate()
+                    .text_sm()
+                    .child(title(session)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(color)
+                    .when(session.needs_input && !session.archived, |s| {
+                        s.font_weight(FontWeight::BOLD)
+                    })
+                    .child(state),
             )
             .child(menu)
             .into_any_element()

@@ -1,13 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2f6f73"/>
-      <stop offset="1" stop-color="#15393f"/>
-    </linearGradient>
-  </defs>
   <!-- Apple's grid: 824 of 1024, so that it is as large as the icons beside it. -->
-  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#back)"/>
-  <path d="M300 268h424a72 72 0 0 1 72 72v268a72 72 0 0 1-72 72H512L372 800V680h-72a72 72 0 0 1-72-72V340a72 72 0 0 1 72-72z" fill="#f4efe4"/>
-  <path d="M352 382l100 92-100 92" fill="none" stroke="#15393f" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M524 566h136" fill="none" stroke="#e08a3c" stroke-width="56" stroke-linecap="round"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#191b20"/>
+  <!-- The mark of crates/app/src/look.rs, in blocks of 88. -->
+  <g shape-rendering="crispEdges">
+    <path d="M292 292h440v88H292z" fill="#f09082"/>
+    <path d="M380 380h88v352h-88z" fill="#4d9abf"/>
+    <path d="M556 380h88v264h88v88H556z" fill="#f1be58"/>
+  </g>
 </svg>

@@ -7,6 +7,7 @@ use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::*;
 use pi_session::Host;
 
+use crate::look;
 use crate::menu::REPOSITORY;
 use crate::one_window;
 
@@ -25,7 +26,7 @@ struct AboutWindow {
 }
 
 pub fn show(pi: Option<String>, host: Option<Host>, cx: &mut App) {
-    let size = size(px(380.), px(300.));
+    let size = size(px(380.), px(370.));
     one_window::show("About Pi Desktop", size, cx, |cx| {
         let ask = cx
             .background_executor()
@@ -72,8 +73,10 @@ impl Render for AboutWindow {
             .p_4()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .child(div().pb_2().child(look::mark(px(50.))))
             .child(
                 div()
+                    .font_family(theme.mono_font_family.clone())
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Pi Desktop"),

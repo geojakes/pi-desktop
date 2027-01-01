@@ -14,6 +14,7 @@ use gpui_kit::*;
 use pi_session::{Review, ReviewedFile, review};
 
 use crate::change::Fitted;
+use crate::look;
 use crate::view::AppView;
 
 /// What is to be shown, or why it cannot be read.
@@ -291,15 +292,10 @@ impl AppView {
     pub fn render_review(&self, screen: &ReviewScreen, cx: &mut Context<Self>) -> Option<Div> {
         let changes = &self.session.as_ref()?.changes;
         let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
+        let muted = theme.muted_foreground;
         let review = &screen.review;
         let is_read = !review.title.is_empty();
-        let bar = h_flex()
-            .gap_3()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(border);
+        let bar = look::bar();
         let hint = |text: &'static str| div().p_4().text_color(muted).child(text);
         let notes = review.notes.join(" ");
         Some(

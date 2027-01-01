@@ -13,6 +13,7 @@ use pi_session::{
 };
 use pi_session_protocol::{McpClientMessage, McpServer, McpServerState};
 
+use crate::look::{self, COLUMN};
 use crate::providers::STAY;
 use crate::view::AppView;
 
@@ -372,7 +373,7 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .child(
-                bar()
+                look::bar()
                     .child(
                         v_flex()
                             .flex_1()
@@ -427,24 +428,31 @@ impl AppView {
                     .overflow_y_scroll()
                     .track_scroll(&screen.scroll)
                     .px_4()
-                    .when(
-                        servers.list.is_none() && servers.problem.is_none(),
-                        |list| {
-                            list.child(
-                                div()
-                                    .py_3()
-                                    .text_color(muted)
-                                    .child("Asking Pi which servers it has…"),
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .w_full()
+                            .max_w(COLUMN)
+                            .mx_auto()
+                            .when(
+                                servers.list.is_none() && servers.problem.is_none(),
+                                |list| {
+                                    list.child(
+                                        div()
+                                            .py_3()
+                                            .text_color(muted)
+                                            .child("Asking Pi which servers it has…"),
+                                    )
+                                },
                             )
-                        },
-                    )
-                    .when(servers.list.is_some() && rows.is_empty(), |list| {
-                        list.child(div().py_3().text_sm().text_color(muted).child(
+                            .when(servers.list.is_some() && rows.is_empty(), |list| {
+                                list.child(div().py_3().text_sm().text_color(muted).child(
                             "Pi has no MCP servers yet. One gives Pi more tools, for example for \
                              your issue tracker or your documents.",
                         ))
-                    })
-                    .children(rows),
+                            })
+                            .children(rows),
+                    ),
             )
             // Not in the list: with many servers, nobody would see it there. It
             // takes the room that it needs. If a command is even longer, the
@@ -457,32 +465,44 @@ impl AppView {
                     .px_4()
                     .border_t_1()
                     .border_color(border)
-                    .children(note.map(|(_, note)| {
-                        div()
-                            .py_3()
-                            .text_sm()
-                            .when(note.is_problem, |d| d.text_color(danger))
-                            .child(note.text.clone())
-                    }))
-                    .children(
-                        screen
-                            .form
-                            .as_ref()
-                            .map(|form| self.render_mcp_form(form, servers.step.is_some(), cx)),
-                    )
-                    .children(step.map(|(name, step)| self.render_mcp_step(name, step, screen, cx)))
-                    .when(screen.form.is_none() && servers.list.is_some(), |list| {
-                        list.child(
-                            h_flex().py_3().child(
-                                Button::new("mcp-new")
-                                    .label("Add a server")
-                                    .disabled(servers.step.is_some() || screen.client.is_none())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_mcp_form(window, cx)
-                                    })),
-                            ),
-                        )
-                    }),
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .w_full()
+                            .max_w(COLUMN)
+                            .mx_auto()
+                            .children(note.map(|(_, note)| {
+                                div()
+                                    .py_3()
+                                    .text_sm()
+                                    .when(note.is_problem, |d| d.text_color(danger))
+                                    .child(note.text.clone())
+                            }))
+                            .children(
+                                screen.form.as_ref().map(|form| {
+                                    self.render_mcp_form(form, servers.step.is_some(), cx)
+                                }),
+                            )
+                            .children(
+                                step.map(|(name, step)| {
+                                    self.render_mcp_step(name, step, screen, cx)
+                                }),
+                            )
+                            .when(screen.form.is_none() && servers.list.is_some(), |list| {
+                                list.child(
+                                    h_flex().py_3().child(
+                                        Button::new("mcp-new")
+                                            .label("Add a server")
+                                            .disabled(
+                                                servers.step.is_some() || screen.client.is_none(),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_mcp_form(window, cx)
+                                            })),
+                                    ),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -590,11 +610,11 @@ impl AppView {
                 // Exactly what will run.
                 let command = matches!(intent, McpIntent::Add(_)).then(|| why.next());
                 area.child(div().font_weight(FontWeight::SEMIBOLD).child(text.question))
-                    .children(
-                        command
-                            .flatten()
-                            .map(|command| div().font_family("monospace").child(command)),
-                    )
+                    .children(command.flatten().map(|command| {
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(command)
+                    }))
                     .children(why)
                     .child(
                         h_flex().gap_2().child(cancel().primary()).child(

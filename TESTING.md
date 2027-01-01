@@ -54,7 +54,7 @@ If Pi is missing, too old, or has no model, the app says so. It looks for Pi at 
 
 **Signing in to Anthropic.** Anthropic takes an API key only: it does not allow other apps to offer the sign-in with a Claude plan.
 
-These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran.
+These pictures are from a Linux check (Xvfb) with real Pi 1.10.0 and a scripted model. The app was quit while the question was open, and again while the command ran. They are from before the app got its present look, which is in the [README](README.md).
 
 | A project with its own settings | A question, after reopening | Done while the app was closed |
 |---|---|---|

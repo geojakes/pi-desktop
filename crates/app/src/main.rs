@@ -22,6 +22,7 @@ mod card;
 mod change;
 mod crash;
 mod dock;
+mod look;
 mod mcp;
 mod menu;
 mod notify;
@@ -68,6 +69,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            look::init(cx);
             if cfg!(windows) {
                 cx.set_app_identity(APP_ID, "Pi Desktop");
             }
@@ -80,10 +82,7 @@ fn main() {
             .detach();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, main_size(cx), cx)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Pi Desktop".into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(look::title_bar()),
                 ..Default::default()
             };
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
