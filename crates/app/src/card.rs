@@ -8,6 +8,7 @@ use gpui_kit::*;
 use pi_session::{Question, Reply};
 use pi_session_protocol::{Dialog, DialogMethod};
 
+use crate::look::COLUMN;
 use crate::view::AppView;
 
 /// What the user types into the card.
@@ -150,12 +151,15 @@ pub fn frame(cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
         .gap_2()
-        .m_3()
-        .p_3()
-        .rounded_lg()
+        .mx_auto()
+        .mb_3()
+        .p_4()
+        .w_full()
+        .max_w(COLUMN)
+        .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.warning)
-        .bg(theme.secondary)
+        .bg(theme.popover)
 }
 
 pub fn title(text: &str) -> Div {

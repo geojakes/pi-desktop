@@ -71,6 +71,11 @@ jobs:
           name: app-on-macos
           path: app-on-macos.png
           if-no-files-found: ignore
+      # `base64 -d` makes the picture of it, where only the log can be read.
+      - name: The picture as text
+        if: always()
+        run: |
+          [ ! -f app-on-macos.png ] || { sips -Z 1400 -s format jpeg app-on-macos.png --out app-on-macos.jpg >/dev/null; base64 -b 200 -i app-on-macos.jpg; }
       - name: Update the app
         run: ./scripts/update-smoke.sh "$PWD/target/debug/fake-pi"
       - name: Make an update of it, with a key for this run

@@ -4,7 +4,9 @@ A native desktop app for the [Pi](https://pi.dev) coding agent, written in Rust 
 
 It is made by its own authors, not by those of Pi. **There is no release yet.** [TESTING.md](TESTING.md) says how to try it now, on a Mac and on Windows.
 
-![The app with a session](docs/l3/diff.png)
+| Light | Dark |
+|---|---|
+| ![The steps of a session, in light](docs/look/light.png) | ![Pi at work, in dark](docs/look/dark.png) |
 
 ## For users
 

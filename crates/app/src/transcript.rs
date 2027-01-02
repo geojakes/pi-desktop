@@ -2,13 +2,14 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme, Sizable, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pi_session::{AssistantBlock, Message, ToolStatus, TranscriptItem};
 use pi_session_protocol::Position;
 
 use crate::change;
+use crate::look::Ground;
 use crate::open::OpenSession;
 use crate::rows::Rows;
 use crate::view::AppView;
@@ -42,10 +43,10 @@ pub fn render_message(
             v_flex()
                 .gap_2()
                 .max_w(relative(0.8))
-                .px_3()
+                .px_4()
                 .py_2()
-                .rounded_lg()
-                .bg(theme.secondary)
+                .rounded(px(16.))
+                .bg(Ground::Mine.color(theme))
                 .when(!message.text.is_empty(), |bubble| {
                     bubble.child(message.text.clone())
                 })
@@ -89,12 +90,18 @@ pub fn render_item(
                 .child(fork);
             render_message(message, Some(fork.into_any_element()), session, theme)
         }
-        TranscriptItem::Assistant { blocks, streaming } => {
+        TranscriptItem::Assistant { blocks, .. } => {
             let mut col = v_flex().gap_2();
             for (j, block) in blocks.iter().enumerate() {
                 col = col.child(match block {
                     AssistantBlock::Text(text) => {
-                        TextView::new(&rows.text(i, j, text, cx)).into_any_element()
+                        // As in Pi: coloured, not on a ground of its own.
+                        let code = StyleRefinement::default()
+                            .text_color(theme.primary)
+                            .bg(theme.transparent);
+                        TextView::new(&rows.text(i, j, text, cx))
+                            .inline_code_style(code)
+                            .into_any_element()
                     }
                     AssistantBlock::Thinking(text) => div()
                         .text_sm()
@@ -104,14 +111,6 @@ pub fn render_item(
                         .into_any_element(),
                     AssistantBlock::ToolCall { .. } => div().into_any_element(),
                 });
-            }
-            if *streaming {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("…"),
-                );
             }
             col.into_any_element()
         }
@@ -123,12 +122,27 @@ pub fn render_item(
             status,
             ..
         } => {
-            let (label, color) = match status {
-                ToolStatus::Running => ("running", theme.muted_foreground),
-                ToolStatus::Done => ("done", theme.success),
-                ToolStatus::Failed => ("failed", theme.danger),
-                ToolStatus::CutOff => ("interrupted", theme.warning),
+            let (label, color, ground) = match status {
+                ToolStatus::Running => ("running", theme.muted_foreground, Ground::Running),
+                ToolStatus::Done => ("done", theme.success, Ground::Done),
+                ToolStatus::Failed => ("failed", theme.danger, Ground::Failed),
+                ToolStatus::CutOff => ("interrupted", theme.warning, Ground::Running),
             };
+            // The usual outcome needs no word.
+            let outcome = match status {
+                ToolStatus::Done => Icon::new(IconName::Check)
+                    .xsmall()
+                    .text_color(color)
+                    .into_any_element(),
+                _ => div()
+                    .text_xs()
+                    .text_color(color)
+                    .child(label)
+                    .into_any_element(),
+            };
+            let mono = theme.mono_font_family.clone();
+            // As Pi writes it in the terminal.
+            let name = if name == "bash" { "$" } else { name.as_str() };
             // "Successfully replaced 1 block(s)" says less than the change.
             let output = match change {
                 Some(_) if *status == ToolStatus::Done => "",
@@ -137,25 +151,24 @@ pub fn render_item(
             let shown: String = output.lines().take(12).collect::<Vec<_>>().join("\n");
             let more = output.lines().count().saturating_sub(12);
             v_flex()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(ground.color(theme))
                 .child(
                     h_flex()
                         .gap_2()
-                        .text_sm()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                        .text_size(px(13.))
+                        .font_family(mono.clone())
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family("monospace")
-                                .child(summary.clone()),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name.to_owned()),
                         )
+                        .child(div().flex_1().min_w_0().child(summary.clone()))
                         .children(change.as_ref().map(|c| change::extent(c, cx)))
-                        .child(div().text_xs().text_color(color).child(label)),
+                        .child(outcome),
                 )
                 .when_some(change.as_ref(), |card, change| {
                     let drawn = rows.change(i, change, cx);
@@ -184,7 +197,7 @@ pub fn render_item(
                     card.child(
                         div()
                             .text_xs()
-                            .font_family("monospace")
+                            .font_family(mono)
                             .text_color(theme.muted_foreground)
                             .child(shown),
                     )
@@ -206,10 +219,10 @@ pub fn render_item(
             ..
         } => v_flex()
             .gap_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
+            .px_3()
+            .py_2()
+            .rounded(theme.radius)
+            .bg(theme.secondary)
             .text_sm()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
             .when(!message.is_empty(), |card| card.child(message.clone()))

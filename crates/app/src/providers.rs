@@ -15,6 +15,7 @@ use pi_session_protocol::{
     Provider, ProviderAskKind, ProviderState, ProvidersClientMessage, ProvidersHostMessage,
 };
 
+use crate::look::{self, COLUMN};
 use crate::view::AppView;
 
 const PI_DOCS: &str =
@@ -281,12 +282,7 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .child(
-                h_flex()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
+                look::bar()
                     .child(
                         v_flex()
                             .flex_1()
@@ -339,37 +335,44 @@ impl AppView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_4()
-                    .when(waiting, |list| {
-                        list.py_3()
-                            .text_color(muted)
-                            .child("Asking Pi which providers it knows…")
-                    })
-                    .children(first)
-                    .when(providers.list.is_some(), |list| {
-                        let label = if start {
-                            "All providers"
-                        } else if show_all {
-                            "Fewer providers"
-                        } else {
-                            "More providers"
-                        };
-                        list.child(
-                            div().py_2().child(
-                                Button::new("more-providers")
-                                    .label(label)
-                                    .ghost()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(screen) = &mut this.providers {
-                                            screen.show_all = !show_all;
-                                            screen.providers.purpose = Purpose::Browse;
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
-                    })
-                    .children(others),
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .w_full()
+                            .max_w(COLUMN)
+                            .mx_auto()
+                            .when(waiting, |list| {
+                                list.py_3()
+                                    .text_color(muted)
+                                    .child("Asking Pi which providers it knows…")
+                            })
+                            .children(first)
+                            .when(providers.list.is_some(), |list| {
+                                let label = if start {
+                                    "All providers"
+                                } else if show_all {
+                                    "Fewer providers"
+                                } else {
+                                    "More providers"
+                                };
+                                list.child(
+                                    div().py_2().child(
+                                        Button::new("more-providers")
+                                            .label(label)
+                                            .ghost()
+                                            .small()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(screen) = &mut this.providers {
+                                                    screen.show_all = !show_all;
+                                                    screen.providers.purpose = Purpose::Browse;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                            })
+                            .children(others),
+                    ),
             )
     }
 
@@ -580,7 +583,7 @@ fn render_page(page: &Page, cx: &App) -> (Div, Button) {
         .children(code.clone().map(|code| {
             div()
                 .text_2xl()
-                .font_family("monospace")
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().foreground)
                 .child(code)
         }))

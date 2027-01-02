@@ -14,6 +14,7 @@ use gpui_kit::*;
 use pi_session::{Finder, Mention, Message, Model, Picture, When, mention};
 use serde_json::json;
 
+use crate::look;
 use crate::open::OpenSession;
 use crate::pictures::{self, Thumbnail};
 use crate::view::AppView;
@@ -648,12 +649,11 @@ impl AppView {
         let hint = prompt.hint.clone().or_else(|| {
             blind.then(|| "This model cannot see pictures. Choose another one below.".into())
         });
+        // As in the terminal, the frame tells how much Pi thinks.
+        let frame = look::thinking(chat.controls.level.as_deref(), &theme);
         v_flex()
             .key_context(CONTEXT)
             .gap_2()
-            .p_3()
-            .border_t_1()
-            .border_color(theme.border)
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 if this.move_in_list(-1, cx) {
                     cx.stop_propagation();
@@ -685,15 +685,25 @@ impl AppView {
             .children(self.render_queue(session, cx))
             .children(self.render_list(session, cx))
             .children(hint.map(|hint| div().text_sm().text_color(theme.warning).child(hint)))
-            .children(self.render_pictures(session, cx))
             .child(
-                Textarea::new(&prompt.input)
-                    .aria_label("Message to Pi")
-                    .on_paste(move |item, window, cx| {
-                        view.update(cx, |this, cx| this.paste(item, window, cx))
-                    }),
+                v_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(frame)
+                    .bg(theme.popover)
+                    .children(self.render_pictures(session, cx).map(|p| p.px_2().pt_2()))
+                    .child(
+                        Textarea::new(&prompt.input)
+                            .appearance(false)
+                            .aria_label("Message to Pi")
+                            .on_paste(move |item, window, cx| {
+                                view.update(cx, |this, cx| this.paste(item, window, cx))
+                            }),
+                    )
+                    .child(self.render_buttons(session, working, cx)),
             )
-            .child(self.render_buttons(session, working, cx))
     }
 
     fn render_queue(&self, session: &OpenSession, cx: &mut Context<Self>) -> Option<Div> {
@@ -789,7 +799,7 @@ impl AppView {
             v_flex()
                 .gap_1()
                 .p_1()
-                .rounded_md()
+                .rounded(theme.radius_lg)
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.popover)
@@ -870,7 +880,10 @@ impl AppView {
         );
         let small = |id: &'static str| Button::new(id).ghost().small();
         h_flex()
-            .gap_2()
+            .gap_1()
+            // In a narrow window, they take two lines.
+            .flex_wrap()
+            .justify_end()
             .child(
                 small("add-files")
                     .icon(IconName::Plus)
@@ -878,6 +891,7 @@ impl AppView {
                     .tooltip("Add pictures or files")
                     .on_click(cx.listener(|this, _, window, cx| this.choose_files(window, cx))),
             )
+            .child(div().flex_1())
             .child(
                 small("model")
                     .label(model)
@@ -890,7 +904,6 @@ impl AppView {
                     .disabled(!session.room.can_send())
                     .on_click(cx.listener(|this, _, window, cx| this.open_levels(window, cx))),
             )
-            .child(div().flex_1())
             .when(working, |row| {
                 row.child(
                     Button::new("stop")
@@ -916,8 +929,10 @@ impl AppView {
             })
             .child(
                 Button::new("send")
-                    .label("Send")
-                    .small()
+                    .icon(IconName::ArrowUp)
+                    .accessibility_label("Send")
+                    .tooltip("Send (Enter)")
+                    .rounded(px(16.))
                     .primary()
                     .disabled(!can_send)
                     .on_click(cx.listener(|this, _, window, cx| {
